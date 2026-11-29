@@ -1,4 +1,8 @@
-import { ingestBeforePromotion, processPromotionWebhook } from '@archon/overseer';
+import {
+  ingestBeforePromotion,
+  processPromotionWebhook,
+  reconcileM09PromotionComments,
+} from '@archon/overseer';
 /**
  * Remote Coding Agent - Main Entry Point
  * Multi-platform AI coding assistant (Telegram, Discord, Slack, GitHub, Gitea)
@@ -226,6 +230,7 @@ function startOverseerRuntimeWithRealMergeManager(
       deps,
       mergeCoordinator: mergeManager,
       mergeBridgeEnabled: true,
+      reconcilePromotionComments: reconcileM09PromotionComments,
       ...composeOverseerRecovery(transport),
     },
   });

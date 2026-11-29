@@ -8,7 +8,11 @@ Motion M-09 (docs/board/motions/M-20260710-09-deploy-governance-staging-free-boa
 
 ## When it runs
 
-The server route `/webhooks/github/review` (`packages/server/src/index.ts`) hands every signed webhook to `processPromotionWebhook` after the review intake. The gate acts on `pull_request` events with action `opened`, `reopened`, `synchronize` or `edited` whose base is a covered base, and on a `check_run` `rerequested` for the check's own name. It first publishes `in_progress` ("M-09 evaluation pending"), then reads the pull request body, the motion file in bdc-xo at a pinned commit and the compare data, and completes the run as `success` or `failure` with one line per rule in the output summary. A pull request body needs the block `M-09 promotion:` / `motion_id: M-YYYYMMDDx` / `approved_sha: <sha>` for the rules to pass.
+The server route `/webhooks/github/review` (`packages/server/src/index.ts`) hands every signed webhook to `processPromotionWebhook` after the review intake. The gate acts on `pull_request` events with action `opened`, `reopened`, `synchronize` or `edited` whose base is a covered base, and on a `check_run` `rerequested` for the check's own name. It first publishes `in_progress` ("M-09 evaluation pending"), then reads the pull request body, the motion file in bdc-xo at a pinned commit and the compare data, and completes the run as `success` or `failure` with one line per rule in the output summary. A pull request needs the block `M-09 promotion:` / `motion_id: M-YYYYMMDDx` / `approved_sha: <sha>` for the rules to pass.
+
+The merge-bridge cycle also checks carried motions for an explicit promotion PR. A canonical motion with `status: CARRIED`, `approved_sha`, `promotion_pr: owner/repo#number` and `promotion_base: <production-base>` can cause the App to append one promotion comment to the named open PR at that exact head and base, then reevaluate. The cycle does not edit the description. It lists existing comments before posting and reads the comment back before evaluating.
+
+A valid description block takes precedence. For a missing description block, the fallback reads the exact three-line comment from the `thinman-overseer[bot]` identity, verifies the same target against the record on pinned `bdc-xo main`, and applies the existing rules. A comment at an old head does not authorize a new head. The fallback only accepts SHA-pinned carried records. The description path still supports both SHA and tree blocks.
 
 ## Read it
 
@@ -43,7 +47,7 @@ The Board desk's template is `docs/board/templates/deploy-motion.md` in bdc-xo (
 ### File naming and where it must be
 
 - One canonical file per motion: `docs/board/motions/<motion_id>-<slug>.md`, with a hyphen after the id. Companion files (packet, votes, execution record) are named `<motion_id>.<what>.md`, with a dot, and do not count. Zero or two matching files fail rule 2, and the check run says which (`expected docs/board/motions/<id>-<slug>.md ...` or `N files match ...`).
-- The record must be merged to bdc-xo `main` before the promoting pull request is evaluated: the gate reads the `heads/main` tip at evaluation time and the record at that commit. If it lands later, edit the pull request description to run the gate again. Every push to the promoting pull request moves its head, so re-pin the record and the block.
+- The record must be merged to bdc-xo `main` before the promoting pull request is evaluated: the gate reads the `heads/main` tip at evaluation time and the record at that commit. If it lands later, the App comment path can reevaluate an eligible carried motion. The manual trigger is a description edit. Every push moves the PR head. Re-pin the record and any manual description block.
 
 ### The front matter block
 

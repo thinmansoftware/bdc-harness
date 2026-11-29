@@ -21,11 +21,7 @@ export interface PromotionInput {
 const HEX40 = /^[a-f0-9]{40}$/i;
 /** `sha` is set for an `approved_sha` block and `tree` for an `approved_tree` block, never both. */
 export function promotionBlock(body: string): { id: string; sha: string; tree: string } | null {
-  const clean = body
-    .replace(/```[^\n]*\n[\s\S]*?(?:```|$)/g, '')
-    .replace(/~~~[^\n]*\n[\s\S]*?(?:~~~|$)/g, '')
-    .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
-    .replace(/\r\n/g, '\n');
+  const clean = visibleMarkdownLines(body).join('\n');
   const matches = [
     ...clean.matchAll(
       /^M-09 promotion:\nmotion_id: ([^\n]+)\n(approved_sha|approved_tree): ([^\n]+)(?=\n|$)(?!\n(?:approved_sha|approved_tree):)/gm
@@ -83,11 +79,14 @@ export interface MotionRecord {
  * without one is read by the earlier whole-file scan, unchanged. Fenced code and HTML comments
  * are removed first in both modes.
  */
-export function parseMotionRecord(text: string): MotionRecord {
+export function parseMotionRecord(
+  text: string,
+  additionalKeys: readonly string[] = []
+): MotionRecord {
   const lines = cleanRecord(text);
   const first = lines.findIndex(line => line.trim() !== '');
   const fields: Record<string, string> = {};
-  if (first >= 0 && lines[first]?.replace(/[ \t]+$/, '') === '---') {
+  if (first >= 0 && trimHorizontalEnd(lines[first] ?? '') === '---') {
     const bad = (problem: string): MotionRecord => ({
       fields,
       malformed: true,
@@ -95,13 +94,13 @@ export function parseMotionRecord(text: string): MotionRecord {
       frontMatter: true,
     });
     for (let i = first + 1; i < lines.length; i++) {
-      const line = (lines[i] ?? '').replace(/[ \t]+$/, '');
+      const line = trimHorizontalEnd(lines[i] ?? '');
       if (line === '---') return { fields, malformed: false, problem: '', frontMatter: true };
       if (line.trim() === '' || line.startsWith('#')) continue;
       const where = `block line ${i - first + 1}`;
       const match = /^([a-z][a-z0-9_]*):[ \t]*(.*)$/.exec(line);
       if (!match?.[1]) return bad(`${where} is not key: value`);
-      if (!SINGLE_TOKEN_KEYS.includes(match[1])) continue;
+      if (!SINGLE_TOKEN_KEYS.includes(match[1]) && !additionalKeys.includes(match[1])) continue;
       if (!/^\S+$/.test(match[2] ?? ''))
         return bad(`${where}: ${match[1]} needs exactly one token`);
       if (Object.hasOwn(fields, match[1])) return bad(`${where}: ${match[1]} is repeated`);
@@ -116,14 +115,66 @@ export function scanMotionFile(text: string): MotionRecord {
   return scanLines(cleanRecord(text));
 }
 function cleanRecord(text: string): string[] {
-  return text
-    .replace(/^\uFEFF/, '')
-    .replace(/```[^\n]*\n[\s\S]*?(?:```|$)/g, '')
-    .replace(/~~~[^\n]*\n[\s\S]*?(?:~~~|$)/g, '')
-    .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
-    .replace(/\r\n/g, '\n')
-    .split('\n');
+  return visibleMarkdownLines(text.startsWith('\uFEFF') ? text.slice(1) : text);
 }
+
+function trimHorizontalEnd(line: string): string {
+  let end = line.length;
+  while (line[end - 1] === ' ' || line[end - 1] === '\t') end--;
+  return line.slice(0, end);
+}
+
+/** Keep physical line boundaries and scan each part of a line at most once. */
+function visibleMarkdownLines(text: string): string[] {
+  const lines = text.split(/\r?\n/);
+  let fence: { marker: string; width: number } | undefined;
+  let inComment = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? '';
+    if (!inComment) {
+      const trimmed = line.trimStart();
+      const marker = trimmed[0];
+      let width = 0;
+      if (marker === '`' || marker === '~') {
+        while (trimmed[width] === marker) width++;
+      }
+      if (fence) {
+        if (marker === fence.marker && width >= fence.width && trimmed.slice(width).trim() === '')
+          fence = undefined;
+        lines[i] = '';
+        continue;
+      }
+      if (marker && width >= 3) {
+        fence = { marker, width };
+        lines[i] = '';
+        continue;
+      }
+    }
+
+    const visible: string[] = [];
+    let cursor = 0;
+    while (cursor < line.length) {
+      if (inComment) {
+        const end = line.indexOf('-->', cursor);
+        if (end === -1) break;
+        inComment = false;
+        cursor = end + 3;
+      } else {
+        const start = line.indexOf('<!--', cursor);
+        if (start === -1) {
+          visible.push(line.slice(cursor));
+          break;
+        }
+        visible.push(line.slice(cursor, start));
+        inComment = true;
+        cursor = start + 4;
+      }
+    }
+    lines[i] = visible.join('');
+  }
+  return lines;
+}
+
 function scanLines(lines: string[]): MotionRecord {
   const fields: Record<string, string> = {};
   let problem = '';

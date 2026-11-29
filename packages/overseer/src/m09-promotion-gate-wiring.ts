@@ -9,6 +9,12 @@ import {
   motionPaths,
   promotionBlock,
 } from './m09-promotion-gate';
+import {
+  carriedPromotionTarget,
+  createPromotionCommentReconciler,
+  listPromotionComments,
+  PROMOTION_APP_ID,
+} from './m09-promotion-reconcile';
 export type PromotionRequest = (
   route: string,
   data: Record<string, unknown>
@@ -100,6 +106,7 @@ export function createPromotionGate(
     const args = { owner, repo };
     interface Pr {
       body: string | null;
+      state?: string;
       head: { sha: string };
       base: { ref: string };
     }
@@ -265,12 +272,25 @@ export function createPromotionGate(
       await publish('completed', unavailable);
       return unavailable;
     }
-    async function decide(pr: Pr): Promise<PromotionResult> {
+    async function decide(pr: Pr, number: number): Promise<PromotionResult> {
       let motion = '',
         behindBy = -1,
         headTree = '';
+      let body = pr.body ?? '';
       try {
-        const block = promotionBlock(pr.body ?? '');
+        let block = promotionBlock(body);
+        let fromComment = false;
+        if (!block && !truncated && pr.state === 'open' && appId === PROMOTION_APP_ID) {
+          const comments = await listPromotionComments(call, args, number);
+          const current = comments.filter(comment => comment.sha === pr.head.sha);
+          const candidates = current.length ? current : comments;
+          const candidate = candidates.length === 1 ? candidates[0] : undefined;
+          if (candidate) {
+            block = promotionBlock(candidate.body);
+            body = candidate.body;
+            fromComment = true;
+          }
+        }
         const matches = motionPaths(paths, block?.id ?? '');
         if (!truncated && matches.length === 1) {
           const record = (
@@ -283,6 +303,16 @@ export function createPromotionGate(
           if (record.encoding !== 'base64' || typeof record.content !== 'string')
             throw Error('invalid record');
           motion = Buffer.from(record.content, 'base64').toString('utf8');
+        }
+        if (fromComment && block) {
+          const binding = carriedPromotionTarget(motion, block.id);
+          if (
+            binding?.repository !== target.repository ||
+            binding.number !== number ||
+            binding.base !== pr.base.ref ||
+            binding.head !== block.sha
+          )
+            body = pr.body ?? '';
         }
         // One extra read, only for a block that pins by tree: the head commit's tree.
         if (block?.tree)
@@ -310,7 +340,7 @@ export function createPromotionGate(
       return evaluatePromotion({
         repository: target.repository,
         head: pr.head.sha,
-        body: pr.body ?? '',
+        body,
         pinnedSha,
         paths,
         truncated,
@@ -353,7 +383,7 @@ export function createPromotionGate(
             !bases.includes(current.base.ref))
         )
           continue;
-        const decision = await decide(current);
+        const decision = await decide(current, number);
         results.push({
           ...decision,
           rules: decision.rules.map(rule => ({
@@ -410,9 +440,15 @@ export function createPromotionGate(
     return next;
   };
 }
-let realGate: ReturnType<typeof createPromotionGate> | undefined;
-export function reevaluatePromotion(target: PromotionTarget): Promise<PromotionResult | undefined> {
-  if (!realGate) {
+let realWiring:
+  | {
+      gate: ReturnType<typeof createPromotionGate>;
+      reconcile: ReturnType<typeof createPromotionCommentReconciler>;
+    }
+  | undefined;
+
+function getRealPromotionWiring(): NonNullable<typeof realWiring> {
+  if (!realWiring) {
     const identity = resolveServiceGitHubAuth('overseer');
     if (identity.kind !== 'app') throw Error('m09 requires Overseer App installation identity');
     const client = new Octokit({
@@ -424,12 +460,27 @@ export function reevaluatePromotion(target: PromotionTarget): Promise<PromotionR
         privateKey: identity.privateKey,
       },
     });
-    realGate = createPromotionGate(
-      (route, data) => client.request(route, data),
-      Number(identity.appId)
-    );
+    const request: PromotionRequest = (route, data) => client.request(route, data);
+    const appId = Number(identity.appId);
+    const gate = createPromotionGate(request, appId);
+    const reconcile = createPromotionCommentReconciler(request, gate);
+    realWiring = {
+      gate,
+      reconcile: async (): Promise<void> => {
+        if (appId !== PROMOTION_APP_ID) throw Error('m09 promotion comment App identity mismatch');
+        await reconcile();
+      },
+    };
   }
-  return realGate(target);
+  return realWiring;
+}
+
+export function reevaluatePromotion(target: PromotionTarget): Promise<PromotionResult | undefined> {
+  return getRealPromotionWiring().gate(target);
+}
+
+export async function reconcileM09PromotionComments(): Promise<void> {
+  await getRealPromotionWiring().reconcile();
 }
 /** Call only after the existing webhook signature verification succeeds. */
 interface PromotionEvent {

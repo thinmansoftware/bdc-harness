@@ -123,6 +123,7 @@ export interface OverseerServiceOptions {
    * this runner only when mergeBridgeEnabled is exactly true.
    */
   mergeBridgeRun?: () => Promise<unknown>;
+  reconcilePromotionComments?: () => Promise<void>;
   mergeBridgeEnabled?: boolean;
   /**
    * Post-merge stray-push sweep (rule (d) of WO-HARNESS-MERGE-OWNER-REWORKING-GUARD-01).
@@ -198,6 +199,7 @@ export async function runMergeBridgeScheduler(input: {
   intervalMs?: number;
   once?: boolean;
   run: () => Promise<unknown>;
+  reconcilePromotionComments?: () => Promise<void>;
 }): Promise<void> {
   for (;;) {
     if (input.signal?.aborted) return;
@@ -205,6 +207,16 @@ export async function runMergeBridgeScheduler(input: {
       await input.run();
     } catch (error) {
       log.error({ err: error as Error }, 'overseer.merge_bridge.iteration_failed_isolated');
+    }
+    if (!input.signal?.aborted) {
+      try {
+        await input.reconcilePromotionComments?.();
+      } catch (error) {
+        log.warn(
+          { errorName: (error as Error).name },
+          'overseer.m09_promotion_reconcile_unavailable'
+        );
+      }
     }
     if (input.once || input.signal?.aborted) return;
     await waitForDeliveryInterval(input.intervalMs ?? 30_000, input.signal);
@@ -665,6 +677,9 @@ export async function runOverseerService(options: OverseerServiceOptions = {}): 
           intervalMs: options.mergeBridgeIntervalMs,
           once: options.once,
           run: mergeBridgeRun,
+          reconcilePromotionComments: async (): Promise<void> => {
+            if (!dryRun && !emergencyStopEngaged()) await options.reconcilePromotionComments?.();
+          },
         })
       );
     }

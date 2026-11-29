@@ -457,3 +457,32 @@ describe('check tool', () => {
     }
   });
 });
+
+describe('hidden Markdown', () => {
+  test.each(['```', '~~~'])(
+    'ignores 100,000 lines inside an unclosed %s fence in under one second',
+    fence => {
+      const visible = `motion_id: ${ID}\nstatus: CARRIED\n`;
+      const text = `${visible}${fence}text\n${'example text\n'.repeat(99_999)}status: TABLED`;
+      const started = performance.now();
+      const record = parseMotionRecord(text);
+      expect(performance.now() - started).toBeLessThan(1_000);
+      expect(record.malformed).toBe(false);
+      expect(record.fields).toEqual({ motion_id: ID, status: 'CARRIED' });
+    }
+  );
+
+  test('a fence closes only on a matching delimiter line of sufficient width', () => {
+    const example = ['````md', 'example with inline ``` text', '```', '~~~~', '````'].join('\n');
+    expect(parseMotionRecord(`${example}\n${block()}`).fields.motion_id).toBe(ID);
+    expect(promotionBlock(`${example}\n${input().body}`)?.sha).toBe(sha);
+  });
+
+  test('removes inline and multiline HTML comments while keeping visible text', () => {
+    const text = `<!-- example\n\`\`\`\n-->\n${block().replace('CARRIED', 'CARRIED <!-- note -->')}`;
+    expect(parseMotionRecord(text).fields.status).toBe('CARRIED');
+    const body = `<!-- ${input().body} -->\r\n${input().body}`;
+    expect(promotionBlock(body)?.sha).toBe(sha);
+    expect(promotionBlock(`<!-- unclosed\n${input().body}`)).toBeNull();
+  });
+});

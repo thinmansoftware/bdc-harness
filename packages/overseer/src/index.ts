@@ -275,4 +275,5 @@ export {
   reevaluatePromotion,
   ingestBeforePromotion,
   processPromotionWebhook,
+  reconcileM09PromotionComments,
 } from './m09-promotion-gate-wiring';
