@@ -83,7 +83,10 @@ export interface MotionRecord {
  * without one is read by the earlier whole-file scan, unchanged. Fenced code and HTML comments
  * are removed first in both modes.
  */
-export function parseMotionRecord(text: string): MotionRecord {
+export function parseMotionRecord(
+  text: string,
+  additionalKeys: readonly string[] = []
+): MotionRecord {
   const lines = cleanRecord(text);
   const first = lines.findIndex(line => line.trim() !== '');
   const fields: Record<string, string> = {};
@@ -101,7 +104,7 @@ export function parseMotionRecord(text: string): MotionRecord {
       const where = `block line ${i - first + 1}`;
       const match = /^([a-z][a-z0-9_]*):[ \t]*(.*)$/.exec(line);
       if (!match?.[1]) return bad(`${where} is not key: value`);
-      if (!SINGLE_TOKEN_KEYS.includes(match[1])) continue;
+      if (!SINGLE_TOKEN_KEYS.includes(match[1]) && !additionalKeys.includes(match[1])) continue;
       if (!/^\S+$/.test(match[2] ?? ''))
         return bad(`${where}: ${match[1]} needs exactly one token`);
       if (Object.hasOwn(fields, match[1])) return bad(`${where}: ${match[1]} is repeated`);

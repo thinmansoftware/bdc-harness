@@ -100,7 +100,7 @@ interface OverseerRuntimeDeps {
   readonly runService?: typeof runOverseerService;
   readonly serviceOptions?: Pick<
     OverseerServiceOptions,
-    'deps' | 'mergeCoordinator' | 'mergeBridgeEnabled' | 'recovery'
+    'deps' | 'mergeCoordinator' | 'mergeBridgeEnabled' | 'recovery' | 'reconcilePromotionComments'
   >;
   readonly logger?: RuntimeLogger;
   readonly supervisor?: OverseerSupervisorOptions;
