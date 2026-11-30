@@ -85,7 +85,7 @@ structural() {
   assert_eq "every fixture row has a step, a reason tag and a fate" "" "$blank_tag"
 
   echo "--- Test 8: removed and added steps ---"
-  assert_eq "lane has 67 steps (bdc-xo#6687 comment 7211048145)" "67" "$(grep -c '^  - id: ' "$W")"
+  assert_eq "lane has 66 steps (bdc-xo#6687 comment 7211048145)" "66" "$(grep -c '^  - id: ' "$W")"
   for round in 1 2 3 4 5; do
     assert_eq "round $round has an independent reviewer" "1" "$(count_in 'agent: codex-adversarial-reviewer' "$(node_block "review-round-$round")")"
   done
@@ -252,11 +252,113 @@ structural() {
     bad "dev 58251246 not reachable; cannot prove record-wo-completion-candidate unchanged"
   fi
 
-  echo "--- Test 12 (parity): the other 12 lane files are byte-identical to dev 58251246 ---"
+  echo "--- Test 12 (parity): the other 12 lanes differ from 58251246 only by the ascii-autofix removal and ascii-gate rewire ---"
+  neutralize_lane() {
+    python3 -c "$(cat << 'PY'
+import sys
+text = sys.stdin.read()
+old = (
+    "  # Updated 2026-06-24 (WO-HARNESS-ASCII-AUTOFIX-WIRE-AND-CLEANUP-01): now runs AFTER the\n"
+    "  # ascii-autofix TOTAL fixer, so this gate is a verification that should always PASS.\n"
+    "  # Kept as a cheap defense-in-depth assertion: if the fixer ever has a bug, this catches it.\n"
+)
+new = (
+    "  # The gate is read-only. It intersects the merge-base diff with Scope IN and fails\n"
+    "  # on bytes above 0x7F.\n"
+)
+marker = "  # NEUTRALIZED_GATE_COMMENT\n"
+comment_start = "  # ascii-autofix (WO-HARNESS-ASCII-AUTOFIX-WIRE-AND-CLEANUP-01, 2026-06-24).\n"
+lines = text.splitlines(True)
+out = []
+i = 0
+while i < len(lines):
+    if lines[i] == comment_start:
+        i += 1
+        while i < len(lines) and lines[i].startswith("  #"):
+            i += 1
+        continue
+    out.append(lines[i])
+    i += 1
+lines = out
+out = []
+i = 0
+while i < len(lines):
+    if lines[i] == "  - id: ascii-autofix\n":
+        i += 1
+        while i < len(lines) and not (lines[i].startswith("  - id: ") or lines[i].startswith("  #")):
+            i += 1
+        if out and out[-1] == "\n":
+            out.pop()
+        continue
+    out.append(lines[i])
+    i += 1
+text = "".join(out).replace(old, marker).replace(new, marker)
+text = text.replace("    depends_on: [ascii-autofix]\n", "    depends_on: [NEUTRALIZED]\n")
+text = text.replace("    depends_on: [derive-run-source-scope]\n", "    depends_on: [NEUTRALIZED]\n")
+lines = text.splitlines(True)
+out = []
+i = 0
+while i < len(lines):
+    out.append(lines[i])
+    if lines[i] == "  - id: ascii-gate\n":
+        i += 1
+        while i < len(lines) and lines[i] != "    bash: |\n":
+            out.append(lines[i])
+            i += 1
+        if i < len(lines) and lines[i] == "    bash: |\n":
+            out.append(lines[i])
+            out.append("      NEUTRALIZED_GATE_BASH\n")
+            i += 1
+            while i < len(lines) and not lines[i].startswith("  - id: "):
+                i += 1
+            continue
+    i += 1
+sys.stdout.write("".join(out))
+PY
+)"
+  }
   if git -C "$REPO_ROOT" cat-file -e 58251246^{commit} 2>/dev/null; then
+    default_gate=$(mktemp)
+    awk '
+      $0 == "  - id: ascii-gate" { in_node=1; next }
+      in_node && $0 == "    bash: |" { in_bash=1; next }
+      in_node && in_bash && $0 ~ /^  [^ ]/ { exit }
+      in_node && in_bash {
+        if ($0 ~ /^      /) sub(/^      /, "")
+        print
+      }
+    ' "$W" > "$default_gate"
     for lane in $OTHER_LANES; do
-      if git -C "$REPO_ROOT" diff --quiet 58251246 -- ".archon/workflows/defaults/$lane"; then ok "$lane unchanged"; else bad "$lane changed since 58251246"; fi
+      base_n=$(git -C "$REPO_ROOT" show "58251246:.archon/workflows/defaults/$lane" | neutralize_lane)
+      now_n=$(neutralize_lane < "$DEFAULTS/$lane")
+      if [ "$base_n" = "$now_n" ]; then
+        ok "$lane differs from 58251246 only by the ascii rewire"
+      else
+        bad "$lane has a change besides the ascii rewire" "$(diff -u <(printf '%s\n' "$base_n") <(printf '%s\n' "$now_n") | head -20 | tr '\n' ' ')"
+      fi
+      lane_gate=$(mktemp)
+      awk '
+        $0 == "  - id: ascii-gate" { in_node=1; next }
+        in_node && $0 == "    bash: |" { in_bash=1; next }
+        in_node && in_bash && $0 ~ /^  [^ ]/ { exit }
+        in_node && in_bash {
+          if ($0 ~ /^      /) sub(/^      /, "")
+          print
+        }
+      ' "$DEFAULTS/$lane" > "$lane_gate"
+      if cmp -s "$default_gate" "$lane_gate"; then
+        ok "$lane ascii-gate script matches the default lane"
+      else
+        bad "$lane ascii-gate script differs from the default lane"
+      fi
+      if grep -q '^  - id: ascii-autofix$' "$DEFAULTS/$lane"; then
+        bad "$lane still has an ascii-autofix id"
+      else
+        ok "$lane has no ascii-autofix id"
+      fi
+      rm -f "$lane_gate"
     done
+    rm -f "$default_gate"
   else
     bad "dev 58251246 not reachable in this checkout; cannot prove the other lanes are unchanged"
   fi

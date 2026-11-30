@@ -123,21 +123,14 @@ for lane in "${LANES[@]}"; do
   CAPTURE_COUNT=$(grep -c '^  - id: capture-run-scope$' "$path" || true)
   DERIVE_COUNT=$(grep -c '^  - id: derive-run-source-scope$' "$path" || true)
   IMPLEMENT_DEP_COUNT=$(grep -c 'depends_on: \[capture-run-scope\]' "$path" || true)
-  # DISCLOSURE (WO-HARNESS-LANE-FORMAT-AUTOFIX-01, PR body): LIST_COUNT is 4.
-  # The approved plan said do not modify existing assertions in this file.
-  # format-autofix is a fourth consumer of run-changed-source-files.txt
-  # (derive-run-source-scope, ascii-autofix, ascii-gate, format-autofix), so
-  # the prior count of 3 would fail every lane. This bump is required and is
-  # called out here so the PR body can restate it.
+  # DISCLOSURE (WO-HARNESS-LANE-ASCII-SCOPE-FAIL-01): LIST_COUNT is 2.
+  # derive-run-source-scope and format-autofix consume run-changed-source-files.txt.
+  # The feature ascii-autofix node is gone, and ascii-gate no longer reads that list.
   LIST_COUNT=$(grep -c 'run-changed-source-files.txt' "$path" || true)
-  FALLBACK_COUNT=$({
-    extract_node_script "$path" ascii-autofix
-    extract_node_script "$path" ascii-gate
-  } | grep -c 'git merge-base HEAD.*HEAD~1' || true)
   if [ "$CAPTURE_COUNT" -ne 1 ] || [ "$DERIVE_COUNT" -ne 1 ] \
     || [ "$IMPLEMENT_DEP_COUNT" -ne 1 ] \
-    || [ "$LIST_COUNT" -ne 4 ] || [ "$FALLBACK_COUNT" -ne 0 ]; then
-    WIRING_FAILURES+="$lane($CAPTURE_COUNT/$DERIVE_COUNT/$IMPLEMENT_DEP_COUNT/$LIST_COUNT/$FALLBACK_COUNT) "
+    || [ "$LIST_COUNT" -ne 2 ]; then
+    WIRING_FAILURES+="$lane($CAPTURE_COUNT/$DERIVE_COUNT/$IMPLEMENT_DEP_COUNT/$LIST_COUNT) "
   fi
 done
 if [ -z "$WIRING_FAILURES" ]; then
@@ -147,7 +140,7 @@ else
 fi
 
 PARITY_FAILURES=""
-for node in capture-run-scope derive-run-source-scope ascii-autofix ascii-gate; do
+for node in capture-run-scope derive-run-source-scope ascii-gate; do
   reference="$TMP/reference-$node.sh"
   extract_node_script "$ROOT/.archon/workflows/defaults/${LANES[0]}" "$node" > "$reference"
   for lane in "${LANES[@]:1}"; do
@@ -290,21 +283,29 @@ else
   fail "actual derive node writes the exact run-authored path" "rc=$RC output=[$OUT] list=[$RUNTIME_LIST]"
 fi
 
+mkdir -p "$RUNTIME_ARTIFACTS/authority"
+{
+  echo "# WO"
+  echo
+  echo "## Scope IN"
+  echo
+  echo '- `.github/workflows/ce-change-scope-gate.yml`'
+  echo
+  echo "## Scope OUT"
+  echo
+  echo '- `vendor/`'
+} > "$RUNTIME_ARTIFACTS/authority/work-order.md"
+RUNTIME_SUM=$(sha256sum "$RUNTIME_ARTIFACTS/authority/work-order.md" | awk '{print $1}')
+printf '{"specHash":"sha256:%s"}\n' "$RUNTIME_SUM" > "$RUNTIME_ARTIFACTS/authority/run-authority.json"
+git -C "$RUNTIME_REPO" rev-parse HEAD > "$RUNTIME_ARTIFACTS/run-scope-merge-base.txt"
+YAML_BEFORE=$(sha256sum "$RUNTIME_REPO/.github/workflows/ce-change-scope-gate.yml")
 OUT=$(cd "$RUNTIME_REPO" && ARTIFACTS_DIR="$RUNTIME_ARTIFACTS" bash "$GATE_SCRIPT" 2>&1)
 RC=$?
-if [ "$RC" -ne 0 ] && grep -q 'ASCII GATE FAILED' <<< "$OUT"; then
-  pass "actual gate rejects run-authored non-ASCII"
+YAML_AFTER=$(sha256sum "$RUNTIME_REPO/.github/workflows/ce-change-scope-gate.yml")
+if [ "$RC" -ne 0 ] && grep -q 'ASCII GATE FAILED' <<< "$OUT" && [ "$YAML_BEFORE" = "$YAML_AFTER" ]; then
+  pass "actual gate rejects run-authored non-ASCII without rewriting bytes"
 else
-  fail "actual gate rejects run-authored non-ASCII" "rc=$RC output=[$OUT]"
-fi
-
-(cd "$RUNTIME_REPO" && "$PYTHON_BIN" "$AUTOFIX" --files-from "$RUNTIME_ARTIFACTS/run-changed-source-files.txt" >/dev/null)
-OUT=$(cd "$RUNTIME_REPO" && ARTIFACTS_DIR="$RUNTIME_ARTIFACTS" bash "$GATE_SCRIPT" 2>&1)
-RC=$?
-if [ "$RC" -eq 0 ] && grep -q 'scanned 1 changed source file' <<< "$OUT"; then
-  pass "actual gate and autofix consume the same path list"
-else
-  fail "actual gate and autofix consume the same path list" "rc=$RC output=[$OUT]"
+  fail "actual gate rejects run-authored non-ASCII without rewriting bytes" "rc=$RC output=[$OUT]"
 fi
 
 echo ""
