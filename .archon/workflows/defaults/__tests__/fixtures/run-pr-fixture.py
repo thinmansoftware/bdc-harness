@@ -1,7 +1,9 @@
 """Run real lane bash against local bare Git and a stateful, network-free gh stub."""
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import shlex
 import subprocess
@@ -29,6 +31,7 @@ def cmd(args, cwd, env=None, check=True):
 
 
 PREFLIGHT = {'out': ''}
+ORDINARY_OUTPUTS = {}
 
 
 def node(name):
@@ -40,6 +43,7 @@ def node(name):
     # Ordinary PR ownership/adoption fixtures do not select evidence-only repair.
     # Supply the same machine outputs the engine substitutes before bash starts.
     for ref, value in {
+        **ORDINARY_OUTPUTS,
         'evidence-repair-start': '{"state":"not_applicable"}',
         'assert-implement-produced-work': '',
         'evidence-repair-verify': '{"state":"not_applicable"}',
@@ -137,7 +141,18 @@ def fixture(t):
     cmd(['git', 'push', '-q', 'origin', 'HEAD:' + unique], wt)
     artifacts = t / 'artifacts'; artifacts.mkdir()
     authority = artifacts / 'authority'; authority.mkdir()
-    write_lf(authority / 'work-order.md', 'target_repo: ' + REPO + '\n')
+    spec = 'target_repo: ' + REPO + '\nBase branch: dev\n'
+    source = 'docs/work-orders/' + WO + '.md'
+    digest = 'sha256:' + hashlib.sha256(spec.encode()).hexdigest()
+    write_lf(authority / 'work-order.md', spec)
+    write_lf(authority / 'run-authority.json',
+             json.dumps(dict(woId=WO, specSource=source, specRevision=base, specHash=digest)))
+    ORDINARY_OUTPUTS.update({
+        'read-spec': 'WO_ID=%s\nSPEC_PATH=%s\nSPEC_REVISION=%s\nSPEC_HASH=%s\n\n%s'
+                     % (WO, source, base, digest, spec),
+        'checkout-repair-target': 'REPAIR_TARGET=none',
+        'commit-and-push': 'unique_branch=' + unique,
+    })
     out = artifacts / 'node-out'; out.mkdir()
     write_lf(out / 'read-spec.out', 'WO_ID=' + WO + '\n')
     write_lf(out / 'checkout-repair-target.out', 'REPAIR_TARGET=none\n')
@@ -172,6 +187,7 @@ exit 1
     # The rebuilt lane (WO-HARNESS-JUNE-SHAPE-LANE-REBUILD-01) checks every final base against
     # the production-base list, so the guard script must resolve on every path.
     env = dict(os.environ, PATH=str(bindir) + os.pathsep + shell_path + os.environ['PATH'], ARTIFACTS_DIR=str(artifacts), ARCHON_NODE_OUT=str(out), WORKFLOW_ID='fixture-run', WO_ID=WO, USER_MESSAGE=WO, RECORDED_BASE_BRANCH='dev', BASE_BRANCH='dev', PR_FIXTURE_STATE=str(state), CAULDRON_INTERACTIVE='false', TMPDIR=str(t), TEMP=str(t), TMP=str(t), BDC_PROD_BASE_GUARD_SCRIPT=(ROOT / 'scripts/lane/prod-base-guard.sh').as_posix())
+    env['GIT_ALLOW_PROTOCOL'] = 'file'
     for key in ('GH_TOKEN', 'GITHUB_TOKEN'):
         env.pop(key, None)
     for key in list(env):
@@ -185,9 +201,18 @@ exit 1
         env['PR_FIXTURE_BIN'] = str(bindir)
     config = t / 'gh-empty'; config.mkdir()
     env['GH_CONFIG_DIR'] = str(config)
-    for tool in ('gh', 'ssh', 'curl', 'gitleaks'):
-        probe = cmd([BASH, '-c', 'export PATH="$PR_FIXTURE_BIN:$PATH"; hash -r; actual=$(command -v ' + tool + ') || exit 98; if command -v cygpath >/dev/null; then cygpath -m "$actual"; else printf "%s\\n" "$actual"; fi'], wt, env)
-        assert Path(probe.stdout.strip()).resolve() == (bindir / tool).resolve(), 'Unshimmed fixture tool: ' + tool
+    tools = ('gh', 'ssh', 'curl', 'gitleaks')
+    probe = '''
+export PATH="$PR_FIXTURE_BIN:$PATH"; hash -r
+for tool; do
+    actual=$(command -v "$tool") || exit 98
+    if command -v cygpath >/dev/null; then cygpath -m "$actual"; else printf "%s\n" "$actual"; fi
+done
+'''
+    resolved = cmd([BASH, '-c', probe, 'fixture-preflight', *tools], wt, env).stdout.splitlines()
+    expected = [(bindir / tool).as_posix() for tool in tools]
+    canonical = lambda path: os.path.normcase(os.path.normpath(path))
+    assert list(map(canonical, resolved)) == list(map(canonical, expected)), (resolved, expected)
     assert Path(cmd(['git', 'remote', 'get-url', '--push', 'origin'], wt).stdout.strip()).resolve() == bare.resolve()
     # WO-HARNESS-JUNE-SHAPE-LANE-REBUILD-01: the lane publishes (the adopt push included) only
     # through the pubg core that its first node, preflight-github-auth, defines and saves.
@@ -371,5 +396,33 @@ while [ ! -f "$HOLDER_RELEASE" ]; do sleep 0.1; done
             holder.communicate(timeout=15)
 
 
+def run_repair():
+    from concurrent.futures import ThreadPoolExecutor
+
+    runner = str(Path(__file__).with_name('june-shape-fixture.py'))
+    scenarios = sys.argv[2:] or ['verify', 'refusals', 'ordinary', 'handoff']
+    lanes = ('bdc-feature-development.yaml', 'bdc-feature-development-codex.yaml',
+             'bdc-feature-development-cursor.yaml')
+    passed = failed = 0
+    for scenario in scenarios:
+        def run(lane):
+            return cmd([sys.executable, '-B', runner, 'repair-lane', scenario, lane], ROOT, check=False)
+        # Each child has its own bare origin, state and shim directory.
+        with ThreadPoolExecutor(max_workers=len(lanes)) as pool:
+            results = list(pool.map(run, lanes))
+        for result in results:
+            print(result.stdout, end='', flush=True)
+            if result.stderr:
+                print(result.stderr, end='', file=sys.stderr)
+            counts = re.search(r'^repair-lane: (\d+) passed, (\d+) failed$', result.stdout, re.M)
+            if not counts:
+                failed += 1
+            else:
+                passed += int(counts[1])
+                failed += max(int(counts[2]), int(result.returncode != 0))
+    print('run-pr-fixture repair: %d passed, %d failed' % (passed, failed))
+    raise SystemExit(min(failed, 100))
+
+
 if __name__ == '__main__':
-    {'adopt': run_adopt, 'stale': run_stale_lock}[sys.argv[1]]()
+    {'adopt': run_adopt, 'stale': run_stale_lock, 'repair': run_repair}[sys.argv[1]]()
