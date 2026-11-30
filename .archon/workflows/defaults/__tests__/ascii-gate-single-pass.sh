@@ -24,7 +24,9 @@ extract_node_script() {
 
 lane_mode() {
   local gate="$1"
-  if grep -q 'run-changed-source-files.txt' "$gate"; then
+  if grep -q 'run-scope-merge-base.txt' "$gate"; then
+    printf '%s\n' mergescope
+  elif grep -q 'run-changed-source-files.txt' "$gate"; then
     printf '%s\n' artifact
   elif grep -q 'run-start-sha.txt' "$gate"; then
     printf '%s\n' startsha
@@ -33,10 +35,33 @@ lane_mode() {
   fi
 }
 
+write_src_authority() {
+  local art="$1"
+  mkdir -p "$art/authority"
+  {
+    echo "# WO"
+    echo
+    echo "## Scope IN"
+    echo
+    echo '- `src/`'
+    echo
+    echo "## Scope OUT"
+    echo
+    echo '- `vendor/`'
+  } > "$art/authority/work-order.md"
+  local sum
+  sum=$(sha256sum "$art/authority/work-order.md" | awk '{print $1}')
+  printf '{"specHash":"sha256:%s"}\n' "$sum" > "$art/authority/run-authority.json"
+}
+
 prepare_inputs() {
   local mode="$1" repo="$2" art="$3" scope_file="$4"
   mkdir -p "$art"
   case "$mode" in
+    mergescope)
+      git -C "$repo" rev-parse HEAD > "$art/run-scope-merge-base.txt"
+      write_src_authority "$art"
+      ;;
     artifact)
       cp "$scope_file" "$art/run-changed-source-files.txt"
       git -C "$repo" rev-parse HEAD > "$art/run-scope-sha.txt"
@@ -52,7 +77,7 @@ prepare_inputs() {
 run_gate() {
   local mode="$1" repo="$2" art="$3" gate="$4"
   case "$mode" in
-    artifact)
+    mergescope|artifact)
       (cd "$repo" && ARTIFACTS_DIR="$art" bash "$gate" 2>&1)
       ;;
     startsha)
@@ -210,7 +235,13 @@ for lane in "${LANES[@]}"; do
   OUT=$(run_gate "$mode" "$FAILREPO" "$art" "$gate")
   RC=$?
   FILES=$(printf '%s\n' "$OUT" | failed_files)
-  if [ "$RC" -ne 0 ] && [ "$FILES" = "src/f075.ts" ] && grep -q 'src/f075.ts:4:' <<< "$OUT"; then
+  if [ "$mode" = mergescope ]; then
+    if [ "$RC" -ne 0 ] && [ "$FILES" = "src/f075.ts" ]; then
+      pass "$name tracked-non-ascii-file-fails"
+    else
+      fail "$name tracked-non-ascii-file-fails" "rc=$RC files=[$FILES] output=[$OUT]"
+    fi
+  elif [ "$RC" -ne 0 ] && [ "$FILES" = "src/f075.ts" ] && grep -q 'src/f075.ts:4:' <<< "$OUT"; then
     pass "$name added-non-ascii-line-fails-with-location"
   else
     fail "$name added-non-ascii-line-fails-with-location" "rc=$RC files=[$FILES] output=[$OUT]"
@@ -221,7 +252,13 @@ for lane in "${LANES[@]}"; do
   prepare_inputs "$mode" "$DEBT" "$art" "$DEBT_SCOPE"
   OUT=$(run_gate "$mode" "$DEBT" "$art" "$gate")
   RC=$?
-  if [ "$RC" -eq 0 ] && grep -q 'ascii-gate PASS' <<< "$OUT"; then
+  if [ "$mode" = mergescope ]; then
+    if [ "$RC" -ne 0 ] && grep -q 'ASCII GATE FAILED' <<< "$OUT" && grep -q 'src/legacy.ts' <<< "$OUT"; then
+      pass "$name pre-existing-debt-fails"
+    else
+      fail "$name pre-existing-debt-fails" "rc=$RC output=[$OUT]"
+    fi
+  elif [ "$RC" -eq 0 ] && grep -q 'ascii-gate PASS' <<< "$OUT"; then
     pass "$name pre-existing-debt-passes"
   else
     fail "$name pre-existing-debt-passes" "rc=$RC output=[$OUT]"

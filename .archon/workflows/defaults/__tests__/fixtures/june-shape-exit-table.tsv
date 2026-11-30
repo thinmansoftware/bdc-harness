@@ -33,8 +33,8 @@ assert-implement-produced-work	git_cannot_count_work	HARD
 assert-implement-produced-work	git_cannot_count_work	HARD
 assert-implement-produced-work	git_cannot_count_work	HARD
 assert-implement-produced-work	git_cannot_count_work	HARD
-ascii-gate	real_non_ascii_after_autofix	HARD
-ascii-gate	real_non_ascii_after_autofix	HARD
+ascii-gate	scope_authority_missing	HARD
+ascii-gate	non_ascii_byte	HARD
 block-reclassify	git_cannot_count_worktree	HARD
 block-reclassify	git_cannot_count_worktree	HARD
 block-reclassify	git_cannot_count_worktree	HARD

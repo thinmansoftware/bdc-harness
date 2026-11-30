@@ -891,7 +891,7 @@ test('rebuilt lane schedules the idle look after manifest and before issue retur
   const result = parseWorkflow(await readFile(filename, 'utf8'), filename);
   expect(result.error).toBeNull();
   const nodes = result.workflow?.nodes ?? [];
-  expect(nodes).toHaveLength(67);
+  expect(nodes).toHaveLength(66);
   const node = (id: string) => nodes.find(candidate => candidate.id === id);
   const look = node('overseer-idle-look');
   expect(look?.depends_on).toContain('build-manifest');

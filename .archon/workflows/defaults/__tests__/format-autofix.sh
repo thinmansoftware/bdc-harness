@@ -180,30 +180,41 @@ else
   fail "unfixable syntax error prints FORMAT_STATUS=failed and does not block" "rc=$RC output=[$OUT]"
 fi
 
-# 6. Static parity: every feature-dev lane with ascii-autofix also has format-autofix.
+# 6. Feature lanes have no ascii-autofix id. format-autofix remains, and
+# run-stop-tests plus run-stop-greps still depend on it.
 ASCII_LIST="$TMP/ascii-lanes.txt"
 FORMAT_LIST="$TMP/format-lanes.txt"
-git -C "$ROOT" grep -l "id: ascii-autofix" -- .archon/workflows/defaults/bdc-feature-development*.yaml | sort > "$ASCII_LIST"
+git -C "$ROOT" grep -l "id: ascii-autofix" -- .archon/workflows/defaults/bdc-feature-development*.yaml | sort > "$ASCII_LIST" || true
 git -C "$ROOT" grep -l "id: format-autofix" -- .archon/workflows/defaults/bdc-feature-development*.yaml | sort > "$FORMAT_LIST"
-ASCII_N=$(wc -l < "$ASCII_LIST" | tr -d ' ')
+ASCII_N=$(grep -c . "$ASCII_LIST" || true)
 FORMAT_N=$(wc -l < "$FORMAT_LIST" | tr -d ' ')
 REWIRE_N=$(git -C "$ROOT" grep -l "depends_on: \[format-autofix\]" -- .archon/workflows/defaults/bdc-feature-development*.yaml | wc -l | tr -d ' ')
+RST_REWIRE_N=0
 RSG_REWIRE_N=0
 for lane in "${LANES[@]}"; do
   if awk '
+    $0 == "  - id: run-stop-tests" { grab=1; next }
+    grab && /^    depends_on: / && index($0, "format-autofix") { found=1; exit }
+    grab && $0 ~ /^  - id: / { exit }
+    END { exit found ? 0 : 1 }
+  ' "$DEFAULTS/$lane"; then
+    RST_REWIRE_N=$((RST_REWIRE_N + 1))
+  fi
+  if awk '
     $0 == "  - id: run-stop-greps" { grab=1; next }
-    grab && $0 == "    depends_on: [format-autofix]" { found=1; exit }
+    grab && /^    depends_on: / && index($0, "format-autofix") { found=1; exit }
     grab && $0 ~ /^  - id: / { exit }
     END { exit found ? 0 : 1 }
   ' "$DEFAULTS/$lane"; then
     RSG_REWIRE_N=$((RSG_REWIRE_N + 1))
   fi
 done
-if [ "$ASCII_N" = "12" ] && [ "$FORMAT_N" = "12" ] && cmp -s "$ASCII_LIST" "$FORMAT_LIST" \
-  && [ "$REWIRE_N" = "12" ] && [ "$RSG_REWIRE_N" = "12" ]; then
-  pass "12 lanes with ascii-autofix also have format-autofix; run-stop-tests and run-stop-greps both depend on it"
+LANE_N=${#LANES[@]}
+if [ "$ASCII_N" = "0" ] && [ "$FORMAT_N" = "$LANE_N" ] && [ "$REWIRE_N" = "$LANE_N" ] \
+  && [ "$RST_REWIRE_N" = "$LANE_N" ] && [ "$RSG_REWIRE_N" = "$LANE_N" ]; then
+  pass "no feature-lane ascii-autofix; format-autofix remains and run-stop-tests and run-stop-greps depend on it"
 else
-  fail "12 lanes with ascii-autofix also have format-autofix; run-stop-tests and run-stop-greps both depend on it" "ascii=$ASCII_N format=$FORMAT_N rewire=$REWIRE_N rsg=$RSG_REWIRE_N"
+  fail "no feature-lane ascii-autofix; format-autofix remains and run-stop-tests and run-stop-greps depend on it" "ascii=$ASCII_N format=$FORMAT_N rewire=$REWIRE_N rst=$RST_REWIRE_N rsg=$RSG_REWIRE_N lanes=$LANE_N"
 fi
 
 # 7. Filename with a space is one path; files outside the list stay untouched.

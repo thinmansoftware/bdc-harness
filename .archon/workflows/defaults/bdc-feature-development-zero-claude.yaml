@@ -1630,14 +1630,6 @@ nodes:
       fi
       exit 0
 
-  # ascii-autofix (WO-HARNESS-ASCII-AUTOFIX-WIRE-AND-CLEANUP-01, 2026-06-24).
-  # TOTAL fixer that runs BEFORE ascii-gate. Two tiers: SUBS (semantic map: em-dash,
-  # arrows, box-drawing, etc.) then STRIP fallback (any remaining codepoint >= 0x80
-  # is removed and logged). Output is guaranteed pure ASCII by construction, so the
-  # downstream ascii-gate becomes a verification that cannot fail on agent-leaked
-  # non-ASCII. Exit 0 always (gate is the backstop if the fixer ever has a bug).
-  # Anchor: WO-HARNESS-CAULDRON-PR-MANIFEST-AUTOFILL-01 failed the gate three times
-  # because the agent leaked U+2192 arrows + em-dashes into the YAML it was editing.
   - id: derive-run-source-scope
     persona: major-build
     depends_on: [assert-implement-produced-work]
@@ -1686,36 +1678,6 @@ nodes:
       trap - EXIT
       COUNT=$(grep -c . "$LIST_FILE" || true)
       echo "RUN_CHANGED_SOURCE_FILES=$COUNT"
-
-  - id: ascii-autofix
-    persona: major-build
-    depends_on: [derive-run-source-scope]
-    bash: |
-      set -uo pipefail
-      WT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-      cd "$WT"
-      if ! command -v python3 >/dev/null 2>&1; then
-        echo "ascii-autofix: WARN -- python3 not found, skipping normalization"
-        exit 0
-      fi
-      if [ ! -f harness/scripts/ascii-autofix.py ]; then
-        echo "ascii-autofix: WARN -- autofix script not present in this repo, skipping"
-        exit 0
-      fi
-      SCOPE_FILE="$ARTIFACTS_DIR/run-changed-source-files.txt"
-      if [ ! -f "$SCOPE_FILE" ]; then
-        echo "scope_authority_missing: changed-source list is missing" >&2
-        exit 1
-      fi
-      # Run the total fixer; prefix every output line for node log clarity.
-      if ! python3 harness/scripts/ascii-autofix.py --files-from "$SCOPE_FILE" 2>&1 | while IFS= read -r line; do
-        echo "ascii-autofix: $line"
-      done; then
-        echo "ascii-autofix: authoritative scope rejected" >&2
-        exit 1
-      fi
-      exit 0
-
   # ascii-gate (Rule 13 mechanical enforcement, 2026-06-04 -- WO-HARNESS-CAULDRON-ASCII-ENFORCEMENT).
   # WHY THIS EXISTS: the BDC ASCII-only-source rule lived only in John's personal Windows
   # ~/.paid-seat/paid-seat.md + a host-side hookify rule. Neither reaches a Cauldron build agent
@@ -1726,163 +1688,290 @@ nodes:
   # deterministically: it FAILS the build (load_bearing, exit 1) if any changed source file
   # contains a non-ASCII byte. Runs AFTER implement/repair confirmed real work, BEFORE the
   # review + commit-and-push + PR chain, so a violating build never opens a PR / reaches dev.
-  # Updated 2026-06-24 (WO-HARNESS-ASCII-AUTOFIX-WIRE-AND-CLEANUP-01): now runs AFTER the
-  # ascii-autofix TOTAL fixer, so this gate is a verification that should always PASS.
-  # Kept as a cheap defense-in-depth assertion: if the fixer ever has a bug, this catches it.
+  # The gate is read-only. It intersects the merge-base diff with Scope IN and fails
+  # on bytes above 0x7F.
   # Anchor: a paid-seat-authored UI build put 87 non-ASCII chars into packages/web and merged.
   - id: ascii-gate
-    depends_on: [ascii-autofix]
+    depends_on: [derive-run-source-scope]
     trigger_rule: all_done
     persona: major-build
     load_bearing: true
     bash: |
       set -uo pipefail
-      # Consume the exact path list already used by ascii-autofix. Never recompute scope.
-      WT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-      cd "$WT"
-      SCOPE_SHA_FILE="$ARTIFACTS_DIR/run-scope-sha.txt"
-      SCOPE_FILE="$ARTIFACTS_DIR/run-changed-source-files.txt"
-      if [ ! -s "$SCOPE_SHA_FILE" ]; then
-        echo "scope_authority_missing: run scope SHA is missing" >&2
+      # Read-only ASCII gate. Intersect the net worktree-vs-merge-base diff
+      # with Scope IN. Fail on any byte above 0x7F. Never rewrite checkout bytes.
+      scope_authority_missing() {
+        echo "scope_authority_missing: $1" >&2
         exit 1
-      fi
-      SCOPE_SHA=$(cat "$SCOPE_SHA_FILE")
-      case "$SCOPE_SHA" in
-        *[!0-9a-f]*|'')
-          echo "scope_authority_missing: run scope SHA is invalid" >&2
-          exit 1
-          ;;
+      }
+      WT=$(git rev-parse --show-toplevel 2>/dev/null) || scope_authority_missing "assigned worktree unavailable"
+      cd "$WT" || scope_authority_missing "assigned worktree unavailable"
+      AUTH_JSON="$ARTIFACTS_DIR/authority/run-authority.json"
+      WO_MD="$ARTIFACTS_DIR/authority/work-order.md"
+      [ -s "$AUTH_JSON" ] || scope_authority_missing "run-authority.json is missing or empty"
+      [ -s "$WO_MD" ] || scope_authority_missing "work-order.md is missing or empty"
+      WO_SUM=$(sha256sum "$WO_MD" | awk '{print $1}') || scope_authority_missing "work-order.md hash failed"
+      SPEC_HASH=$(jq -er '.specHash' "$AUTH_JSON" 2>/dev/null) || scope_authority_missing "specHash unreadable"
+      [ "$SPEC_HASH" = "sha256:${WO_SUM}" ] || scope_authority_missing "specHash does not match work-order.md"
+      MB_FILE="$ARTIFACTS_DIR/run-scope-merge-base.txt"
+      [ -s "$MB_FILE" ] || scope_authority_missing "run-scope-merge-base.txt is missing or empty"
+      mapfile -t MB_ALL < "$MB_FILE"
+      [ "${#MB_ALL[@]}" -eq 1 ] || scope_authority_missing "run-scope-merge-base.txt is malformed"
+      MERGE_BASE="${MB_ALL[0]}"
+      case "$MERGE_BASE" in
+        *[!0-9a-f]*|'') scope_authority_missing "run-scope-merge-base.txt is malformed" ;;
       esac
-      if [ "${#SCOPE_SHA}" -ne 40 ] || ! git cat-file -e "${SCOPE_SHA}^{commit}" 2>/dev/null; then
-        echo "scope_authority_missing: run scope SHA is not a commit" >&2
-        exit 1
-      fi
-      if [ ! -f "$SCOPE_FILE" ]; then
-        echo "scope_authority_missing: changed-source list is missing" >&2
-        exit 1
-      fi
-      if [ ! -s "$SCOPE_FILE" ]; then
-        echo "ascii-gate PASS (no changed source files to scan)"
-        exit 0
-      fi
-      INVALID_SCOPE=$(mktemp)
-      while IFS= read -r f; do
-        [ -z "$f" ] && continue
-        case "$f" in
-          /*|..|../*|*/../*) printf '%s\n' "$f" >> "$INVALID_SCOPE" ;;
-          *) [ -f "$f" ] || printf '%s\n' "$f" >> "$INVALID_SCOPE" ;;
-        esac
-      done < "$SCOPE_FILE"
-      if [ -s "$INVALID_SCOPE" ]; then
-        echo "scope_authority_missing: invalid or missing changed-source path" >&2
-        cat "$INVALID_SCOPE" >&2
-        rm -f "$INVALID_SCOPE"
-        exit 1
-      fi
-      rm -f "$INVALID_SCOPE"
-      # Portable non-ASCII detector. grep -P is not present in every build image, so probe
-      # it once and fall back to perl, then to an LC_ALL=C byte-class grep.
-      GREP_P_OK=0
-      if printf 'a\xe2\x80\x94b\n' | grep -qP "[^\x00-\x7F]" 2>/dev/null; then GREP_P_OK=1; fi
-      detect() {
-        f="$1"
-        if [ "$GREP_P_OK" = "1" ]; then
-          grep -lP "[^\x00-\x7F]" "$f" >/dev/null 2>&1 && return 1
-        elif command -v perl >/dev/null 2>&1; then
-          perl -ne 'exit 1 if /[^\x00-\x7F]/' "$f" || return 1
+      [ "${#MERGE_BASE}" -eq 40 ] || scope_authority_missing "run-scope-merge-base.txt is malformed"
+      git cat-file -e "${MERGE_BASE}^{commit}" 2>/dev/null || scope_authority_missing "run-scope-merge-base.txt is not a commit"
+      CAND=$(mktemp)
+      SECTION=$(mktemp)
+      SCOPE_PATTERNS=$(mktemp)
+      FILTERED=$(mktemp)
+      INSPECT=$(mktemp)
+      HITS=$(mktemp)
+      trap 'rm -f "$CAND" "$SECTION" "$SCOPE_PATTERNS" "$FILTERED" "$INSPECT" "$HITS"' EXIT
+      # Net prospective diff: worktree versus the merge base, plus untracked
+      # files. A path restored to merge-base bytes is excluded even when HEAD
+      # still differs from the merge base.
+      # NUL-delimited paths. Git's default core.quotePath quotes bytes above
+      # 0x7F in newline output, so a scoped non-ASCII path is skipped and its
+      # non-ASCII contents pass. -z keeps the raw path.
+      git diff -z --name-only --diff-filter=ACMRT "$MERGE_BASE" > "$CAND"
+      rc=$?
+      [ "$rc" -le 1 ] || scope_authority_missing "candidate collection failed"
+      git ls-files -z --others --exclude-standard >> "$CAND" || scope_authority_missing "candidate collection failed"
+      LC_ALL=C sort -zu "$CAND" -o "$CAND" || scope_authority_missing "candidate collection failed"
+      heading_count=0
+      in_section=0
+      while IFS= read -r line || [ -n "$line" ]; do
+        if [[ "$line" =~ ^#+[[:space:]] ]]; then
+          if [[ "$line" == *"Scope IN"* ]]; then
+            heading_count=$((heading_count + 1))
+            in_section=1
+            continue
+          fi
+          if [ "$in_section" -eq 1 ]; then
+            in_section=0
+          fi
+          continue
+        fi
+        if [ "$in_section" -eq 1 ]; then
+          printf '%s\n' "$line" >> "$SECTION"
+        fi
+      done < "$WO_MD"
+      [ "$heading_count" -eq 1 ] || scope_authority_missing "WO Scope IN heading is missing or ambiguous"
+      extract_scope_candidates() {
+        local item="$1" cut colon_part dash_part first rest
+        local span residue tok found spans count shaped plain_bad
+        if [[ "$item" == *'`'* ]]; then
+          rest="$item"
+          residue=""
+          spans=""
+          found=0
+          while [[ "$rest" == *'`'* ]]; do
+            residue="${residue}${rest%%\`*}"
+            rest="${rest#*\`}"
+            [[ "$rest" == *'`'* ]] || return 1
+            span="${rest%%\`*}"
+            rest="${rest#*\`}"
+            [ -n "$span" ] || return 1
+            spans="${spans}${span}"$'\n'
+            found=1
+          done
+          [ "$found" -eq 1 ] || return 1
+          residue="${residue}${rest}"
+          # Backtick spans are explicit paths. A leftover path-shaped token
+          # (slash, dot, or glob) is ambiguous -- do not drop it.
+          set -f
+          for tok in $residue; do
+            if [[ "$tok" == *'/'* || "$tok" == *'.'* || "$tok" == *'*'* || "$tok" == *'?'* ]]; then
+              set +f
+              return 2
+            fi
+          done
+          set +f
+          printf '%s' "$spans"
+          return 0
+        fi
+        colon_part="${item%%:*}"
+        dash_part="${item%% -- *}"
+        if [ "$colon_part" != "$item" ] || [ "$dash_part" != "$item" ]; then
+          if [ "$colon_part" != "$item" ] && [ "$dash_part" != "$item" ]; then
+            if [ "${#colon_part}" -le "${#dash_part}" ]; then
+              cut="$colon_part"
+            else
+              cut="$dash_part"
+            fi
+          elif [ "$colon_part" != "$item" ]; then
+            cut="$colon_part"
+          else
+            cut="$dash_part"
+          fi
+          # Every path-shaped token is an explicit path. Connectors
+          # (and, or, plus, &) may sit between them. Any other extra word
+          # is ambiguous: do not keep the first path and drop the rest.
+          count=0
+          shaped=0
+          plain_bad=0
+          set -f
+          for tok in $cut; do
+            count=$((count + 1))
+            if [[ "$tok" == *'/'* || "$tok" == *'.'* || "$tok" == *'*'* || "$tok" == *'?'* ]]; then
+              shaped=$((shaped + 1))
+            elif [ "$tok" != "and" ] && [ "$tok" != "or" ] && [ "$tok" != "plus" ] && [ "$tok" != "&" ]; then
+              plain_bad=$((plain_bad + 1))
+            fi
+          done
+          if [ "$count" -eq 0 ]; then
+            set +f
+            return 1
+          fi
+          if [ "$count" -gt 1 ] && { [ "$plain_bad" -gt 0 ] || [ "$shaped" -eq 0 ]; }; then
+            set +f
+            return 2
+          fi
+          for tok in $cut; do
+            if [ "$count" -eq 1 ] || [[ "$tok" == *'/'* || "$tok" == *'.'* || "$tok" == *'*'* || "$tok" == *'?'* ]]; then
+              printf '%s\n' "$tok"
+            fi
+          done
+          set +f
+          return 0
+        fi
+        read -r first rest <<< "$item"
+        [ -n "$first" ] || return 1
+        [ -z "$rest" ] || return 1
+        printf '%s\n' "$first"
+        return 0
+      }
+      accept_scope_candidate() {
+        local c="$1" bare
+        [ -n "$c" ] || return 1
+        [[ "$c" == /* ]] && return 1
+        [[ "$c" == *"://"* ]] && return 1
+        [[ "$c" == *".."* ]] && return 1
+        [[ "$c" == *[[:space:]]* ]] && return 1
+        bare="${c%/}"
+        [ -n "$bare" ] || return 1
+        [[ "$bare" =~ ^[A-Za-z0-9._*?@+-]+(/[A-Za-z0-9._*?@+-]+)*$ ]] || return 1
+        return 0
+      }
+      classify_scope_candidate() {
+        local c="${1%/}" base
+        base="${c##*/}"
+        if [[ "$c" == *'*'* || "$c" == *'?'* ]]; then
+          printf 'glob\t%s\n' "$c"
+        elif [[ "$base" == *.* ]]; then
+          printf 'exact\t%s\n' "$c"
         else
-          # Locale-independent: any byte >= 0x80 is non-ASCII. od is in coreutils everywhere
-          # (LC_ALL=C grep -P errors out: "-P supports only unibyte and UTF-8 locales").
-          od -An -tu1 "$f" 2>/dev/null | tr ' ' '\n' | grep -qE '^(12[89]|1[3-9][0-9]|2[0-4][0-9]|25[0-5])$' && return 1
+          printf 'dir\t%s\n' "$c"
+        fi
+      }
+      while IFS= read -r line || [ -n "$line" ]; do
+        if [[ "$line" =~ ^[[:space:]]*[-*][[:space:]]+(.*)$ ]]; then
+          item="${BASH_REMATCH[1]}"
+          item_rc=0
+          item_out=$(extract_scope_candidates "$item") || item_rc=$?
+          if [ "$item_rc" -eq 2 ]; then
+            scope_authority_missing "WO Scope IN item is ambiguous"
+          fi
+          if [ "$item_rc" -ne 0 ]; then
+            scope_authority_missing "WO Scope IN item is not a path"
+          fi
+          [ -n "$item_out" ] || scope_authority_missing "WO Scope IN item is not a path"
+          while IFS= read -r candidate; do
+            [ -n "$candidate" ] || scope_authority_missing "WO Scope IN item is not a path"
+            accept_scope_candidate "$candidate" || scope_authority_missing "WO Scope IN item is not a path"
+            classify_scope_candidate "$candidate" >> "$SCOPE_PATTERNS"
+          done <<< "$item_out"
+        fi
+      done < "$SECTION"
+      [ -s "$SCOPE_PATTERNS" ] || scope_authority_missing "WO Scope IN path authority is missing or unparseable"
+      path_in_scope() {
+        local path="$1" kind pat
+        while IFS="$(printf '\t')" read -r kind pat; do
+          [ -n "$kind" ] || continue
+          case "$kind" in
+            glob)
+              set -f
+              case "$path" in
+                $pat) set +f; return 0 ;;
+              esac
+              set +f
+              ;;
+            exact)
+              [ "$path" = "$pat" ] && return 0
+              ;;
+            dir)
+              case "$path" in
+                "$pat"|"$pat"/*) return 0 ;;
+              esac
+              ;;
+          esac
+        done < "$SCOPE_PATTERNS"
+        return 1
+      }
+      source_path() {
+        # Same predicate as the historical line awk, on one raw path.
+        local path="$1"
+        case "$path" in
+          *.js|*.jsx|*.ts|*.tsx|*.mjs|*.cjs|*.html|*.sh|*.bash|*.gs|*.yaml|*.yml) ;;
+          *) return 1 ;;
+        esac
+        case "$path" in
+          *.generated.ts|*.generated.js|*.snap|*bundled-defaults.generated.*|*/__snapshots__/*) return 1 ;;
+        esac
+        return 0
+      }
+      : > "$FILTERED"
+      while IFS= read -r -d '' path || [ -n "$path" ]; do
+        [ -n "$path" ] || continue
+        if path_in_scope "$path"; then
+          printf '%s\0' "$path" >> "$FILTERED"
+        fi
+      done < "$CAND"
+      : > "$INSPECT"
+      while IFS= read -r -d '' path || [ -n "$path" ]; do
+        [ -n "$path" ] || continue
+        if source_path "$path"; then
+          printf '%s\0' "$path" >> "$INSPECT"
+        fi
+      done < "$FILTERED"
+      detect() {
+        # Byte test, not a character class. A UTF-8 locale regex misses
+        # invalid bytes such as 0xFF. tr in the C locale deletes 0x00-0x7F
+        # and leaves any higher byte.
+        f="$1"
+        local high
+        high=$(LC_ALL=C tr -d '\0-\177' < "$f") || return 1
+        if [ -n "$high" ]; then
+          return 1
         fi
         return 0
       }
-      report_whole_file() {
-        f="$1"
-        if [ "$GREP_P_OK" = "1" ]; then
-          grep -nP "[^\x00-\x7F]" "$f" 2>/dev/null | head -5 | sed "s|^|${f}:|" >> "$DETAILFILE"
-        elif command -v perl >/dev/null 2>&1; then
-          perl -ne 'print "'"$f"':$.: $_" if /[^\x00-\x7F]/' "$f" 2>/dev/null | head -5 >> "$DETAILFILE"
+      : > "$HITS"
+      SCANNED=0
+      while IFS= read -r -d '' f || [ -n "$f" ]; do
+        [ -n "$f" ] || continue
+        [ -L "$f" ] && continue
+        [ -f "$f" ] || continue
+        echo "ascii-gate: scan $f"
+        SCANNED=$((SCANNED + 1))
+        if ! detect "$f"; then
+          printf '%s\n' "$f" >> "$HITS"
         fi
-      }
-      # One git diff for every tracked scope path. No pathspec: a destination-only
-      # pathspec reports renames as new files and would judge pre-existing bytes.
-      # awk keeps hits limited to paths listed in the scope file.
-      scan_diff_once() {
-        base="$1"
-        scope_list="$2"
-        [ -n "$base" ] || return 0
-        [ -s "$scope_list" ] || return 0
-        git -c core.pager=cat diff -U0 --no-color --find-renames "$base" -- 2>/dev/null \
-          | LC_ALL=C awk -v hitfile="$HITFILE" -v detailfile="$DETAILFILE" -v scopefile="$scope_list" '
-            BEGIN {
-              while ((getline p < scopefile) > 0) {
-                if (p != "") scope[p] = 1
-              }
-              close(scopefile)
-              current = ""
-              in_scope = 0
-              new_line = 0
-            }
-            substr($0, 1, 3) == "+++" {
-              path = substr($0, 5)
-              if (substr(path, 1, 2) == "b/") path = substr(path, 3)
-              if (path == "/dev/null") path = ""
-              current = path
-              in_scope = 0
-              if (current != "" && (current in scope)) in_scope = 1
-              new_line = 0
-              next
-            }
-            substr($0, 1, 2) == "@@" {
-              new_line = 0
-              if (in_scope && match($0, /\+[0-9]+/)) {
-                new_line = substr($0, RSTART + 1, RLENGTH - 1) + 0
-              }
-              next
-            }
-            substr($0, 1, 1) == "+" {
-              if (!in_scope) next
-              text = substr($0, 2)
-              if (text ~ /[\200-\377]/) {
-                print current >> hitfile
-                print current ":" new_line ":" text >> detailfile
-              }
-              if (new_line > 0) new_line++
-              next
-            }
-          '
-      }
-      HITFILE=$(mktemp)
-      DETAILFILE=$(mktemp)
-      UNTRACKED_LIST=$(mktemp)
-      TRACKED_SCOPE=$(mktemp)
-      trap 'rm -f "$HITFILE" "$DETAILFILE" "$UNTRACKED_LIST" "$TRACKED_SCOPE"' EXIT
-      git ls-files --others --exclude-standard > "$UNTRACKED_LIST"
-      awk 'FILENAME == ARGV[1] { if ($0 != "") u[$0] = 1; next } $0 != "" && !($0 in u) { print }' "$UNTRACKED_LIST" "$SCOPE_FILE" > "$TRACKED_SCOPE"
-      awk 'FILENAME == ARGV[1] { if ($0 != "") u[$0] = 1; next } $0 != "" && ($0 in u) { print }' "$UNTRACKED_LIST" "$SCOPE_FILE" \
-        | while IFS= read -r f; do
-          if ! detect "$f"; then
-            printf '%s\n' "$f" >> "$HITFILE"
-            report_whole_file "$f"
-          fi
-        done
-      scan_diff_once "$SCOPE_SHA" "$TRACKED_SCOPE"
-      if [ -s "$HITFILE" ]; then
+      done < "$INSPECT"
+      if [ -s "$HITS" ]; then
         echo "ASCII GATE FAILED -- non-ASCII bytes in changed source file(s):" >&2
-        LC_ALL=C sort -u "$HITFILE" >&2
-        if [ -s "$DETAILFILE" ]; then
-          echo "--- offending lines (first 5 per file) ---" >&2
-          awk -F: '!seen[$1]++ { count[$1]=0 } count[$1] < 5 { print; count[$1]++ }' "$DETAILFILE" >&2
-        fi
-        echo "Fix: em-dash/en-dash -> --, smart quotes -> ' and \", ellipsis -> ..., middot -> | or -, nbsp -> space, Unicode minus -> -. No emojis in source." >&2
-        echo "See harness/policies/agent-behavior.md (Code Standards / Rule 13). This gate is load_bearing: the build fails until every changed source file is pure ASCII." >&2
+        LC_ALL=C sort -u "$HITS" >&2
         exit 1
       fi
-      COUNT=$(grep -c . "$SCOPE_FILE" || true)
-      echo "ascii-gate PASS (scanned $COUNT changed source file(s), all ASCII)"
+      if [ "$SCANNED" -eq 0 ]; then
+        echo "ascii-gate PASS (no changed source files to scan)"
+        exit 0
+      fi
+      echo "ascii-gate PASS (scanned $SCANNED changed source file(s), all ASCII)"
       exit 0
-
   - id: format-autofix
     persona: major-build
     depends_on: [ascii-gate]
