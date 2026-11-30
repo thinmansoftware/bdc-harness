@@ -6236,11 +6236,145 @@ nodes:
         *'"state":"evidence_only"'*)
           ER_URL=$(printf '%s' "$ER_MODE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["prUrl"])')
           echo "PR_URL=$ER_URL"
+          echo "OPEN_PR_MODE=evidence_only"
           exit 0
           ;;
         *'"state":"ordinary"'*) ;;
         *) echo 'operator_handoff: evidence repair source/head changed; no commit or new PR' >&2; exit 1 ;;
       esac
+      # ---- BEGIN declared repair verification ----
+      REPAIR_SPEC_OUT=$read-spec.output
+      REPAIR_CHECKOUT_OUT=$checkout-repair-target.output
+      REPAIR_PUBLISH_OUT=$commit-and-push.output
+      REPAIR_OPEN=$(printf '%s' "$REPAIR_SPEC_OUT" | python3 -c '
+      import hashlib, json, os, re, subprocess, sys, tempfile, time
+      from pathlib import Path
+
+      def refuse(reason):
+          sys.exit("ERROR: " + reason)
+
+      def text(args):
+          result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+          return result.stdout.strip() if result.returncode == 0 else ""
+
+      def field(lines, name):
+          matches = [line[len(name) + 1:] for line in lines if line.startswith(name + "=")]
+          if len(matches) != 1 or not matches[0] or matches[0] != matches[0].strip():
+              refuse("repair_target_unauthorized: missing or ambiguous " + name)
+          return matches[0]
+
+      def repo_from_remote(value):
+          tail = re.fullmatch(r"(?:https://(?:[^/\s@]+@)?github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", value, re.I)
+          return tail[1].removesuffix(".git").lower() if tail else ""
+
+      try:
+          artifacts = Path(os.environ["ARTIFACTS_DIR"])
+          manifest = json.loads((artifacts / "authority/run-authority.json").read_bytes())
+          data = (artifacts / "authority/work-order.md").read_bytes()
+          preamble = sys.stdin.read().split("\n\n", 1)[0].splitlines()
+          for key, prop in (("WO_ID", "woId"), ("SPEC_PATH", "specSource"),
+                            ("SPEC_REVISION", "specRevision"), ("SPEC_HASH", "specHash")):
+              if field(preamble, key) != manifest[prop]:
+                  refuse("repair_authority_mismatch: " + key)
+          if not re.fullmatch(r"WO-[A-Z0-9-]+", manifest["woId"]) or (
+              "sha256:" + hashlib.sha256(data).hexdigest() != manifest["specHash"]
+          ):
+              refuse("repair_authority_mismatch: spec bytes")
+
+          spec_lines = data.decode("utf-8").splitlines()
+          declarations = [line for line in spec_lines if re.match(r"\s*Repair target\b", line, re.I)]
+          checkout = [line for line in sys.argv[1].splitlines() if re.match(r"\s*REPAIR_TARGET(?:\b|_)", line)]
+          if not declarations:
+              if checkout != ["REPAIR_TARGET=none"]:
+                  refuse("repair_target_unauthorized: no declaration and no ordinary checkout proof")
+              print("OPEN_PR_MODE=ordinary")
+              sys.exit(0)
+          declaration = re.fullmatch(r"\s*Repair target:\s*PR #([1-9][0-9]*)\s+\(branch ([^\s]+)\)\s*", declarations[0])
+          if len(declarations) != 1 or not declaration:
+              refuse("repair_target_unauthorized: malformed or duplicate declaration")
+          number, branch = declaration.groups()
+          lease = field(checkout, "REPAIR_TARGET_LEASE_SHA").lower()
+          if (len(checkout) != 3 or field(checkout, "REPAIR_TARGET") != "#" + number
+              or field(checkout, "REPAIR_TARGET_BRANCH") != branch
+              or not re.fullmatch(r"[0-9a-f]{40}", lease)
+              or text(["git", "check-ref-format", "--normalize", "refs/heads/" + branch]) != "refs/heads/" + branch
+              or field(sys.argv[2].splitlines(), "unique_branch") != branch):
+              refuse("repair_target_unauthorized: checkout or published branch differs")
+
+          repo_fields = [line for line in spec_lines if re.match(r"\s*(?:target_repo\s*:|(?:\*\*)?Target repo:)", line, re.I)]
+          repo_match = re.fullmatch(r"\s*(?:target_repo\s*:|Target repo:|\*\*Target repo:\*\*)\s*(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)|\x60([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\x60)\s*", repo_fields[0], re.I) if len(repo_fields) == 1 else None
+          if not repo_match:
+              refuse("repair_target_unauthorized: missing or ambiguous specification repository")
+          repo = next(value for value in repo_match.groups() if value)
+          origin = text(["git", "config", "--get-all", "remote.origin.url"])
+          base = os.environ.get("RECORDED_BASE_BRANCH", "")
+          run = os.environ["WORKFLOW_ID"]
+          frozen_repo = manifest["canonicalRemote"]
+          if (repo_from_remote(origin) != repo.lower()
+              or (repo_from_remote(frozen_repo) or frozen_repo.lower()) != repo.lower()
+              or not base or manifest["baseBranch"] != base or manifest["runId"] != run):
+              refuse("repair_target_unauthorized: wrong origin, recorded base or run")
+          base_fields = [line for line in spec_lines if re.match(r"\s*(?:base_branch\s*:|(?:\*\*)?Base branch:)", line, re.I)]
+          if base_fields and (len(base_fields) != 1 or not re.fullmatch(
+              r"\s*(?i:base_branch\s*:|Base branch:|\*\*Base branch:\*\*)\s*(?:" + re.escape(base) + r"|\x60" + re.escape(base) + r"\x60)\s*",
+              base_fields[0]
+          )):
+              refuse("repair_target_unauthorized: declared base differs")
+          head = text(["git", "rev-parse", "--verify", "HEAD^{commit}"])
+          if not re.fullmatch(r"[0-9a-f]{40}", head) or subprocess.run(
+              ["git", "merge-base", "--is-ancestor", lease, head],
+              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+          ).returncode:
+              refuse("repair_target_unauthorized: lease is not ancestral to local HEAD")
+          delays = os.environ.get("OPEN_PR_REPAIR_HEAD_WAITS", "5 10")
+          if not re.fullmatch(r"[0-9]{1,2} [0-9]{1,2}", delays):
+              refuse("repair_target_verification_failed: invalid reread waits")
+          fields = "number,url,state,headRefName,headRefOid,baseRefName,isCrossRepository,headRepositoryOwner,headRepository"
+          url = "https://github.com/" + repo + "/pull/" + number
+          for attempt_delay in [0, *map(int, delays.split())]:
+              if attempt_delay:
+                  time.sleep(attempt_delay)
+              remote = text(["git", "ls-remote", "--exit-code", "origin", "refs/heads/" + branch])
+              raw = text(["bash", "-c", "exec gh \"$@\"", "repair-pr-view", "pr", "view", number, "--repo", repo, "--json", fields])
+              if not raw:
+                  continue
+              pr = json.loads(raw)
+              if (pr["number"] != int(number) or pr["url"].lower() != url.lower() or pr["state"] != "OPEN"
+                  or pr["headRefName"] != branch or pr["baseRefName"] != base or pr["isCrossRepository"] is not False
+                  or (pr["headRepositoryOwner"]["login"] + "/" + pr["headRepository"]["name"]).lower() != repo.lower()):
+                  refuse("repair_target_unauthorized: live PR identity, scope or state differs")
+              if remote == head + "\trefs/heads/" + branch and pr["headRefOid"] == head:
+                  break
+          else:
+              refuse("repair_target_head_mismatch: origin branch and live PR must both match local HEAD")
+          if text(["git", "rev-parse", "--verify", "HEAD^{commit}"]) != head:
+              refuse("repair_target_head_mismatch: local HEAD moved during verification")
+          url = pr["url"]
+          record = dict(number=int(number), url=url, head_branch=branch, base=base, wo_id=manifest["woId"], run_id=run, repo=repo)
+          path = artifacts / "run-pr.json"
+          if not path.exists():
+              with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=artifacts, delete=False) as stream:
+                  tmp = Path(stream.name)
+                  json.dump(record, stream)
+              try:
+                  os.link(tmp, path)
+              except FileExistsError:
+                  pass
+              finally:
+                  tmp.unlink()
+          if json.loads(path.read_bytes()) != record:
+              refuse("repair_target_verification_failed: conflicting local PR record")
+          receipt = dict(run=run, repo=repo, number=int(number), url=url, branch=branch, base=base, lease=lease, head=head)
+          print("PR_URL=" + url)
+          print("OPEN_PR_MODE=repair_verified")
+          print("REPAIR_VERIFICATION_RECEIPT=" + json.dumps(receipt, separators=(",", ":")))
+          print("open-pr: verified declared repair target " + url + " (no create, no adoption)")
+      except (ValueError, KeyError, TypeError, AttributeError, OSError):
+          refuse("repair_target_verification_failed: authority or PR readback unavailable")
+      ' "$REPAIR_CHECKOUT_OUT" "$REPAIR_PUBLISH_OUT") || exit 1
+      printf '%s\n' "$REPAIR_OPEN"
+      [ "$REPAIR_OPEN" = "OPEN_PR_MODE=ordinary" ] || exit 0
+      # ---- END declared repair verification ----
       RPR_ORIGINAL_RUN_BRANCH="$(git symbolic-ref --quiet --short HEAD || true)"
       # 2026-05-16 quote-fix: see commit-and-push for rationale.
       DECIDE_OUTPUT=$(cat "$ARCHON_NODE_OUT/decide-push-target.out")
@@ -7396,6 +7530,22 @@ nodes:
     bash: |
       set -euo pipefail
 
+      # A URL is not authority to write to a repair target.
+      REPAIR_OPEN_OUT=$open-pr-if-needed.output
+      REPAIR_MODE=$(printf '%s\n' "$REPAIR_OPEN_OUT" | sed -n 's/^OPEN_PR_MODE=//p')
+      case "$REPAIR_MODE" in
+        ordinary|evidence_only) ;;
+        repair_verified)
+          # The verified-repair containment path owns any label-only action.
+          echo 'patch-pr-body: verified repair leaves the PR body intact'
+          exit 0
+          ;;
+        *)
+          echo 'operator_handoff: missing or ambiguous verified publication; no PR body write' >&2
+          exit 1
+          ;;
+      esac
+
       capture_node_output() {
         # Node output refs are substituted before bash runs. Capturing them via a
         # quoted heredoc keeps raw backticks, quotes, and $() literal; the Python
@@ -7681,6 +7831,139 @@ nodes:
       if [ -n "$ER_PUBLICATION" ]; then echo "EVIDENCE_PUBLICATION=$ER_PUBLICATION"; fi
       echo "patch-pr-body: PR body updated with v2 manifest."
       echo "PR_URL=$PR_URL"
+
+
+  # Receipt-bound repair containment still runs when ordinary publication is skipped.
+  - id: verified-repair-containment
+    depends_on: [open-pr-if-needed, patch-pr-body, block-reclassify, manifest-evidence-check, manifest-consistency-check]
+    trigger_rule: all_done
+    task_class: clerical
+    bash: |
+      set -euo pipefail
+      # ---- BEGIN verified repair containment ----
+      REPAIR_OPEN_OUT=$open-pr-if-needed.output
+      REPAIR_MODE=$(printf '%s\n' "$REPAIR_OPEN_OUT" | sed -n 's/^OPEN_PR_MODE=//p')
+      repair_handoff() { printf 'operator_handoff: verified repair containment: %s\n' "$1" >&2; exit 1; }
+      if [ -z "$REPAIR_OPEN_OUT" ] && [ ! -e "$ARTIFACTS_DIR/run-pr.json" ]; then
+        echo 'verified repair containment: no published PR'
+        exit 0
+      fi
+      case "$REPAIR_MODE" in
+        ordinary|evidence_only) exit 0 ;;
+        repair_verified) ;;
+        *) repair_handoff "missing or ambiguous publication mode" ;;
+      esac
+      if [ "$REPAIR_MODE" = repair_verified ]; then
+        REPAIR_CHECKOUT_OUT=$checkout-repair-target.output
+        REPAIR_PUBLISH_OUT=$commit-and-push.output
+        REPAIR_RECEIPT=$(printf '%s\n' "$REPAIR_OPEN_OUT" | sed -n 's/^REPAIR_VERIFICATION_RECEIPT=//p')
+        REPAIR_OPEN_URLS=$(printf '%s\n' "$REPAIR_OPEN_OUT" | sed -n 's/^PR_URL=//p')
+        REPAIR_HEAD=$(git rev-parse --verify 'HEAD^{commit}' 2>/dev/null) || repair_handoff "local HEAD unreadable"
+        REPAIR_TARGET=$(REPAIR_CHECKOUT_OUT="$REPAIR_CHECKOUT_OUT" REPAIR_PUBLISH_OUT="$REPAIR_PUBLISH_OUT" \
+          REPAIR_OPEN_URLS="$REPAIR_OPEN_URLS" REPAIR_HEAD="$REPAIR_HEAD" \
+          python3 -c '
+      import json, os, re, subprocess, sys
+
+      def singleton(value, name):
+          lines = [line.split("=", 1)[1] for line in value.splitlines() if line.startswith(name + "=")]
+          if len(lines) != 1 or not lines[0]:
+              raise ValueError
+          return lines[0]
+
+      try:
+          e = os.environ
+          r = json.load(sys.stdin)
+          if set(r) != {"run", "repo", "number", "url", "branch", "base", "lease", "head"}:
+              raise ValueError
+          repo, number, branch, base, lease, head = (r[key] for key in ("repo", "number", "branch", "base", "lease", "head"))
+          current_origin = subprocess.check_output(["git", "config", "--get-all", "remote.origin.url"], stderr=subprocess.DEVNULL, text=True).strip()
+          origin = re.fullmatch(r"(?:https://(?:[^/\s@]+@)?github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", current_origin, re.I)
+          checkout = e["REPAIR_CHECKOUT_OUT"]
+          if (not origin or origin[1].removesuffix(".git").lower() != repo.lower()
+              or not base or base != e["RECORDED_BASE_BRANCH"] or r["run"] != e["WORKFLOW_ID"]
+              or type(number) is not int or number <= 0
+              or r["url"].lower() != ("https://github.com/" + repo + "/pull/" + str(number)).lower()
+              or r["url"] != e["REPAIR_OPEN_URLS"] or head != e["REPAIR_HEAD"]
+              or not re.fullmatch(r"[0-9a-f]{40}", head) or not re.fullmatch(r"[0-9a-f]{40}", lease)
+              or singleton(checkout, "REPAIR_TARGET") != "#" + str(number)
+              or singleton(checkout, "REPAIR_TARGET_BRANCH") != branch
+              or singleton(checkout, "REPAIR_TARGET_LEASE_SHA").lower() != lease
+              or singleton(e["REPAIR_PUBLISH_OUT"], "unique_branch") != branch):
+              raise ValueError
+          print(repo + "\t" + str(number))
+      except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError):
+          sys.exit(1)
+      ' <<< "$REPAIR_RECEIPT") || repair_handoff "receipt scope or local HEAD differs"
+        IFS=$'\t' read -r REPAIR_REPO REPAIR_NUMBER <<< "$REPAIR_TARGET"
+
+        repair_live_state() {
+          local live
+          live=$(gh pr view "$REPAIR_NUMBER" --repo "$REPAIR_REPO" \
+            --json number,url,state,headRefName,headRefOid,baseRefName,isCrossRepository,headRepositoryOwner,headRepository,isDraft,labels,title 2>/dev/null) || return 1
+          REPAIR_RECEIPT="$REPAIR_RECEIPT" bun -e '
+      import { mergeHoldReason } from "/app/packages/overseer/src/merge-holds.ts";
+      const p = await Bun.stdin.json();
+      const r = JSON.parse(process.env.REPAIR_RECEIPT);
+      if (p.number !== r.number || p.url !== r.url || p.state !== "OPEN" || p.headRefOid !== r.head ||
+          p.headRefName !== r.branch || p.baseRefName !== r.base || p.isCrossRepository !== false ||
+          typeof p.headRepositoryOwner?.login !== "string" || typeof p.headRepository?.name !== "string" ||
+          (p.headRepositoryOwner.login + "/" + p.headRepository.name).toLowerCase() !== r.repo.toLowerCase() ||
+          typeof p.isDraft !== "boolean" || typeof p.title !== "string" || !Array.isArray(p.labels) ||
+          !p.labels.every(label => typeof label?.name === "string" && label.name.trim())) process.exit(1);
+      const labels = p.labels.map(label => label.name);
+      const reason = mergeHoldReason({ labels, draft: p.isDraft, title: p.title }, { failClosed: true });
+      const blocked = labels.some(label => label.trim().toLowerCase() === "run:blocked");
+      console.log(p.isDraft ? "draft" : blocked ? "ready blocked" : reason ? "ready held" : "ready unheld");
+      ' <<< "$live" 2>/dev/null
+        }
+        REPAIR_LIVE=$(repair_live_state) || repair_handoff "exact PR state or hold readback unavailable"
+        case "$REPAIR_LIVE" in
+          draft|"ready blocked"|"ready held"|"ready unheld") ;;
+          *) repair_handoff "unrecognized exact PR containment state" ;;
+        esac
+
+        REPAIR_FINDINGS=$block-reclassify.output
+        REPAIR_CONSISTENCY=$manifest-consistency-check.output
+        REPAIR_EVIDENCE=$manifest-evidence-check.output
+        REPAIR_FAILURES=$_run.output.failed_nodes
+        repair_clean() {
+          [ "$REPAIR_CONSISTENCY" = OK ] && [ "$REPAIR_EVIDENCE" = OK ] && [ -z "$REPAIR_FAILURES" ] || return 1
+          printf '%s' "$REPAIR_FINDINGS" | jq -e 'type == "object" and .status == "PROCEED"' >/dev/null 2>&1 || return 1
+          [ ! -e "$ARTIFACTS_DIR/repair-return.txt" ] || return 1
+          local file contents
+          for file in "$ARTIFACTS_DIR"/findings "$ARCHON_NODE_OUT"; do
+            if [ -e "$file" ] || [ -L "$file" ]; then
+              [ -d "$file" ] && [ -r "$file" ] && [ -x "$file" ] || return 1
+            fi
+          done
+          for file in "$ARTIFACTS_DIR"/findings/*.txt "$ARTIFACTS_DIR"/questions/*.md "$ARCHON_NODE_OUT"/*.out; do
+            if [ ! -e "$file" ] && [ ! -L "$file" ]; then continue; fi
+            [ -f "$file" ] && contents=$(cat "$file" 2>/dev/null) || return 1
+            case "$file" in */questions/*) return 1 ;; esac
+            case "$contents" in UNATTENDED_QUESTION=true|IDLE_HANDOFF=true) return 1 ;; esac
+            if grep -q '^FINDING=' <<< "$contents"; then return 1; fi
+          done
+          return 0
+        }
+        if repair_clean; then
+          echo 'verified repair containment: clean repair; no PR changes'
+          exit 0
+        fi
+        if [ "$REPAIR_LIVE" != 'ready unheld' ]; then
+          echo 'verified repair containment: existing hold retained'
+          exit 0
+        fi
+        [ "$(git rev-parse --verify 'HEAD^{commit}' 2>/dev/null)" = "$REPAIR_HEAD" ] || repair_handoff "local HEAD moved"
+        gh pr edit "$REPAIR_NUMBER" --repo "$REPAIR_REPO" --add-label run:blocked >/dev/null 2>&1 || repair_handoff "run:blocked write failed"
+        REPAIR_LIVE=$(repair_live_state) || repair_handoff "run:blocked readback unavailable"
+        case "$REPAIR_LIVE" in
+          "ready blocked") echo 'verified repair containment: run:blocked read back on exact head' ;;
+          *) repair_handoff "run:blocked or ready-state readback differs" ;;
+        esac
+        exit 0
+      fi
+      # ---- END verified repair containment ----
+
 
   - id: evidence-repair-verify
     depends_on: [patch-pr-body, manifest-evidence-check]

@@ -53,8 +53,8 @@ def cmd(args, cwd, env=None, check_rc=True):
     return subprocess.run(args, cwd=cwd, env=env, text=True, capture_output=True, check=check_rc)
 
 
-def node_text(name):
-    lines = YAML.read_text(encoding='utf-8').replace('\r\n', '\n').split('\n')
+def node_text(name, lane=YAML):
+    lines = lane.read_text(encoding='utf-8').replace('\r\n', '\n').split('\n')
     start = lines.index('  - id: ' + name)
     end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith('  - id: ')), len(lines))
     start = next(i for i in range(start, end) if lines[i] == '    bash: |') + 1
@@ -99,7 +99,14 @@ elif a[:2] == ['pr', 'list']:
     if '--head' in a: items = [v for v in items if v['headRefName'] == opt('--head')]
     print(json.dumps([show(v, opt('--json')) for v in items]))
 elif a[:2] == ['pr', 'view']:
-    v = live(find(a[2]))
+    v = find(a[2])
+    if os.environ.get('JSF_READBACK_FAIL') and 'run:blocked' in v['labels']:
+        raise SystemExit('fixture: label readback unavailable')
+    if d.get('fixture_head_sequence'):
+        v = dict(v, headRefOid=d['fixture_head_sequence'].pop(0))
+        save()
+    elif not os.environ.get('JSF_FROZEN_PR_HEAD'):
+        v = live(v)
     if os.environ.get('JSF_RACE_HEAD') == v['headRefOid'] and not d.get('race_applied'):
         v['labels'] = [label for label in v['labels'] if label != 'run:blocked']
         d['race_applied'] = True
@@ -154,7 +161,8 @@ SPEC = 'WO Class: CODE\ntarget_repo: fixture/repo\nBase branch: dev\n\n# ' + WO 
 
 
 class Fixture:
-    def __init__(self, tmp, base='dev'):
+    def __init__(self, tmp, base='dev', lane=YAML):
+        self.lane = lane
         self.t = Path(tmp)
         t = self.t
         self.bare = t / 'origin.git'
@@ -193,6 +201,7 @@ class Fixture:
             f.chmod(0o755)
         self.state = t / 'state.json'
         self.calls = t / 'calls.jsonl'
+        self.trace = t / 'git.jsonl'
         self.state.write_text(json.dumps({'prs': []}))
         self.calls.write_text('')
         shell_path = str(Path(BASH).parent) + os.pathsep if os.name == 'nt' else ''
@@ -201,7 +210,8 @@ class Fixture:
                    WORKFLOW_ID=RUN_ID, USER_MESSAGE=WO + ' issue=42', RECORDED_BASE_BRANCH=base,
                    BASE_BRANCH=base, CAULDRON_INTERACTIVE='false', JSF_STATE=str(self.state),
                    JSF_CALLS=str(self.calls), JSF_BARE=str(self.bare), BDC_PROD_BASE_GUARD_SCRIPT=GUARD.as_posix(),
-                   GH_CONFIG_DIR=str(t / 'gh-empty'), TMPDIR=str(t), TEMP=str(t), TMP=str(t))
+                   GH_CONFIG_DIR=str(t / 'gh-empty'), TMPDIR=str(t), TEMP=str(t), TMP=str(t),
+                   GIT_ALLOW_PROTOCOL='file', GIT_TRACE2_EVENT=self.trace.as_posix())
         (t / 'gh-empty').mkdir()
         for key in ('GH_TOKEN', 'GITHUB_TOKEN', 'WO_ID', 'BASH_ENV', 'ENV'):
             env.pop(key, None)
@@ -210,9 +220,24 @@ class Fixture:
                 env.pop(key, None)
         if os.name == 'nt':
             env['PATH'] = cmd([BASH, '-c', 'cygpath -u -p "$JSF_NATIVE"'], self.wt, dict(env, JSF_NATIVE=env['PATH'])).stdout.strip()
+        env['JSF_BIN'] = ('/' + bindir.drive[0].lower() + bindir.as_posix()[2:]
+                          if os.name == 'nt' else str(bindir))
+        tools = ('gh', 'ssh', 'curl')
+        probe = '''
+export PATH="$JSF_BIN:$PATH"; hash -r
+for tool; do
+    path=$(command -v "$tool") || exit 98
+    if command -v cygpath >/dev/null; then cygpath -m "$path"; else printf "%s\n" "$path"; fi
+done
+'''
+        resolved = cmd([BASH, '-c', probe, 'fixture-preflight', *tools], self.wt, env).stdout.splitlines()
+        expected = [(bindir / tool).as_posix() for tool in tools]
+        canonical = lambda path: os.path.normcase(os.path.normpath(path))
+        if list(map(canonical, resolved)) != list(map(canonical, expected)):
+            raise RuntimeError('Unshimmed fixture tool: got %r, expected %r' % (resolved, expected))
         self.env = env
         self.outputs = {}
-        self.set_out('read-spec', 'WO_ID=%s\nSPEC_PATH=docs/work-orders/%s.md\nRUN_START_SHA=%s\n\n%s' % (WO, WO, self.base_sha, SPEC))
+        set_spec_authority(self, SPEC)
         self.set_out('checkout-repair-target', 'REPAIR_TARGET=none')
         self.set_out('plan-review', PLAN)
         self.set_out('decide-push-target', DECIDE)
@@ -221,7 +246,7 @@ class Fixture:
         self.set_out('lane-scope-check', 'LANE_SCOPE=ok')
         self.set_out('stamp-manifest-pr', 'WO: %s\nBuilder: Major Build\nTests: 1/1 (fixture)\nPRs: pending\nVALIDATION: PASS' % WO)
         # The run's first node defines the guarded publisher (pubg core) and saves it.
-        rc, out, err = self.run('preflight-github-auth')
+        rc, out, err = self.run('preflight-github-auth', text=node_text('preflight-github-auth'))
         if rc != 0 or not (self.art / 'evidence' / 'pubg.core.sh').is_file():
             raise RuntimeError('preflight-github-auth did not save the pubg core: ' + out + err)
 
@@ -239,10 +264,12 @@ class Fixture:
             f.unlink()
 
     def script(self, name):
-        return self.substitute(node_text(name))
+        return self.substitute(node_text(name, self.lane))
 
     def substitute(self, text):
         text = text.replace('/host-artifacts', self.host.as_posix())
+        text = text.replace('/app/packages/overseer/src/merge-holds.ts',
+                            (ROOT / 'packages/overseer/src/merge-holds.ts').as_posix())
         text = text.replace('$_run.output.failed_nodes', shlex.quote(self.failed_nodes))
         for var, value in [('WORKFLOW_ID', RUN_ID), ('USER_MESSAGE', self.env['USER_MESSAGE']),
                            ('ARTIFACTS_DIR', self.art.as_posix()), ('BASE_BRANCH', self.env['BASE_BRANCH'])]:
@@ -253,12 +280,20 @@ class Fixture:
 
     def run(self, name, extra=None, text=None):
         path = self.t / (name + '.sh')
-        write_lf(path, self.script(name) if text is None else self.substitute(text))
+        write_lf(path, 'export PATH="$JSF_BIN:$PATH"\nhash -r\n' +
+                 (self.script(name) if text is None else self.substitute(text)))
         res = cmd([BASH, str(path)], self.wt, dict(self.env, **(extra or {})), check_rc=False)
         out = res.stdout[:-1] if res.stdout.endswith('\n') else res.stdout
         if res.returncode == 0:
             self.set_out(name, out)
         return res.returncode, out, res.stderr
+
+    def pushes(self):
+        if not self.trace.exists():
+            return []
+        events = [json.loads(line) for line in self.trace.read_text().splitlines()]
+        return [event['argv'] for event in events
+                if event.get('event') == 'start' and 'push' in event.get('argv', [])[1:2]]
 
     def gh_calls(self):
         return [json.loads(l) for l in self.calls.read_text().splitlines() if l.strip()]
@@ -460,8 +495,8 @@ def scenario_repair(tmp):
     branch = 'feat/x-thread-ab'
     f.git(['push', '-q', 'origin', 'HEAD:refs/heads/' + branch])
     lease = f.git(['rev-parse', 'HEAD'])
-    write_lf(f.art / 'authority' / 'work-order.md', SPEC + 'Repair target: PR #12 (branch %s)\n' % branch)
-    f.state.write_text(json.dumps({'prs': [dict(number=12, url='https://github.com/fixture/repo/pull/12', headRefName=branch, headRefOid=lease, baseRefName='dev', author={'login': 'builder'}, title='held', state='OPEN', body='Cauldron-Run: older\nheld body', labels=['run:blocked'], comments=[], isDraft=False)]}))
+    set_spec_authority(f, SPEC + 'Repair target: PR #12 (branch %s)\n' % branch)
+    f.state.write_text(json.dumps({'prs': [dict(number=12, url='https://github.com/fixture/repo/pull/12', headRefName=branch, headRefOid=lease, baseRefName='dev', author={'login': 'builder'}, title='held', state='OPEN', body='Cauldron-Run: older\nheld body', labels=['run:blocked'], comments=[], isDraft=False, isCrossRepository=False, headRepositoryOwner={'login': 'fixture'}, headRepository={'name': 'repo'})]}))
     f.set_out('checkout-repair-target', 'REPAIR_TARGET=#12\nREPAIR_TARGET_BRANCH=%s\nREPAIR_TARGET_LEASE_SHA=%s' % (branch, lease))
     f.set_out('decide-push-target', DECIDE.replace('feat/wo-fix-01', branch) + '\nrepair_target_pr: #12\nrepair_target_branch: %s\nrepair_target_authorized_by_spec: #12' % branch)
     f.set_out('plan-review', PLAN.replace('- file\n', '- file\nrepair_target_authorized_by_spec: #12\n'))
@@ -476,6 +511,251 @@ def scenario_repair(tmp):
     calls = f.gh_calls()
     check('T7 repair opens no second PR', not any(c[:2] == ['pr', 'create'] for c in calls) and len(f.prs()) == 1)
     check('T7 repair keeps its lease (output names it)', ('REPAIR_TARGET_LEASE_SHA=' + lease) in rcs['commit-and-push'][1], rcs['commit-and-push'][1][-800:])
+
+
+
+def setup_verified_target(f):
+    branch = 'wo/repair-fixture'
+    lease = f.git(['rev-parse', 'HEAD'])
+    f.commit_change('repair candidate\n', 'repair')
+    head = f.git(['rev-parse', 'HEAD'])
+    f.git(['push', '-q', 'origin', 'HEAD:refs/heads/' + branch])
+    set_spec_authority(f, SPEC + 'Repair target: PR #7 (branch %s)\n' % branch)
+    f.set_out('checkout-repair-target', 'REPAIR_TARGET=#7\nREPAIR_TARGET_BRANCH=%s\nREPAIR_TARGET_LEASE_SHA=%s' % (branch, lease))
+    f.set_out('commit-and-push', 'REPAIR_TARGET_LEASE_SHA=%s\nunique_branch=%s' % (lease, branch))
+    f.set_out('decide-push-target', DECIDE)
+    f.set_out('block-reclassify', '{"status":"PROCEED"}')
+    f.set_out('manifest-evidence-check', 'OK')
+    f.set_out('manifest-consistency-check', 'OK')
+    f.env['OPEN_PR_REPAIR_HEAD_WAITS'] = '0 0'
+    pr = dict(number=7, url='https://github.com/fixture/repo/pull/7', headRefName=branch,
+              headRefOid=head, baseRefName='dev', author={'login': 'someone-else'}, state='OPEN',
+              title='Repair fixture', body='Original body', labels=[], comments=[], isDraft=False,
+              isCrossRepository=False, headRepositoryOwner={'login': 'fixture'},
+              headRepository={'name': 'repo'})
+    f.state.write_text(json.dumps({'prs': [pr]}))
+    return pr, lease
+
+
+def scenario_verified_target(tmp, lane=YAML):
+    f = Fixture(tmp, lane=lane)
+    pr, _ = setup_verified_target(f)
+    before = len(f.gh_calls())
+    f.trace.write_text('')
+    rc, output, error = f.run('open-pr-if-needed')
+    check(lane.name + " verifies somebody else's exact PR",
+          rc == 0 and 'OPEN_PR_MODE=repair_verified' in output
+          and 'PR_URL=' + pr['url'] in output
+          and 'open-pr: verified declared repair target ' + pr['url'] + ' (no create, no adoption)' in output,
+          output + error)
+    calls = f.gh_calls()[before:]
+    check(lane.name + ' verification queries only the exact PR',
+          bool(calls) and all(c[:3] == ['pr', 'view', '7'] for c in calls), str(calls))
+    check(lane.name + ' verification leaves the pull request unchanged', f.prs() == [pr])
+    record = f.art / 'run-pr.json'
+    check(lane.name + ' records the exact target',
+          record.is_file() and json.loads(record.read_bytes()) == {
+              'number': 7, 'url': pr['url'], 'head_branch': pr['headRefName'], 'base': 'dev',
+              'wo_id': WO, 'run_id': RUN_ID, 'repo': REPO})
+    check(lane.name + ' makes zero push attempts', not f.pushes())
+
+
+
+def scenario_repair_refusals(tmp, lane=YAML):
+    f = Fixture(tmp, lane=lane)
+    pr, lease = setup_verified_target(f)
+    authority_path = f.art / 'authority' / 'work-order.md'
+    checked = f.outputs['checkout-repair-target']
+    spec = SPEC + 'Repair target: PR #7 (branch wo/repair-fixture)\n'
+    publish = f.outputs['commit-and-push']
+    good_origin = 'https://github.com/' + REPO + '.git'
+    wrong_origin = 'https://github.com/fixture/other.git'
+    f.git(['config', '--add', 'url.' + f.bare.as_posix() + '.insteadOf', wrong_origin])
+    record = f.art / 'run-pr.json'
+    original_ref = f.remote_tip(pr['headRefName'])
+    cases = {
+        'authority-missing': ('read-spec', ''),
+        'authority-contradiction': ('read-spec', f.outputs['read-spec'].replace('WO_ID=', 'WO_ID=OTHER-')),
+        'authority-duplicate': ('read-spec', f.outputs['read-spec'].replace('WO_ID=', 'WO_ID=WO-OTHER\nWO_ID=')),
+        'authority-bytes': ('tamper', spec + 'changed bytes\n'),
+        'duplicate-declaration': ('spec', spec + spec.splitlines()[-1] + '\n'),
+        'malformed-declaration': ('spec', spec.replace('(branch', '(branches')),
+        'undeclared': ('spec', SPEC),
+        'checkout-missing': ('checkout-repair-target', ''),
+        'checkout-partial': ('checkout-repair-target', checked.rsplit('\n', 1)[0]),
+        'checkout-duplicate': ('checkout-repair-target', checked + '\nREPAIR_TARGET=#7'),
+        'checkout-none': ('checkout-repair-target', 'REPAIR_TARGET=none'),
+        'checkout-trailing': ('checkout-repair-target', checked.replace('#7', '#7 trailing')),
+        'checkout-wrong-number': ('checkout-repair-target', checked.replace('#7', '#8')),
+        'checkout-wrong-branch': ('checkout-repair-target', checked.replace('repair-fixture', 'other')),
+        'lease-not-ancestral': ('checkout-repair-target', checked.replace(lease, '0' * 40)),
+        'published-branch-conflict': ('commit-and-push', publish.replace('repair-fixture', 'other')),
+        'origin-repo-conflict': ('origin', wrong_origin),
+        'origin-head-conflict': ('lagged-origin', lease),
+        'base-missing': ('base', ''),
+        'base-conflict': ('base', 'main'),
+        'declared-base-conflict': ('spec', spec.replace('Base branch: dev', 'Base branch: DEV')),
+        'pr-number-conflict': ('live', {'number': 8}),
+        'pr-url-conflict': ('live', {'url': pr['url'] + '/files'}),
+        'pr-branch-conflict': ('live', {'headRefName': 'wo/other'}),
+        'pr-base-conflict': ('live', {'baseRefName': 'main'}),
+        'pr-closed': ('live', {'state': 'CLOSED'}),
+        'pr-merged': ('live', {'state': 'MERGED'}),
+        'pr-fork': ('live', {'isCrossRepository': True}),
+        'pr-repo-conflict': ('live', {'headRepository': {'name': 'other'}}),
+        'pr-head-never-matches': ('live', {'headRefOid': lease}),
+    }
+    for name, (kind, value) in cases.items():
+        f.calls.write_text('')
+        f.trace.write_text('')
+        f.env['RECORDED_BASE_BRANCH'] = 'dev'
+        set_spec_authority(f, value if kind == 'spec' else spec)
+        f.set_out('checkout-repair-target', checked)
+        f.set_out('commit-and-push', publish)
+        if kind == 'base':
+            f.env['RECORDED_BASE_BRANCH'] = value
+        f.env['JSF_FROZEN_PR_HEAD'] = '1'
+        candidate = dict(pr, **(value if kind == 'live' else {}))
+        f.state.write_text(json.dumps({'prs': [candidate]}))
+        if kind in ('read-spec', 'checkout-repair-target', 'commit-and-push'):
+            f.set_out(kind, value)
+        if kind == 'tamper':
+            write_lf(authority_path, value)
+        if kind == 'origin':
+            f.git(['remote', 'set-url', 'origin', value])
+        if kind == 'lagged-origin':
+            f.git(['update-ref', 'refs/heads/' + pr['headRefName'], lease], cwd=f.bare)
+        rc, out, err = f.run('open-pr-if-needed')
+        check(lane.name + ' ' + name,
+              rc == 1 and ('repair_target_' in err or 'repair_authority_' in err)
+              and not record.exists() and 'REPAIR_VERIFICATION_RECEIPT=' not in out
+              and not f.pushes() and not any(mutating(c) or c[:2] in (['pr', 'list'], ['api', 'user']) for c in f.gh_calls())
+             , out + err)
+        if kind == 'origin':
+            f.git(['remote', 'set-url', 'origin', good_origin])
+        if kind == 'lagged-origin':
+            check(lane.name + ' did not recover the stale origin ref', f.remote_tip(pr['headRefName']) == lease)
+            f.git(['update-ref', 'refs/heads/' + pr['headRefName'], original_ref], cwd=f.bare)
+    f.calls.write_text('')
+    f.trace.write_text('')
+    f.state.write_text(json.dumps({'prs': [pr], 'fixture_head_sequence': [lease, lease, pr['headRefOid']]}))
+    rc, out, err = f.run('open-pr-if-needed')
+    check(lane.name + ' accepts the exact third read with zero writes',
+          rc == 0 and 'OPEN_PR_MODE=repair_verified' in out and len(f.gh_calls()) == 3
+          and not any(mutating(c) for c in f.gh_calls()) and not f.pushes(), out + err)
+
+
+def scenario_repair_ordinary(tmp, lane=YAML):
+    f = Fixture(tmp, lane=lane)
+    # The recovery case uses clean synthetic commits. The dedicated June
+    # scanner scenarios still exercise the real gitleaks binary.
+    scanner = f.t / 'bin' / 'gitleaks'
+    write_lf(scanner, '''#!/usr/bin/env bash
+set -eu
+[[ "$1" == git && "$2" == --redact && -n "${GIT_DIR:-}" ]]
+''')
+    scanner.chmod(0o755)
+    pr, lease = setup_verified_target(f)
+    branch = pr['headRefName']
+    set_spec_authority(f, SPEC)
+    f.set_out('checkout-repair-target', 'REPAIR_TARGET=none')
+    f.set_out('commit-and-push', 'unique_branch=' + branch)
+    f.set_out('block-reclassify', '{"status":"PROCEED"}')
+    f.env['JSF_FAST_SLEEP'] = '1'
+    record = f.art / 'run-pr.json'
+    own = dict(pr, author={'login': 'builder'})
+    f.state.write_text(json.dumps({'prs': [own]}))
+    rc, out, err = f.run('open-pr-if-needed')
+    check(lane.name + ' ordinary owned candidate', rc == 0 and record.is_file()
+          and json.loads(record.read_bytes())['number'] == 7 and 'OPEN_PR_MODE=repair_verified' not in out, out + err)
+    if record.exists():
+        record.unlink()
+    f.calls.write_text('')
+    other = dict(pr, headRefName='archon/thread-' + THREAD)
+    f.git(['push', '-q', 'origin', 'HEAD:refs/heads/' + other['headRefName']])
+    f.state.write_text(json.dumps({'prs': [other]}))
+    rc, out, err = f.run('open-pr-if-needed')
+    check(lane.name + ' ordinary other author remains untouched',
+          rc == 0 and f.prs()[0] == other and record.is_file()
+          and json.loads(record.read_bytes())['number'] != 7 and 'OPEN_PR_MODE=repair_verified' not in out
+          and not any(c[:2] in (['pr', 'edit'], ['pr', 'ready'], ['pr', 'comment']) for c in f.gh_calls()), out + err)
+    if record.exists():
+        record.unlink()
+    f.calls.write_text('')
+    f.trace.write_text('')
+    f.state.write_text(json.dumps({'prs': [own]}))
+    f.git(['update-ref', 'refs/heads/' + branch, lease], cwd=f.bare)
+    rc, out, err = f.run('open-pr-if-needed')
+    check(lane.name + ' ordinary origin recovery pushes the intended ref',
+          rc == 0 and f.remote_tip(branch) == pr['headRefOid'] and bool(f.pushes())
+          and json.loads(record.read_bytes())['number'] == 7 and 'OPEN_PR_MODE=repair_verified' not in out, out + err)
+
+
+def scenario_repair_handoff(tmp, lane=YAML):
+    f = Fixture(tmp, lane=lane)
+    pr, _ = setup_verified_target(f)
+    rc, output, error = f.run('open-pr-if-needed')
+    check(lane.name + ' establishes the verified receipt', rc == 0, output + error)
+    if rc:
+        return
+    record = f.art / 'run-pr.json'
+    previous_record = record.read_bytes()
+    rc, replay, error = f.run('open-pr-if-needed')
+    check(lane.name + ' replay is byte-identical', rc == 0 and output == replay
+          and record.read_bytes() == previous_record, replay + error)
+    containment = 'hold-if-findings' if lane == YAML else 'verified-repair-containment'
+    for name, change, findings, receipt in (
+        ('clean', {}, 'PROCEED', output),
+        ('blocked', {}, 'BLOCKED', output),
+        ('unreadable', {}, '', output),
+        ('already-draft', {'isDraft': True}, 'BLOCKED', output),
+        ('already-held', {'labels': ['merge-hold']}, 'BLOCKED', output),
+        ('reworking-hold', {'labels': ['owner:reworking']}, 'BLOCKED', output),
+        ('fallback-hold', {'title': ' fallback: retained'}, 'BLOCKED', output),
+        ('url-only', {}, 'BLOCKED', 'PR_URL=' + pr['url']),
+        ('receipt-conflict', {}, 'BLOCKED', output.replace('"run":"' + RUN_ID, '"run":"wrong-' + RUN_ID)),
+        ('exact-live-head-moved', {'headRefOid': 'a' * 40}, 'BLOCKED', output),
+        ('label-write-failure', {}, 'BLOCKED', output),
+        ('label-readback-failure', {}, 'BLOCKED', output),
+    ):
+        f.calls.write_text('')
+        f.trace.write_text('')
+        f.state.write_text(json.dumps({'prs': [dict(pr, **change)]}))
+        f.env['JSF_FROZEN_PR_HEAD'] = '1'
+        f.env.pop('JSF_LABEL_FAIL', None)
+        f.env.pop('JSF_READBACK_FAIL', None)
+        if name == 'label-write-failure':
+            f.env['JSF_LABEL_FAIL'] = '1'
+        if name == 'label-readback-failure':
+            f.env['JSF_READBACK_FAIL'] = '1'
+        f.set_out('open-pr-if-needed', receipt)
+        f.set_out('block-reclassify', json.dumps({'status': findings}, separators=(',', ':')))
+        patch_rc = 0
+        patch_err = ''
+        if name in ('clean', 'blocked', 'url-only', 'receipt-conflict'):
+            patch_rc, _, patch_err = f.run('patch-pr-body')
+        hold_rc, hold_out, hold_err = f.run(containment)
+        writes = [c for c in f.gh_calls() if mutating(c)]
+        expect_label = name in ('blocked', 'unreadable', 'label-write-failure', 'label-readback-failure')
+        failures = ('url-only', 'receipt-conflict', 'exact-live-head-moved', 'label-write-failure', 'label-readback-failure')
+        expected_writes = [['pr', 'edit', '7', '--repo', REPO, '--add-label', 'run:blocked']] if expect_label else []
+        state = f.prs()[0]
+        expected_labels = ['run:blocked'] if name in ('blocked', 'unreadable', 'label-readback-failure') else change.get('labels', [])
+        check(lane.name + ' containment ' + name,
+              (patch_rc != 0 if name == 'url-only' else patch_rc == 0)
+              and (hold_rc != 0 and 'operator_handoff' in hold_err if name in failures else hold_rc == 0)
+              and writes == expected_writes and state['body'] == pr['body']
+              and state['isDraft'] == change.get('isDraft', False) and state['labels'] == expected_labels
+              and not f.pushes(), patch_err + hold_out + hold_err + ' writes=' + str(writes))
+    if lane == YAML:
+        f.calls.write_text('')
+        f.trace.write_text('')
+        f.set_out('open-pr-if-needed', output)
+        f.set_out('test-repair', 'IDLE_HANDOFF=true')
+        f.commit_change('unpublished late edit\n', 'late edit')
+        rc, out, err = f.run('hold-if-findings')
+        check(lane.name + ' late HEAD stops before the idle push', rc != 0 and 'operator_handoff' in err
+              and not f.pushes() and not any(mutating(c) for c in f.gh_calls()), out + err)
 
 
 def scenario_scope(tmp_factory):
@@ -670,8 +950,8 @@ def p_cap_plain(f, v):
 def setup_repair(f, branch='feat/x-thread-ab'):
     f.git(['push', '-q', 'origin', 'HEAD:refs/heads/' + branch])
     lease = f.git(['rev-parse', 'HEAD'])
-    write_lf(f.art / 'authority' / 'work-order.md', SPEC + 'Repair target: PR #12 (branch %s)\n' % branch)
-    f.state.write_text(json.dumps({'prs': [dict(number=12, url='https://github.com/fixture/repo/pull/12', headRefName=branch, headRefOid=lease, baseRefName='dev', author={'login': 'builder'}, title='held', state='OPEN', body='Cauldron-Run: older\nheld body', labels=['run:blocked'], comments=[], isDraft=False)]}))
+    set_spec_authority(f, SPEC + 'Repair target: PR #12 (branch %s)\n' % branch)
+    f.state.write_text(json.dumps({'prs': [dict(number=12, url='https://github.com/fixture/repo/pull/12', headRefName=branch, headRefOid=lease, baseRefName='dev', author={'login': 'builder'}, title='held', state='OPEN', body='Cauldron-Run: older\nheld body', labels=['run:blocked'], comments=[], isDraft=False, isCrossRepository=False, headRepositoryOwner={'login': 'fixture'}, headRepository={'name': 'repo'})]}))
     f.set_out('checkout-repair-target', 'REPAIR_TARGET=#12\nREPAIR_TARGET_BRANCH=%s\nREPAIR_TARGET_LEASE_SHA=%s' % (branch, lease))
     f.set_out('decide-push-target', DECIDE.replace('feat/wo-fix-01', branch) + '\nrepair_target_pr: #12\nrepair_target_branch: %s\nrepair_target_authorized_by_spec: #12' % branch)
     f.set_out('plan-review', PLAN.replace('- file\n', '- file\nrepair_target_authorized_by_spec: #12\n'))
@@ -1018,12 +1298,19 @@ def set_spec_authority(f, spec):
     import hashlib
     data = spec.encode('ascii')
     (f.art / 'authority' / 'work-order.md').write_bytes(data)
+    source = 'docs/work-orders/' + WO + '.md'
+    digest = 'sha256:' + hashlib.sha256(data).hexdigest()
     write_lf(f.art / 'authority' / 'run-authority.json', json.dumps({
         'woId': WO,
-        'specSource': 'docs/work-orders/' + WO + '.md',
+        'specSource': source,
         'specRevision': f.base_sha,
-        'specHash': 'sha256:' + hashlib.sha256(data).hexdigest(),
+        'specHash': digest,
+        'baseBranch': f.env['RECORDED_BASE_BRANCH'],
+        'canonicalRemote': 'https://github.com/' + REPO + '.git',
+        'runId': RUN_ID,
     }))
+    f.set_out('read-spec', 'WO_ID=%s\nSPEC_PATH=%s\nSPEC_REVISION=%s\nSPEC_HASH=%s\nRUN_START_SHA=%s\n\n%s'
+              % (WO, source, f.base_sha, digest, f.base_sha, spec))
 
 
 def scenario_wall_salvage(tmp):
@@ -1234,7 +1521,44 @@ def scenario_idle_no_code(tmp, cause):
     check(cause + ': unchanged re-fire allowed only for environment or provider', (rc != 0 and 'spec_unchanged_since_returned' in err) if cause == 'spec' else rc == 0, out + err)
 
 
+def repair_scheduler(tmp, suffix):
+    path = Path(tmp)
+    f = Fixture(path, lane=YAML.with_name('bdc-feature-development-' + suffix + '.yaml'))
+    setup_verified_target(f)
+    rc, output, error = f.run('open-pr-if-needed')
+    if rc != 0:
+        raise RuntimeError(output + error)
+    f.calls.write_text('')
+    keys = ('PATH', 'ARTIFACTS_DIR', 'ARCHON_NODE_OUT', 'WORKFLOW_ID', 'RECORDED_BASE_BRANCH',
+            'JSF_STATE', 'JSF_CALLS', 'JSF_BARE', 'JSF_BIN', 'GH_CONFIG_DIR', 'TMPDIR', 'TEMP', 'TMP',
+            'GIT_ALLOW_PROTOCOL')
+    (path / 'scheduler.json').write_text(json.dumps({
+        'bash': BASH, 'worktree': str(f.wt), 'artifacts': str(f.art), 'calls': str(f.calls), 'state': str(f.state),
+        'outputs': f.outputs, 'env': {k: f.env[k] for k in keys if k in f.env},
+    }))
+
+
 def main():
+    if sys.argv[1:2] == ['repair-scheduler']:
+        path = tempfile.mkdtemp(prefix='.repair-scheduler-', dir=ROOT)
+        try:
+            repair_scheduler(path, sys.argv[2])
+        except Exception:
+            shutil.rmtree(path, ignore_errors=True)
+            raise
+        print(path)
+        return
+    if sys.argv[1:2] == ['repair-lane']:
+        scenarios = {
+            'verify': scenario_verified_target,
+            'refusals': scenario_repair_refusals,
+            'ordinary': scenario_repair_ordinary,
+            'handoff': scenario_repair_handoff,
+        }
+        case, lane = sys.argv[2:]
+        once(TmpFactory(), lambda tmp: scenarios[case](tmp, YAML.with_name(lane)))
+        print('repair-lane: %d passed, %d failed' % (RESULTS['pass'], RESULTS['fail']))
+        sys.exit(min(RESULTS['fail'], 100))
     which = sys.argv[1] if len(sys.argv) > 1 else 'all'
     tf = TmpFactory()
     table = {
@@ -1242,7 +1566,8 @@ def main():
         'hold-failures': lambda: scenario_hold_failures(tf),
         'prod-guard': lambda: scenario_prod_guard(tf),
         'markers': lambda: once(tf, scenario_markers),
-        'repair': lambda: once(tf, scenario_repair),
+        'repair': lambda: (once(tf, scenario_repair), once(tf, scenario_verified_target),
+                           once(tf, scenario_repair_handoff)),
         'scope': lambda: scenario_scope(tf),
         'salvage': lambda: scenario_salvage(tf),
         'evidence': lambda: once(tf, scenario_evidence),
@@ -1266,6 +1591,8 @@ def main():
         'rule-1b': lambda: scenario_rule_1b(tf),
         'unpublished': lambda: scenario_unpublished(tf),
     }
+    if which == 'repair-handoff':
+        table[which] = lambda: once(tf, scenario_repair_handoff)
     for cause in ('spec', 'environment', 'provider'):
         table['idle-' + cause] = lambda cause=cause: once(tf, lambda tmp: scenario_idle_no_code(tmp, cause))
     names = list(table) if which == 'all' else [which]
