@@ -356,6 +356,113 @@ else
   fail "test 5 rejects a scope bullet that hides an unbackticked path" "rc=$RC output=[$OUT]"
 fi
 
+# Test 6: an unquoted bullet must not keep only the first path.
+printf 'aaa\n' > "$REPO/src/a.ts"
+printf 'bbb\n' > "$REPO/src/b.ts"
+write_scope_lines "$ART" '- src/a.ts and src/b.ts: sources'
+OUT=$(cd "$REPO" && ARTIFACTS_DIR="$ART" bash "$GATE" 2>&1)
+RC=$?
+SCANS=$(printf '%s\n' "$OUT" | grep '^ascii-gate: scan ' || true)
+if [ "$RC" -eq 0 ] && [ "$SCANS" = $'ascii-gate: scan src/a.ts\nascii-gate: scan src/b.ts' ] \
+  && grep -q 'scanned 2 changed source file' <<< "$OUT"; then
+  pass "test 6 keeps every unquoted path in '- src/a.ts and src/b.ts: sources'"
+else
+  fail "test 6 keeps every unquoted path in '- src/a.ts and src/b.ts: sources'" "rc=$RC scans=[$SCANS] output=[$OUT]"
+fi
+printf 'bbb \342\200\224\n' > "$REPO/src/b.ts"
+OUT=$(cd "$REPO" && ARTIFACTS_DIR="$ART" bash "$GATE" 2>&1)
+RC=$?
+SCANS=$(printf '%s\n' "$OUT" | grep '^ascii-gate: scan ' || true)
+PATHS=$(printf '%s\n' "$OUT" | awk '/ASCII GATE FAILED/ { p=1; next } p && $0 !~ /^$/ { print }')
+if [ "$RC" -eq 1 ] && [ "$SCANS" = $'ascii-gate: scan src/a.ts\nascii-gate: scan src/b.ts' ] \
+  && [ "$PATHS" = "src/b.ts" ]; then
+  pass "test 6 fails when a later unquoted path is non-ASCII"
+else
+  fail "test 6 fails when a later unquoted path is non-ASCII" "rc=$RC scans=[$SCANS] paths=[$PATHS] output=[$OUT]"
+fi
+printf 'bbb\n' > "$REPO/src/b.ts"
+write_scope_lines "$ART" '- src/a.ts src/b.ts: sources'
+OUT=$(cd "$REPO" && ARTIFACTS_DIR="$ART" bash "$GATE" 2>&1)
+RC=$?
+SCANS=$(printf '%s\n' "$OUT" | grep '^ascii-gate: scan ' || true)
+if [ "$RC" -eq 0 ] && [ "$SCANS" = $'ascii-gate: scan src/a.ts\nascii-gate: scan src/b.ts' ]; then
+  pass "test 6 keeps space-separated unquoted paths"
+else
+  fail "test 6 keeps space-separated unquoted paths" "rc=$RC scans=[$SCANS] output=[$OUT]"
+fi
+write_scope_lines "$ART" '- src/a.ts: sources'
+OUT=$(cd "$REPO" && ARTIFACTS_DIR="$ART" bash "$GATE" 2>&1)
+RC=$?
+SCANS=$(printf '%s\n' "$OUT" | grep '^ascii-gate: scan ' || true)
+if [ "$RC" -eq 0 ] && [ "$SCANS" = "ascii-gate: scan src/a.ts" ]; then
+  pass "test 6 still accepts one unquoted path before a colon"
+else
+  fail "test 6 still accepts one unquoted path before a colon" "rc=$RC scans=[$SCANS] output=[$OUT]"
+fi
+write_scope_lines "$ART" '- src/a.ts and lib: sources'
+OUT=$(cd "$REPO" && ARTIFACTS_DIR="$ART" bash "$GATE" 2>&1)
+RC=$?
+if [ "$RC" -eq 1 ] && grep -q 'WO Scope IN item is ambiguous' <<< "$OUT" \
+  && ! grep -q '^ascii-gate: scan ' <<< "$OUT"; then
+  pass "test 6 rejects an unquoted bullet that would drop a plain path"
+else
+  fail "test 6 rejects an unquoted bullet that would drop a plain path" "rc=$RC output=[$OUT]"
+fi
+write_scope_lines "$ART" '- src and lib: directories'
+OUT=$(cd "$REPO" && ARTIFACTS_DIR="$ART" bash "$GATE" 2>&1)
+RC=$?
+if [ "$RC" -eq 1 ] && grep -q 'WO Scope IN item is ambiguous' <<< "$OUT" \
+  && ! grep -q '^ascii-gate: scan ' <<< "$OUT"; then
+  pass "test 6 rejects an unquoted directory list with no path shape"
+else
+  fail "test 6 rejects an unquoted directory list with no path shape" "rc=$RC output=[$OUT]"
+fi
+
+# Test 7: Git's default core.quotePath must not hide a non-ASCII path.
+# This container forces core.quotePath=false. Drop that override so the
+# fixture matches Git's default, where newline output quotes bytes above 0x7F.
+REPO="$TMP/t7"
+ART="$TMP/t7-art"
+mkdir -p "$REPO/src" "$ART"
+init_repo "$REPO"
+printf 'base\n' > "$REPO/src/ok.ts"
+git -C "$REPO" add src/ok.ts
+git -C "$REPO" commit -qm base
+MB=$(git -C "$REPO" rev-parse HEAD)
+CAFE=$(printf 'src/caf\303\251.ts')
+CAFE_NEW=$(printf 'src/caf\303\251-new.ts')
+printf 'bad \377\n' > "$REPO/$CAFE"
+git -C "$REPO" add -- "$REPO/$CAFE"
+git -C "$REPO" commit -qm 'non-ascii name'
+printf 'ascii ok\n' > "$REPO/src/ok.ts"
+printf 'bad \377\n' > "$REPO/$CAFE_NEW"
+printf '%s\n' "$MB" > "$ART/run-scope-merge-base.txt"
+write_authority "$ART" 'src/'
+git_default() {
+  env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 "$@"
+}
+QUOTED=$(git_default git -C "$REPO" diff --name-only --diff-filter=ACMRT "$MB")
+UNTRACKED=$(git_default git -C "$REPO" ls-files --others --exclude-standard)
+QUOTED_CAFE=$(printf '"src/caf\\303\\251.ts"')
+QUOTED_NEW=$(printf '"src/caf\\303\\251-new.ts"')
+if printf '%s\n' "$QUOTED" | grep -F -x -q "$QUOTED_CAFE" \
+  && printf '%s\n' "$UNTRACKED" | grep -F -x -q "$QUOTED_NEW"; then
+  pass "test 7 fixture quotes non-ASCII paths when core.quotePath is default"
+else
+  fail "test 7 fixture quotes non-ASCII paths when core.quotePath is default" "diff=[$QUOTED] untracked=[$UNTRACKED]"
+fi
+OUT=$(cd "$REPO" && env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 ARTIFACTS_DIR="$ART" bash "$GATE" 2>&1)
+RC=$?
+SCANS=$(printf '%s\n' "$OUT" | grep '^ascii-gate: scan ' || true)
+PATHS=$(printf '%s\n' "$OUT" | awk '/ASCII GATE FAILED/ { p=1; next } p && $0 !~ /^$/ { print }')
+EXPECT_SCANS=$(printf 'ascii-gate: scan %s\nascii-gate: scan %s\nascii-gate: scan src/ok.ts' "$CAFE_NEW" "$CAFE")
+EXPECT_PATHS=$(printf '%s\n%s' "$CAFE_NEW" "$CAFE")
+if [ "$RC" -eq 1 ] && [ "$SCANS" = "$EXPECT_SCANS" ] && [ "$PATHS" = "$EXPECT_PATHS" ]; then
+  pass "test 7 scans quoted non-ASCII paths instead of skipping them"
+else
+  fail "test 7 scans quoted non-ASCII paths instead of skipping them" "rc=$RC scans=[$SCANS] paths=[$PATHS] output=[$OUT]"
+fi
+
 # Shipped wiring: one read-only script, Stop 1, generated bundle.
 REF="$TMP/ref-gate.sh"
 extract_node_script "$LANE" ascii-gate > "$REF"
@@ -369,6 +476,11 @@ done
 EXITS=$(grep -E 'exit [1-9]' "$REF" | grep -vcE '^[[:space:]]*#' || true)
 if [ -z "$PARITY" ] && [ "${#LANES[@]}" -eq 13 ] \
   && grep -q 'run-scope-merge-base.txt' "$REF" \
+  && grep -q 'git diff -z --name-only' "$REF" \
+  && grep -q 'git ls-files -z --others --exclude-standard' "$REF" \
+  && grep -q 'sort -zu' "$REF" \
+  && ! grep -q 'git diff --name-only' "$REF" \
+  && ! grep -q 'git ls-files --others' "$REF" \
   && ! grep -q 'python3' "$REF" \
   && ! grep -q 'ascii-autofix.py' "$REF" \
   && ! grep -q 'lane_finding' "$REF" \

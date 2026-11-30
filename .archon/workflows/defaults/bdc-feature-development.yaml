@@ -2138,11 +2138,14 @@ nodes:
       # Net prospective diff: worktree versus the merge base, plus untracked
       # files. A path restored to merge-base bytes is excluded even when HEAD
       # still differs from the merge base.
-      git diff --name-only --diff-filter=ACMRT "$MERGE_BASE" > "$CAND"
+      # NUL-delimited paths. Git's default core.quotePath quotes bytes above
+      # 0x7F in newline output, so a scoped non-ASCII path is skipped and its
+      # non-ASCII contents pass. -z keeps the raw path.
+      git diff -z --name-only --diff-filter=ACMRT "$MERGE_BASE" > "$CAND"
       rc=$?
       [ "$rc" -le 1 ] || scope_authority_missing "candidate collection failed"
-      git ls-files --others --exclude-standard >> "$CAND" || scope_authority_missing "candidate collection failed"
-      LC_ALL=C sort -u "$CAND" -o "$CAND" || scope_authority_missing "candidate collection failed"
+      git ls-files -z --others --exclude-standard >> "$CAND" || scope_authority_missing "candidate collection failed"
+      LC_ALL=C sort -zu "$CAND" -o "$CAND" || scope_authority_missing "candidate collection failed"
       heading_count=0
       in_section=0
       while IFS= read -r line || [ -n "$line" ]; do
@@ -2164,7 +2167,7 @@ nodes:
       [ "$heading_count" -eq 1 ] || scope_authority_missing "WO Scope IN heading is missing or ambiguous"
       extract_scope_candidates() {
         local item="$1" cut colon_part dash_part first rest
-        local span residue tok found spans
+        local span residue tok found spans count shaped plain_bad
         if [[ "$item" == *'`'* ]]; then
           rest="$item"
           residue=""
@@ -2209,9 +2212,35 @@ nodes:
           else
             cut="$dash_part"
           fi
-          read -r first rest <<< "$cut"
-          [ -n "$first" ] || return 1
-          printf '%s\n' "$first"
+          # Every path-shaped token is an explicit path. Connectors
+          # (and, or, plus, &) may sit between them. Any other extra word
+          # is ambiguous: do not keep the first path and drop the rest.
+          count=0
+          shaped=0
+          plain_bad=0
+          set -f
+          for tok in $cut; do
+            count=$((count + 1))
+            if [[ "$tok" == *'/'* || "$tok" == *'.'* || "$tok" == *'*'* || "$tok" == *'?'* ]]; then
+              shaped=$((shaped + 1))
+            elif [ "$tok" != "and" ] && [ "$tok" != "or" ] && [ "$tok" != "plus" ] && [ "$tok" != "&" ]; then
+              plain_bad=$((plain_bad + 1))
+            fi
+          done
+          if [ "$count" -eq 0 ]; then
+            set +f
+            return 1
+          fi
+          if [ "$count" -gt 1 ] && { [ "$plain_bad" -gt 0 ] || [ "$shaped" -eq 0 ]; }; then
+            set +f
+            return 2
+          fi
+          for tok in $cut; do
+            if [ "$count" -eq 1 ] || [[ "$tok" == *'/'* || "$tok" == *'.'* || "$tok" == *'*'* || "$tok" == *'?'* ]]; then
+              printf '%s\n' "$tok"
+            fi
+          done
+          set +f
           return 0
         fi
         read -r first rest <<< "$item"
@@ -2287,17 +2316,32 @@ nodes:
         done < "$SCOPE_PATTERNS"
         return 1
       }
+      source_path() {
+        # Same predicate as the historical line awk, on one raw path.
+        local path="$1"
+        case "$path" in
+          *.js|*.jsx|*.ts|*.tsx|*.mjs|*.cjs|*.html|*.sh|*.bash|*.gs|*.yaml|*.yml) ;;
+          *) return 1 ;;
+        esac
+        case "$path" in
+          *.generated.ts|*.generated.js|*.snap|*bundled-defaults.generated.*|*/__snapshots__/*) return 1 ;;
+        esac
+        return 0
+      }
       : > "$FILTERED"
-      while IFS= read -r path || [ -n "$path" ]; do
+      while IFS= read -r -d '' path || [ -n "$path" ]; do
         [ -n "$path" ] || continue
         if path_in_scope "$path"; then
-          printf '%s\n' "$path" >> "$FILTERED"
+          printf '%s\0' "$path" >> "$FILTERED"
         fi
       done < "$CAND"
-      awk '
-        /\.(js|jsx|ts|tsx|mjs|cjs|html|sh|bash|gs|yaml|yml)$/ &&
-        $0 !~ /(\.generated\.(ts|js)$|bundled-defaults\.generated\.|\/__snapshots__\/|\.snap$)/
-      ' "$FILTERED" > "$INSPECT" || scope_authority_missing "candidate collection failed"
+      : > "$INSPECT"
+      while IFS= read -r -d '' path || [ -n "$path" ]; do
+        [ -n "$path" ] || continue
+        if source_path "$path"; then
+          printf '%s\0' "$path" >> "$INSPECT"
+        fi
+      done < "$FILTERED"
       detect() {
         # Byte test, not a character class. A UTF-8 locale regex misses
         # invalid bytes such as 0xFF. tr in the C locale deletes 0x00-0x7F
@@ -2312,7 +2356,7 @@ nodes:
       }
       : > "$HITS"
       SCANNED=0
-      while IFS= read -r f || [ -n "$f" ]; do
+      while IFS= read -r -d '' f || [ -n "$f" ]; do
         [ -n "$f" ] || continue
         [ -L "$f" ] && continue
         [ -f "$f" ] || continue
