@@ -1760,8 +1760,8 @@ nodes:
     load_bearing: true
     bash: |
       set -uo pipefail
-      # Read-only ASCII gate. Intersect the merge-base diff with Scope IN.
-      # Fail on any byte above 0x7F. Never rewrite checkout bytes.
+      # Read-only ASCII gate. Intersect the net worktree-vs-merge-base diff
+      # with Scope IN. Fail on any byte above 0x7F. Never rewrite checkout bytes.
       scope_authority_missing() {
         echo "scope_authority_missing: $1" >&2
         exit 1
@@ -1792,10 +1792,10 @@ nodes:
       INSPECT=$(mktemp)
       HITS=$(mktemp)
       trap 'rm -f "$CAND" "$SECTION" "$SCOPE_PATTERNS" "$FILTERED" "$INSPECT" "$HITS"' EXIT
-      git diff --name-only --diff-filter=ACMRT "$MERGE_BASE" HEAD > "$CAND"
-      rc=$?
-      [ "$rc" -le 1 ] || scope_authority_missing "candidate collection failed"
-      git diff --name-only --diff-filter=ACMRT HEAD >> "$CAND"
+      # Net prospective diff: worktree versus the merge base, plus untracked
+      # files. A path restored to merge-base bytes is excluded even when HEAD
+      # still differs from the merge base.
+      git diff --name-only --diff-filter=ACMRT "$MERGE_BASE" > "$CAND"
       rc=$?
       [ "$rc" -le 1 ] || scope_authority_missing "candidate collection failed"
       git ls-files --others --exclude-standard >> "$CAND" || scope_authority_missing "candidate collection failed"
@@ -1819,14 +1819,38 @@ nodes:
         fi
       done < "$WO_MD"
       [ "$heading_count" -eq 1 ] || scope_authority_missing "WO Scope IN heading is missing or ambiguous"
-      extract_scope_candidate() {
+      extract_scope_candidates() {
         local item="$1" cut colon_part dash_part first rest
+        local span residue tok found spans
         if [[ "$item" == *'`'* ]]; then
-          if [[ "$item" =~ \`([^[:space:]\`]+)\` ]]; then
-            printf '%s\n' "${BASH_REMATCH[1]}"
-            return 0
-          fi
-          return 1
+          rest="$item"
+          residue=""
+          spans=""
+          found=0
+          while [[ "$rest" == *'`'* ]]; do
+            residue="${residue}${rest%%\`*}"
+            rest="${rest#*\`}"
+            [[ "$rest" == *'`'* ]] || return 1
+            span="${rest%%\`*}"
+            rest="${rest#*\`}"
+            [ -n "$span" ] || return 1
+            spans="${spans}${span}"$'\n'
+            found=1
+          done
+          [ "$found" -eq 1 ] || return 1
+          residue="${residue}${rest}"
+          # Backtick spans are explicit paths. A leftover path-shaped token
+          # (slash, dot, or glob) is ambiguous -- do not drop it.
+          set -f
+          for tok in $residue; do
+            if [[ "$tok" == *'/'* || "$tok" == *'.'* || "$tok" == *'*'* || "$tok" == *'?'* ]]; then
+              set +f
+              return 2
+            fi
+          done
+          set +f
+          printf '%s' "$spans"
+          return 0
         fi
         colon_part="${item%%:*}"
         dash_part="${item%% -- *}"
@@ -1879,11 +1903,23 @@ nodes:
       while IFS= read -r line || [ -n "$line" ]; do
         if [[ "$line" =~ ^[[:space:]]*[-*][[:space:]]+(.*)$ ]]; then
           item="${BASH_REMATCH[1]}"
-          candidate=$(extract_scope_candidate "$item") || scope_authority_missing "WO Scope IN item is not a path"
-          accept_scope_candidate "$candidate" || scope_authority_missing "WO Scope IN item is not a path"
-          classify_scope_candidate "$candidate" >> "$SCOPE_PATTERNS"
+          item_rc=0
+          item_out=$(extract_scope_candidates "$item") || item_rc=$?
+          if [ "$item_rc" -eq 2 ]; then
+            scope_authority_missing "WO Scope IN item is ambiguous"
+          fi
+          if [ "$item_rc" -ne 0 ]; then
+            scope_authority_missing "WO Scope IN item is not a path"
+          fi
+          [ -n "$item_out" ] || scope_authority_missing "WO Scope IN item is not a path"
+          while IFS= read -r candidate; do
+            [ -n "$candidate" ] || scope_authority_missing "WO Scope IN item is not a path"
+            accept_scope_candidate "$candidate" || scope_authority_missing "WO Scope IN item is not a path"
+            classify_scope_candidate "$candidate" >> "$SCOPE_PATTERNS"
+          done <<< "$item_out"
         fi
       done < "$SECTION"
+      [ -s "$SCOPE_PATTERNS" ] || scope_authority_missing "WO Scope IN path authority is missing or unparseable"
       path_in_scope() {
         local path="$1" kind pat
         while IFS="$(printf '\t')" read -r kind pat; do
@@ -1919,16 +1955,15 @@ nodes:
         /\.(js|jsx|ts|tsx|mjs|cjs|html|sh|bash|gs|yaml|yml)$/ &&
         $0 !~ /(\.generated\.(ts|js)$|bundled-defaults\.generated\.|\/__snapshots__\/|\.snap$)/
       ' "$FILTERED" > "$INSPECT" || scope_authority_missing "candidate collection failed"
-      GREP_P_OK=0
-      if printf 'a\xe2\x80\x94b\n' | grep -qP "[^\x00-\x7F]" 2>/dev/null; then GREP_P_OK=1; fi
       detect() {
+        # Byte test, not a character class. A UTF-8 locale regex misses
+        # invalid bytes such as 0xFF. tr in the C locale deletes 0x00-0x7F
+        # and leaves any higher byte.
         f="$1"
-        if [ "$GREP_P_OK" = "1" ]; then
-          grep -lP "[^\x00-\x7F]" "$f" >/dev/null 2>&1 && return 1
-        elif command -v perl >/dev/null 2>&1; then
-          perl -ne '$hit = 1 if /[^\x00-\x7F]/; END { exit(1) if $hit }' "$f" || return 1
-        else
-          od -An -tu1 "$f" 2>/dev/null | tr ' ' '\n' | grep -qE '^(12[89]|1[3-9][0-9]|2[0-4][0-9]|25[0-5])$' && return 1
+        local high
+        high=$(LC_ALL=C tr -d '\0-\177' < "$f") || return 1
+        if [ -n "$high" ]; then
+          return 1
         fi
         return 0
       }

@@ -77,6 +77,24 @@ seal_hash() {
   printf '{"specHash":"sha256:%s"}\n' "$sum" > "$art/authority/run-authority.json"
 }
 
+write_scope_lines() {
+  local art="$1"
+  shift
+  mkdir -p "$art/authority"
+  {
+    echo "# WO"
+    echo
+    echo "## Scope IN"
+    echo
+    printf '%s\n' "$@"
+    echo
+    echo "## Scope OUT"
+    echo
+    echo '- `vendor/`'
+  } > "$art/authority/work-order.md"
+  seal_hash "$art"
+}
+
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 GATE="$TMP/ascii-gate.sh"
@@ -89,7 +107,8 @@ if [ ! -s "$GATE" ]; then
 fi
 
 # Test 1: only the in-scope net change is inspected. A repair commit that
-# restores a file to the merge base drops that path. Out-of-scope and
+# restores a file to the merge base drops that path, and so does an
+# uncommitted worktree restore to those same bytes. Out-of-scope and
 # generated files are not inspected. Bytes stay put. Repeated runs agree.
 REPO="$TMP/t1"
 ART="$TMP/t1-art"
@@ -98,6 +117,7 @@ init_repo "$REPO"
 printf 'base\n' > "$REPO/src/allowed.ts"
 printf 'base\n' > "$REPO/src/oos.ts"
 printf 'old \342\200\224\n' > "$REPO/src/reverted.ts"
+printf 'base \342\200\224\n' > "$REPO/src/wt-restored.ts"
 printf 'gen\n' > "$REPO/src/skip.generated.ts"
 git -C "$REPO" add src
 git -C "$REPO" commit -qm base
@@ -117,9 +137,13 @@ git -C "$REPO" commit -qm 'restore merge-base bytes'
 printf 'gen \342\200\224\n' > "$REPO/src/skip.generated.ts"
 git -C "$REPO" add src/skip.generated.ts
 git -C "$REPO" commit -qm 'generated change'
+printf 'temporary\n' > "$REPO/src/wt-restored.ts"
+git -C "$REPO" add src/wt-restored.ts
+git -C "$REPO" commit -qm 'change wt-restored'
+git -C "$REPO" checkout -q "$MB" -- src/wt-restored.ts
 ln -s oos.ts "$REPO/src/link.ts"
 printf '%s\n' "$MB" > "$ART/run-scope-merge-base.txt"
-write_authority "$ART" src/allowed.ts src/reverted.ts src/skip.generated.ts src/link.ts
+write_authority "$ART" src/allowed.ts src/reverted.ts src/wt-restored.ts src/skip.generated.ts src/link.ts
 BEFORE=$(hash_repo "$REPO")
 OUT1=$(cd "$REPO" && ARTIFACTS_DIR="$ART" bash "$GATE" 2>&1)
 RC1=$?
@@ -236,11 +260,101 @@ run_twice "test 3 ambiguous Scope IN headings fail closed" 1 "scope_authority_mi
 seal_hash "$ART"
 run_twice "test 3 ambiguous Scope IN prose fails closed" 1 "WO Scope IN item is not a path"
 
+{
+  echo "# WO"
+  echo "## Scope IN"
+  echo
+  echo "Edit sources under the tree."
+  echo
+} > "$ART/authority/work-order.md"
+seal_hash "$ART"
+run_twice "test 3 Scope IN prose without bullets fails closed" 1 "path authority is missing or unparseable"
+
+{
+  echo "# WO"
+  echo "## Scope IN"
+  echo
+} > "$ART/authority/work-order.md"
+seal_hash "$ART"
+run_twice "test 3 Scope IN without path authority fails closed" 1 "path authority is missing or unparseable"
+
 rm -f "$ART/authority/work-order.md"
 run_twice "test 3 missing work-order fails closed" 1 "scope_authority_missing"
 
 write_authority "$ART" 'docs/'
 run_twice "test 3 valid scope excluding the candidate passes" 0 "no changed source files to scan"
+
+# Test 4: a lone invalid UTF-8 byte fails under a UTF-8 locale.
+REPO="$TMP/t4"
+ART="$TMP/t4-art"
+mkdir -p "$REPO/src" "$ART"
+init_repo "$REPO"
+printf 'base\n' > "$REPO/src/bad.ts"
+git -C "$REPO" add src/bad.ts
+git -C "$REPO" commit -qm base
+MB=$(git -C "$REPO" rev-parse HEAD)
+printf 'ascii \377' > "$REPO/src/bad.ts"
+printf '%s\n' "$MB" > "$ART/run-scope-merge-base.txt"
+write_authority "$ART" src/bad.ts
+BEFORE=$(hash_repo "$REPO")
+OUT1=$(cd "$REPO" && LC_ALL=C.UTF-8 ARTIFACTS_DIR="$ART" bash "$GATE" 2>&1)
+RC1=$?
+MID=$(hash_repo "$REPO")
+OUT2=$(cd "$REPO" && LC_ALL=C.UTF-8 ARTIFACTS_DIR="$ART" bash "$GATE" 2>&1)
+RC2=$?
+AFTER=$(hash_repo "$REPO")
+PATHS=$(printf '%s\n' "$OUT1" | awk '/ASCII GATE FAILED/ { p=1; next } p && $0 !~ /^$/ { print }')
+if [ "$RC1" -eq 1 ] && [ "$RC2" -eq 1 ] && [ "$OUT1" = "$OUT2" ] \
+  && [ "$PATHS" = "src/bad.ts" ] \
+  && [ "$BEFORE" = "$MID" ] && [ "$BEFORE" = "$AFTER" ]; then
+  pass "test 4 rejects invalid UTF-8 byte 0xFF under C.UTF-8"
+else
+  fail "test 4 rejects invalid UTF-8 byte 0xFF under C.UTF-8" "rc=$RC1/$RC2 paths=[$PATHS] output=[$OUT1]"
+fi
+
+# Test 5: every explicit backtick path is kept. A bare extra path is ambiguous.
+REPO="$TMP/t5"
+ART="$TMP/t5-art"
+mkdir -p "$REPO/src" "$ART"
+init_repo "$REPO"
+printf 'base\n' > "$REPO/src/a.ts"
+printf 'base\n' > "$REPO/src/b.ts"
+git -C "$REPO" add src
+git -C "$REPO" commit -qm base
+MB=$(git -C "$REPO" rev-parse HEAD)
+printf 'aaa\n' > "$REPO/src/a.ts"
+printf 'bbb\n' > "$REPO/src/b.ts"
+printf '%s\n' "$MB" > "$ART/run-scope-merge-base.txt"
+write_scope_lines "$ART" '- `src/a.ts` and `src/b.ts`'
+OUT=$(cd "$REPO" && ARTIFACTS_DIR="$ART" bash "$GATE" 2>&1)
+RC=$?
+SCANS=$(printf '%s\n' "$OUT" | grep '^ascii-gate: scan ' || true)
+if [ "$RC" -eq 0 ] && [ "$SCANS" = $'ascii-gate: scan src/a.ts\nascii-gate: scan src/b.ts' ] \
+  && grep -q 'scanned 2 changed source file' <<< "$OUT"; then
+  pass "test 5 keeps every backtick path on a scope bullet"
+else
+  fail "test 5 keeps every backtick path on a scope bullet" "rc=$RC scans=[$SCANS] output=[$OUT]"
+fi
+printf 'bbb \342\200\224\n' > "$REPO/src/b.ts"
+OUT=$(cd "$REPO" && ARTIFACTS_DIR="$ART" bash "$GATE" 2>&1)
+RC=$?
+SCANS=$(printf '%s\n' "$OUT" | grep '^ascii-gate: scan ' || true)
+PATHS=$(printf '%s\n' "$OUT" | awk '/ASCII GATE FAILED/ { p=1; next } p && $0 !~ /^$/ { print }')
+if [ "$RC" -eq 1 ] && [ "$SCANS" = $'ascii-gate: scan src/a.ts\nascii-gate: scan src/b.ts' ] \
+  && [ "$PATHS" = "src/b.ts" ]; then
+  pass "test 5 fails when a later backtick path is non-ASCII"
+else
+  fail "test 5 fails when a later backtick path is non-ASCII" "rc=$RC scans=[$SCANS] paths=[$PATHS] output=[$OUT]"
+fi
+write_scope_lines "$ART" '- `src/a.ts` and src/b.ts'
+OUT=$(cd "$REPO" && ARTIFACTS_DIR="$ART" bash "$GATE" 2>&1)
+RC=$?
+if [ "$RC" -eq 1 ] && grep -q 'WO Scope IN item is ambiguous' <<< "$OUT" \
+  && ! grep -q '^ascii-gate: scan ' <<< "$OUT"; then
+  pass "test 5 rejects a scope bullet that hides an unbackticked path"
+else
+  fail "test 5 rejects a scope bullet that hides an unbackticked path" "rc=$RC output=[$OUT]"
+fi
 
 # Shipped wiring: one read-only script, Stop 1, generated bundle.
 REF="$TMP/ref-gate.sh"
@@ -272,20 +386,32 @@ else
   fail "stop 1 feature-lane ascii-autofix wiring count is 0" "$STOP1_BAD"
 fi
 
-BUNDLE_REPORT=$(python3 - "$BUNDLE" << 'PY'
+BUNDLE_REPORT=$(python3 - "$BUNDLE" "$DEFAULTS" << 'PY'
+import json
+import pathlib
 import sys
-path = sys.argv[1]
-text = open(path, encoding="utf-8").read()
-chunks = [c for c in text.split('\n  "') if c.startswith("bdc-feature-development")]
+bundle = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+defaults = pathlib.Path(sys.argv[2])
+lanes = sorted(defaults.glob("bdc-feature-development*.yaml"))
+decoder = json.JSONDecoder()
 bad = []
-if len(chunks) != 13:
-    bad.append("count=%s" % len(chunks))
-for chunk in chunks:
-    name = chunk.split('"', 1)[0]
-    if "id: ascii-autofix" in chunk or "ascii-autofix.py" in chunk:
-        bad.append(name + ":converter")
-    if "ascii-gate: scan " not in chunk or "run-scope-merge-base.txt" not in chunk:
-        bad.append(name + ":contract")
+if len(lanes) != 13:
+    bad.append("count=%s" % len(lanes))
+for lane in lanes:
+    key = lane.name[:-5]
+    marker = "\n  " + json.dumps(key) + ": "
+    start = bundle.find(marker)
+    if start < 0:
+        bad.append(key + ":missing")
+        continue
+    try:
+        value, _end = decoder.raw_decode(bundle, start + len(marker))
+    except json.JSONDecodeError:
+        bad.append(key + ":decode")
+        continue
+    source = lane.read_text(encoding="utf-8")
+    if value != source:
+        bad.append(key + ":stale")
 print(" ".join(bad))
 PY
 )
