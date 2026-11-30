@@ -1,4 +1,5 @@
 import type { DispatchMessage } from '@archon/core/db/dispatch';
+import { DUTY_OFFICER_NUDGE_MARKER } from './duty-officer-clock';
 
 export type InboxClass = 'INFO_DUPLICATE' | 'NUDGE' | 'ACTIONABLE';
 export type InboxMessage = Pick<
@@ -16,11 +17,27 @@ export type InboxMessage = Pick<
   | 'route_disposition'
 > & { priority?: string };
 
+export interface DutyOfficerCommentEvidence {
+  body: string;
+  created_at: string;
+}
+
+export type DutyOfficerSubjectEvidence =
+  | { ok: false }
+  | { ok: true; state: 'closed' | 'open'; comments: DutyOfficerCommentEvidence[] };
+
+export interface DutyOfficerDuplicateProof {
+  subject_key: string;
+  evidence: 'closed' | 'newer_comment';
+  comment_created_at: string | null;
+}
+
 export interface InboxClassification {
   class: InboxClass;
   rule_id: string;
   reason: string;
   collapse_key: string | null;
+  duty_officer_proof?: DutyOfficerDuplicateProof;
 }
 
 export const ACTIONABLE_KEYWORDS =
@@ -50,7 +67,72 @@ function result(
   return { class: kind, rule_id, reason, collapse_key };
 }
 
-export function classifyInboxMessage(message: InboxMessage): InboxClassification {
+export function isDutyOfficerEscalation(
+  message: Pick<InboxMessage, 'recipient' | 'body'>
+): boolean {
+  if (message.recipient !== 'xo') return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(message.body);
+  } catch {
+    return false;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  return (parsed as { kind?: unknown }).kind === 'duty_officer_escalation';
+}
+
+function dutyOfficerDuplicate(
+  message: InboxMessage,
+  evidence: DutyOfficerSubjectEvidence
+): InboxClassification | null {
+  if (!evidence.ok) return null;
+  const subjectKey = message.subject_key ?? '';
+  if (evidence.state === 'closed') {
+    return {
+      class: 'INFO_DUPLICATE',
+      rule_id: 'info_duty_officer_duplicate',
+      reason: 'subject issue is closed',
+      collapse_key: null,
+      duty_officer_proof: {
+        subject_key: subjectKey,
+        evidence: 'closed',
+        comment_created_at: null,
+      },
+    };
+  }
+  const rowTime = Date.parse(message.created_at);
+  if (!Number.isFinite(rowTime)) return null;
+  let earliestMs = Number.POSITIVE_INFINITY;
+  let earliestAt: string | null = null;
+  for (const comment of evidence.comments) {
+    if (comment.body.includes(DUTY_OFFICER_NUDGE_MARKER)) continue;
+    const commentMs = Date.parse(comment.created_at);
+    if (!Number.isFinite(commentMs) || commentMs <= rowTime || commentMs >= earliestMs) continue;
+    earliestMs = commentMs;
+    earliestAt = comment.created_at;
+  }
+  if (earliestAt === null) return null;
+  return {
+    class: 'INFO_DUPLICATE',
+    rule_id: 'info_duty_officer_duplicate',
+    reason: 'newer non-duty-officer comment',
+    collapse_key: null,
+    duty_officer_proof: {
+      subject_key: subjectKey,
+      evidence: 'newer_comment',
+      comment_created_at: earliestAt,
+    },
+  };
+}
+
+export function classifyInboxMessage(
+  message: InboxMessage,
+  evidence?: DutyOfficerSubjectEvidence
+): InboxClassification {
+  if (evidence && isDutyOfficerEscalation(message)) {
+    const duplicate = dutyOfficerDuplicate(message, evidence);
+    if (duplicate) return duplicate;
+  }
   if (message.priority === 'blocker') {
     return result('ACTIONABLE', 'blocker_priority', 'blocker priority requires human action');
   }
