@@ -14,6 +14,35 @@ import { readCascadeRecordById } from '@archon/smart-cauldron/frontier-approval'
 const log = createLogger('taskmaster/expectations');
 const DEFAULT_RETRY_DELAY_MS = 15 * 60 * 1000;
 
+/** Closed vocabulary for an unproven cascade. The message is the code alone. */
+export const CASCADE_EVIDENCE_CAUSES = [
+  'missing_cascade_record',
+  'invalid_cascade_scope',
+  'unproven_workflow_run',
+  'cascade_record_io_error',
+  'cascade_evidence_query_error',
+] as const;
+
+export type CascadeEvidenceCause = (typeof CASCADE_EVIDENCE_CAUSES)[number];
+
+const CASCADE_EVIDENCE_CAUSE_LIST: readonly string[] = CASCADE_EVIDENCE_CAUSES;
+
+function closedCascadeEvidenceCause(error: unknown): CascadeEvidenceCause {
+  const message = error instanceof Error ? error.message : '';
+  return CASCADE_EVIDENCE_CAUSE_LIST.includes(message)
+    ? (message as CascadeEvidenceCause)
+    : 'cascade_record_io_error';
+}
+
+function isMissingCascadeFile(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code: unknown }).code === 'ENOENT'
+  );
+}
+
 export type EvidenceSpec =
   | { kind: 'issue_comment_exists'; repo: string; number: number; author?: string; marker?: string }
   | { kind: 'label_present'; repo: string; number: number; label: string }
@@ -53,6 +82,8 @@ export interface EvidenceResult {
 export interface CascadeEvidenceDeps {
   readCascade?: typeof readCascadeRecordById;
   query?: ExpectationDeps['query'];
+  /** Production uses the module logger. Tests pass a spy that records only the cause. */
+  log?: { warn: (fields: { cause: CascadeEvidenceCause }, message: string) => void };
 }
 
 /** Exact bound run evidence shared by grading and the loop-owned completion check. */
@@ -71,7 +102,7 @@ export async function readCascadeWorkflowEvidence(
         value => typeof value !== 'string' || !value.trim()
       )
     )
-      throw new Error('missing identity');
+      throw new Error('invalid_cascade_scope');
     const read = deps.readCascade ?? readCascadeRecordById;
     const query =
       deps.query ??
@@ -84,27 +115,35 @@ export async function readCascadeWorkflowEvidence(
     let cascadeId: string | null = identity.cascadeId;
     while (cascadeId !== null) {
       // Follow explicit approval links only; bounded even for corrupted records.
-      if (visited.has(cascadeId) || visited.size >= 8) throw new Error('invalid cascade chain');
+      if (visited.has(cascadeId) || visited.size >= 8) throw new Error('invalid_cascade_scope');
       visited.add(cascadeId);
-      const record = await read(cascadeId);
+      let record: Awaited<ReturnType<typeof read>>;
+      try {
+        record = await read(cascadeId);
+      } catch (error) {
+        throw new Error(
+          isMissingCascadeFile(error) ? 'missing_cascade_record' : 'cascade_record_io_error'
+        );
+      }
+      if (record == null) throw new Error('missing_cascade_record');
       if (
-        record?.cascadeId !== cascadeId ||
+        record.cascadeId !== cascadeId ||
         record.woId !== identity.woId ||
         record.project !== identity.project ||
         typeof record.request?.dryRun !== 'boolean' ||
         record.request.dryRun ||
         !Array.isArray(record.attempts)
       )
-        throw new Error('invalid cascade scope');
+        throw new Error('invalid_cascade_scope');
       for (const attempt of record.attempts) {
         if (!attempt || typeof attempt.workflowName !== 'string' || !attempt.workflowName)
-          throw new Error('invalid attempt');
+          throw new Error('invalid_cascade_scope');
         if (attempt.runId === null) continue;
         if (typeof attempt.runId !== 'string' || !attempt.runId.trim())
-          throw new Error('invalid run id');
+          throw new Error('invalid_cascade_scope');
         const prior = runs.get(attempt.runId);
         if (prior !== undefined && prior !== attempt.workflowName)
-          throw new Error('conflicting run binding');
+          throw new Error('invalid_cascade_scope');
         runs.set(attempt.runId, attempt.workflowName);
       }
       if (
@@ -113,29 +152,41 @@ export async function readCascadeWorkflowEvidence(
           typeof record.frontierApproval !== 'object' ||
           !Object.hasOwn(record.frontierApproval, 'resumeCascadeId'))
       )
-        throw new Error('invalid frontier packet');
+        throw new Error('invalid_cascade_scope');
       const resume: unknown = record.frontierApproval?.resumeCascadeId;
       if (resume !== undefined && resume !== null && (typeof resume !== 'string' || !resume.trim()))
-        throw new Error('invalid resume');
+        throw new Error('invalid_cascade_scope');
       cascadeId = resume ?? null;
     }
     // A valid admission without an actual workflow ID is still not ready.
-    if (runs.size === 0) throw new Error('no actual run');
+    if (runs.size === 0) throw new Error('unproven_workflow_run');
     let firstRunId: string | undefined;
     let status: string | undefined;
     let completed = false;
     let completedRunId: string | null = null;
     let prOpened = false;
     for (const [runId, workflowName] of runs) {
-      const result = await query<{
-        id: string;
-        workflow_name: string;
-        status: string;
-        metadata: string | null;
-      }>(
-        'SELECT id, workflow_name, status, metadata FROM remote_agent_workflow_runs WHERE id = $1 AND workflow_name = $2',
-        [runId, workflowName]
-      );
+      let result: {
+        rows: readonly {
+          id: string;
+          workflow_name: string;
+          status: string;
+          metadata: string | null;
+        }[];
+      };
+      try {
+        result = await query<{
+          id: string;
+          workflow_name: string;
+          status: string;
+          metadata: string | null;
+        }>(
+          'SELECT id, workflow_name, status, metadata FROM remote_agent_workflow_runs WHERE id = $1 AND workflow_name = $2',
+          [runId, workflowName]
+        );
+      } catch {
+        throw new Error('cascade_evidence_query_error');
+      }
       const row = result.rows[0];
       if (
         result.rows.length !== 1 ||
@@ -144,7 +195,7 @@ export async function readCascadeWorkflowEvidence(
         typeof row.status !== 'string' ||
         !row.status
       )
-        throw new Error('unproven workflow identity');
+        throw new Error('unproven_workflow_run');
       firstRunId ??= runId;
       status = row.status;
       completed ||= row.status === 'completed';
@@ -158,16 +209,19 @@ export async function readCascadeWorkflowEvidence(
         // Malformed metadata proves no PR; known workflow status stays usable.
       }
     }
-    if (!firstRunId || !status) throw new Error('no proven workflow');
+    if (!firstRunId || !status) throw new Error('unproven_workflow_run');
     return {
       earliestRunId: firstRunId,
       completedRunId,
       status: completed ? 'completed' : status,
       prOpened,
     };
-  } catch {
-    // UNKNOWN must throw so the existing grading catch skips noise grading too.
-    throw new Error('taskmaster_cascade_evidence_unknown');
+  } catch (error) {
+    // Fresh closed code only. Callers keep the fail-closed hold and see no upstream text.
+    const code = closedCascadeEvidenceCause(error);
+    if (deps.log) deps.log.warn({ cause: code }, code);
+    else log.warn({ cause: code }, code);
+    throw new Error(code);
   }
 }
 
