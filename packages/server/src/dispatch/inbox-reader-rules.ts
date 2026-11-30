@@ -58,6 +58,18 @@ const allowedPairs = new Set([
   'duty-officer/agent_message',
 ]);
 
+// Issue-body marker from duty-officer-security-detector.ts, plus the comment
+// marker posted on the same issues. Neither is a human reply.
+const DUTY_OFFICER_COMMENT_MARKERS = [
+  DUTY_OFFICER_NUDGE_MARKER,
+  '<!-- security-detector -->',
+  '<!-- security-detector-issue -->',
+] as const;
+
+function isDutyOfficerMarkerComment(body: string): boolean {
+  return DUTY_OFFICER_COMMENT_MARKERS.some(marker => body.includes(marker));
+}
+
 function result(
   kind: InboxClass,
   rule_id: string,
@@ -105,7 +117,7 @@ function dutyOfficerDuplicate(
   let earliestMs = Number.POSITIVE_INFINITY;
   let earliestAt: string | null = null;
   for (const comment of evidence.comments) {
-    if (comment.body.includes(DUTY_OFFICER_NUDGE_MARKER)) continue;
+    if (isDutyOfficerMarkerComment(comment.body)) continue;
     const commentMs = Date.parse(comment.created_at);
     if (!Number.isFinite(commentMs) || commentMs <= rowTime || commentMs >= earliestMs) continue;
     earliestMs = commentMs;

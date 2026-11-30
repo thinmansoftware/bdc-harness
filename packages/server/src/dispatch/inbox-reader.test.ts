@@ -11,6 +11,7 @@ import {
 } from './inbox-reader-rules';
 import {
   buildReportFromSurfaceLines,
+  readDutyOfficerSubjectDefault,
   resolveInboxReaderConfig,
   runInboxReader,
   shouldStartOperatorInboxConsumer,
@@ -852,11 +853,6 @@ describe('duty officer duplicate escalations', () => {
       ['thinmansoftware/bdc-xo#3001', { ok: true, state: 'closed', comments: [] }],
     ]);
     const root = await mkdtemp(join(tmpdir(), 'inbox-reader-'));
-    const runs = [
-      await harness(rows, 'dry-run', evidence, root),
-      await harness(rows, 'dry-run', evidence, root),
-      await harness(rows, 'enforce', evidence, root),
-    ];
     const expectedReview = [
       {
         id: 'open-dup',
@@ -865,7 +861,13 @@ describe('duty officer duplicate escalations', () => {
         comment_created_at: null,
       },
     ];
-    const sections: string[] = [];
+    const runs: Awaited<ReturnType<typeof harness>>[] = [];
+    const markdowns: string[] = [];
+    for (const mode of ['dry-run', 'dry-run', 'enforce'] as const) {
+      runs.push(await harness(rows, mode, evidence, root));
+      markdowns.push(await Bun.file(join(root, 'latest.md')).text());
+    }
+    const sections = markdowns.map(duplicateReviewSection);
     for (const [index, run] of runs.entries()) {
       expect(run.disposed).toEqual([]);
       expect(run.evidenceCalls).toEqual(['thinmansoftware/bdc-xo#3001']);
@@ -879,11 +881,155 @@ describe('duty officer duplicate escalations', () => {
       expect(run.result.digest?.disposal_plan).toEqual([]);
       expect(run.result.digest?.disposal_results).toEqual([]);
       expect(run.result.digest?.duty_officer_duplicate_review).toEqual(expectedReview);
-      sections.push(duplicateReviewSection(await Bun.file(join(root, 'latest.md')).text()));
     }
+    expect(markdowns[0]).toContain('Mode: dry-run');
+    expect(markdowns[1]).toContain('Mode: dry-run');
+    expect(markdowns[2]).toContain('Mode: enforce');
     expect(sections[0]).toBe(sections[1]);
     expect(sections[2]).toBe(sections[0]);
     expect(sections[0]).toBe(`## XO duplicate review\n\n- open-dup ${subject} closed`);
     expect(sections[0]).not.toContain('acked-dup');
+  });
+
+  test('security-detector comments do not prove blocker escalations duplicate', async () => {
+    const commentOnly = 'gh:thinmansoftware/bdc-xo#4001';
+    const issueMarker = 'gh:thinmansoftware/bdc-xo#4002';
+    const humanAfter = 'gh:thinmansoftware/bdc-xo#4003';
+    const rows = [
+      dutyOfficerRow('detector-comment-blocker', commentOnly, { priority: 'blocker' }),
+      dutyOfficerRow('detector-issue-blocker', issueMarker, { priority: 'blocker' }),
+      dutyOfficerRow('human-after-detector', humanAfter, { priority: 'blocker' }),
+    ];
+    const evidence = new Map<string, DutyOfficerSubjectEvidence | 'fail'>([
+      [
+        'thinmansoftware/bdc-xo#4001',
+        {
+          ok: true,
+          state: 'open',
+          comments: [
+            {
+              body: '<!-- security-detector -->\nverdict: alarm\nreasons: none',
+              created_at: '2026-09-28T06:00:00.000Z',
+            },
+          ],
+        },
+      ],
+      [
+        'thinmansoftware/bdc-xo#4002',
+        {
+          ok: true,
+          state: 'open',
+          comments: [
+            {
+              body: '<!-- security-detector-issue -->\nverdict: alarm',
+              created_at: '2026-09-28T06:00:00.000Z',
+            },
+          ],
+        },
+      ],
+      [
+        'thinmansoftware/bdc-xo#4003',
+        {
+          ok: true,
+          state: 'open',
+          comments: [
+            {
+              body: '<!-- security-detector -->\nverdict: clean',
+              created_at: '2026-09-28T06:00:00.000Z',
+            },
+            {
+              body: 'operator replied on the issue',
+              created_at: '2026-09-28T07:00:00.000Z',
+            },
+          ],
+        },
+      ],
+    ]);
+    const { result } = await harness(rows, 'enforce', evidence);
+    expect(result.errors).toEqual([]);
+    expect(result.digest?.counts_by_rule.info_duty_officer_duplicate).toBe(1);
+    expect(result.digest?.counts_by_rule.blocker_priority).toBe(2);
+    expect(result.digest?.duty_officer_duplicate_review).toEqual([
+      {
+        id: 'human-after-detector',
+        subject_key: humanAfter,
+        evidence: 'newer_comment',
+        comment_created_at: '2026-09-28T07:00:00.000Z',
+      },
+    ]);
+    const ruleById = new Map(result.digest?.actionable.map(item => [item.id, item.rule_id]));
+    expect(ruleById.get('detector-comment-blocker')).toBe('blocker_priority');
+    expect(ruleById.get('detector-issue-blocker')).toBe('blocker_priority');
+    expect(ruleById.has('human-after-detector')).toBe(false);
+  });
+});
+
+function githubJson(body: unknown, link?: string): Response {
+  const headers = new Headers();
+  if (link !== undefined) headers.set('link', link);
+  return new Response(JSON.stringify(body), { status: 200, headers });
+}
+
+describe('duty officer subject comment reads', () => {
+  const issue = { owner: 'thinmansoftware', repo: 'bdc-xo', number: 9 };
+
+  test('missing or non-string comment fields are not proof', async () => {
+    const pages = [
+      [{ body: null, created_at: '2026-09-28T06:00:00.000Z' }],
+      [{ created_at: '2026-09-28T06:00:00.000Z' }],
+      [{ body: 'note', created_at: null }],
+      [{ body: 'note' }],
+      [
+        { body: 'visible human note', created_at: '2026-09-28T06:00:00.000Z' },
+        { body: null, created_at: '2026-09-28T07:00:00.000Z' },
+      ],
+    ];
+    for (const comments of pages) {
+      const evidence = await readDutyOfficerSubjectDefault(issue, async url =>
+        url.includes('/comments') ? githubJson(comments) : githubJson({ state: 'open' })
+      );
+      expect(evidence).toEqual({ ok: false });
+    }
+  });
+
+  test('a string body is kept even when it is empty', async () => {
+    const evidence = await readDutyOfficerSubjectDefault(issue, async url =>
+      url.includes('/comments')
+        ? githubJson([{ body: '', created_at: '2026-09-28T06:00:00.000Z' }])
+        : githubJson({ state: 'open' })
+    );
+    expect(evidence).toEqual({
+      ok: true,
+      state: 'open',
+      comments: [{ body: '', created_at: '2026-09-28T06:00:00.000Z' }],
+    });
+  });
+
+  test('an empty comment page still follows the next link', async () => {
+    const seen: string[] = [];
+    const evidence = await readDutyOfficerSubjectDefault(issue, async url => {
+      seen.push(url);
+      if (!url.includes('/comments')) return githubJson({ state: 'open' });
+      if (url.includes('page=2')) {
+        return githubJson([{ body: 'human follow-up', created_at: '2026-09-28T06:00:00.000Z' }]);
+      }
+      return githubJson(
+        [],
+        '<https://api.github.com/repos/thinmansoftware/bdc-xo/issues/9/comments?per_page=100&page=2>; rel="next"'
+      );
+    });
+    expect(evidence).toEqual({
+      ok: true,
+      state: 'open',
+      comments: [{ body: 'human follow-up', created_at: '2026-09-28T06:00:00.000Z' }],
+    });
+    expect(seen.some(url => url.includes('page=2'))).toBe(true);
+  });
+
+  test('an empty comment page without a next link is a complete read', async () => {
+    const evidence = await readDutyOfficerSubjectDefault(issue, async url =>
+      url.includes('/comments') ? githubJson([]) : githubJson({ state: 'open' })
+    );
+    expect(evidence).toEqual({ ok: true, state: 'open', comments: [] });
   });
 });

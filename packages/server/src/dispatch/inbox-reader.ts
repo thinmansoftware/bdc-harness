@@ -433,28 +433,34 @@ function absentDutyOfficerProof(): DutyOfficerSubjectEvidence {
   return { ok: false };
 }
 
-async function githubGet(url: string): Promise<Response> {
-  const response = await serviceGitHubFetchWithPermissionFallback({
-    service: 'duty_officer',
-    url,
-    init: {
-      headers: {
-        Accept: 'application/vnd.github+json',
-        'User-Agent': 'bdc-harness-inbox-reader',
-        'X-GitHub-Api-Version': '2022-11-28',
-      },
-      signal: AbortSignal.timeout(dutyOfficerGithubTimeoutMs()),
-    },
-  });
+async function githubGet(
+  url: string,
+  fetchImpl?: (url: string) => Promise<Response>
+): Promise<Response> {
+  const response = fetchImpl
+    ? await fetchImpl(url)
+    : await serviceGitHubFetchWithPermissionFallback({
+        service: 'duty_officer',
+        url,
+        init: {
+          headers: {
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'bdc-harness-inbox-reader',
+            'X-GitHub-Api-Version': '2022-11-28',
+          },
+          signal: AbortSignal.timeout(dutyOfficerGithubTimeoutMs()),
+        },
+      });
   if (!response.ok) throw new Error(`duty_officer_github_http_${response.status}`);
   return response;
 }
 
-async function readDutyOfficerSubjectDefault(
-  issue: DutyOfficerStaleIssue
+export async function readDutyOfficerSubjectDefault(
+  issue: DutyOfficerStaleIssue,
+  fetchImpl?: (url: string) => Promise<Response>
 ): Promise<DutyOfficerSubjectEvidence> {
   const issueUrl = `https://api.github.com/repos/${encodeURIComponent(issue.owner)}/${encodeURIComponent(issue.repo)}/issues/${issue.number}`;
-  const response = await githubGet(issueUrl);
+  const response = await githubGet(issueUrl, fetchImpl);
   let payload: unknown;
   try {
     payload = await response.json();
@@ -473,7 +479,7 @@ async function readDutyOfficerSubjectDefault(
   const comments: { body: string; created_at: string }[] = [];
   for (let pageNumber = 1; url !== null; pageNumber += 1) {
     if (pageNumber > COMMENT_PAGE_CAP) return absentDutyOfficerProof();
-    const pageResponse = await githubGet(url);
+    const pageResponse = await githubGet(url, fetchImpl);
     let page: unknown;
     try {
       page = await pageResponse.json();
@@ -486,12 +492,15 @@ async function readDutyOfficerSubjectDefault(
         return absentDutyOfficerProof();
       }
       const comment = raw as { body?: unknown; created_at?: unknown };
-      comments.push({
-        body: typeof comment.body === 'string' ? comment.body : '',
-        created_at: typeof comment.created_at === 'string' ? comment.created_at : '',
-      });
+      // A missing body cannot be checked for Duty Officer markers. Coercing it
+      // to '' would let that comment prove a newer human reply.
+      if (typeof comment.body !== 'string' || typeof comment.created_at !== 'string') {
+        return absentDutyOfficerProof();
+      }
+      comments.push({ body: comment.body, created_at: comment.created_at });
     }
-    const next = page.length > 0 ? parseNextLink(pageResponse.headers.get('link')) : null;
+    // An empty page can still carry a next Link. Page length does not end the read.
+    const next = parseNextLink(pageResponse.headers.get('link'));
     if (next !== null && pageNumber >= COMMENT_PAGE_CAP) return absentDutyOfficerProof();
     url = next;
   }
