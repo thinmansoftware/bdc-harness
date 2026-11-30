@@ -80,3 +80,93 @@ test('Level 0 ignores conductor routing while Level 1 evaluates it', () => {
   expect(reduceCanaryPlan(plan, 0).verdict).toBe('static_only');
   expect(reduceCanaryPlan(plan, 1).reasonCodes).toContain('conductor_route_mismatch');
 });
+
+function withWorkflow(
+  name: string,
+  patch: Partial<(typeof baseSnapshot.workflows)[number]>
+): ReturnType<typeof snapshot> {
+  return snapshot({
+    workflows: baseSnapshot.workflows.map(workflow =>
+      workflow.name === name ? { ...workflow, ...patch } : workflow
+    ),
+  });
+}
+
+test.each([0, 1] as const)('level %d fails a global override of a shipped feature lane', level => {
+  const result = reduceCanaryPlan(
+    buildCanaryPlan(manifest, withWorkflow('bdc-feature-development', { source: 'global' })),
+    level
+  );
+  expect(result.verdict).toBe('failed');
+  expect(result.reasonCodes).toEqual(['bundled_lane_override']);
+  expect(result.evidenceRefs).toEqual(['workflow:bdc-feature-development:source:global']);
+});
+
+test.each([0, 1] as const)(
+  'level %d fails a project override of non-manifest bdc-feature-development-cursor',
+  level => {
+    const input = withWorkflow('bdc-feature-development-cursor', { source: 'project' });
+    const cursor = input.workflows.find(
+      workflow => workflow.name === 'bdc-feature-development-cursor'
+    );
+    expect(cursor?.revision).toBe('sha256:bdc-feature-development-cursor');
+    const result = reduceCanaryPlan(buildCanaryPlan(manifest, input), level);
+    expect(result.verdict).toBe('failed');
+    expect(result.reasonCodes).toEqual(['bundled_lane_override']);
+    expect(result.evidenceRefs).toEqual(['workflow:bdc-feature-development-cursor:source:project']);
+  }
+);
+
+test.each([0, 1] as const)('level %d fails when a shipped feature lane name is missing', level => {
+  const result = reduceCanaryPlan(
+    buildCanaryPlan(
+      manifest,
+      snapshot({
+        workflows: baseSnapshot.workflows.filter(
+          workflow => workflow.name !== 'bdc-feature-development-astra'
+        ),
+      })
+    ),
+    level
+  );
+  expect(result.verdict).toBe('failed');
+  expect(result.reasonCodes).toEqual(['bundled_lane_override']);
+  expect(result.evidenceRefs).toEqual(['workflow:bdc-feature-development-astra:missing']);
+});
+
+test.each([0, 1] as const)(
+  'level %d fails duplicate shipped-lane rows and records every source',
+  level => {
+    const cursor = baseSnapshot.workflows.find(
+      workflow => workflow.name === 'bdc-feature-development-cursor'
+    );
+    expect(cursor).toBeDefined();
+    const result = reduceCanaryPlan(
+      buildCanaryPlan(
+        manifest,
+        snapshot({
+          workflows: [...baseSnapshot.workflows, { ...cursor!, source: 'project' }],
+        })
+      ),
+      level
+    );
+    expect(result.verdict).toBe('failed');
+    expect(result.reasonCodes).toEqual(['bundled_lane_override']);
+    expect(result.evidenceRefs).toEqual([
+      'workflow:bdc-feature-development-cursor:sources:bundled,project',
+    ]);
+  }
+);
+
+test.each([0, 1] as const)(
+  'level %d accepts bundled shipped lanes and an unrelated project workflow',
+  level => {
+    const result = reduceCanaryPlan(buildCanaryPlan(manifest, baseSnapshot), level);
+    expect(result.verdict).toBe('static_only');
+    expect(result.reasonCodes).not.toContain('bundled_lane_override');
+    expect(
+      baseSnapshot.workflows.find(workflow => workflow.name === 'bdc-multi-stage-development')
+        ?.source
+    ).toBe('project');
+  }
+);

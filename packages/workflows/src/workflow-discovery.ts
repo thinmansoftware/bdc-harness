@@ -17,7 +17,7 @@
  * Same-named files at a higher scope override those at lower scopes.
  */
 import { readFile, readdir, access, stat } from 'fs/promises';
-import { join } from 'path';
+import { basename, dirname, join } from 'path';
 import type {
   WorkflowDefinition,
   WorkflowLoadError,
@@ -77,7 +77,26 @@ interface DirLoadResult {
   workflows: Map<string, WorkflowDefinition>;
   /** Valid workflows parsed directly from this directory, excluding descendants. */
   directWorkflows: Map<string, WorkflowDefinition>;
+  /** Absolute path of the file that won each filename, including grouping directories. */
+  paths: Map<string, string>;
+  /** Absolute path of each file parsed directly from this directory. */
+  directPaths: Map<string, string>;
   errors: WorkflowLoadError[];
+}
+
+/** Discovery bookkeeping. `path` is stripped before the public result is returned. */
+interface TrackedWorkflow {
+  workflow: WorkflowDefinition;
+  source: WorkflowWithSource['source'];
+  path: string;
+}
+
+function bundledWorkflowMarker(filename: string): string {
+  return `bundled:${filename}`;
+}
+
+function isDefaultsRediscovery(filePath: string): boolean {
+  return basename(dirname(filePath)) === DEFAULTS_DIR_NAME;
 }
 
 /**
@@ -101,6 +120,13 @@ const MAX_DISCOVERY_DEPTH = 1;
 const RETIRED_DIR_NAME = 'retired';
 
 /**
+ * Subdirectory whose files are a rediscovery of bundled defaults, not a
+ * project override. Depth is already capped at one, so the parent directory
+ * name is a sufficient discriminator.
+ */
+const DEFAULTS_DIR_NAME = 'defaults';
+
+/**
  * Load workflows from a directory, descending at most `MAX_DISCOVERY_DEPTH`
  * folders deep. Files deeper than the cap are silently skipped.
  * Failures are per-file: one broken file does not abort loading the rest.
@@ -108,6 +134,8 @@ const RETIRED_DIR_NAME = 'retired';
 async function loadWorkflowsFromDir(dirPath: string, depth = 0): Promise<DirLoadResult> {
   const workflows = new Map<string, WorkflowDefinition>();
   const directWorkflows = new Map<string, WorkflowDefinition>();
+  const paths = new Map<string, string>();
+  const directPaths = new Map<string, string>();
   const errors: WorkflowLoadError[] = [];
 
   try {
@@ -132,6 +160,8 @@ async function loadWorkflowsFromDir(dirPath: string, depth = 0): Promise<DirLoad
           const subResult = await loadWorkflowsFromDir(entryPath, depth + 1);
           for (const [filename, workflow] of subResult.workflows) {
             workflows.set(filename, workflow);
+            const subPath = subResult.paths.get(filename);
+            if (subPath !== undefined) paths.set(filename, subPath);
           }
           errors.push(...subResult.errors);
         } else if (entry.endsWith('.yaml') || entry.endsWith('.yml')) {
@@ -141,6 +171,8 @@ async function loadWorkflowsFromDir(dirPath: string, depth = 0): Promise<DirLoad
           if (result.workflow) {
             workflows.set(entry, result.workflow);
             directWorkflows.set(entry, result.workflow);
+            paths.set(entry, entryPath);
+            directPaths.set(entry, entryPath);
             getLog().debug({ workflowName: result.workflow.name, dirPath }, 'workflow_loaded');
           } else {
             recordLoaderError(result.error, entryPath);
@@ -177,7 +209,7 @@ async function loadWorkflowsFromDir(dirPath: string, depth = 0): Promise<DirLoad
     }
   }
 
-  return { workflows, directWorkflows, errors };
+  return { workflows, directWorkflows, paths, directPaths, errors };
 }
 
 /**
@@ -210,7 +242,13 @@ function loadBundledWorkflows(): DirLoadResult {
     }
   }
 
-  return { workflows, directWorkflows, errors };
+  return {
+    workflows,
+    directWorkflows,
+    paths: new Map(),
+    directPaths: new Map(),
+    errors,
+  };
 }
 
 /**
@@ -235,19 +273,23 @@ export async function discoverWorkflows(
 ): Promise<WorkflowLoadResult> {
   clearLoaderErrors();
 
-  // Map of filename -> workflow+source for deduplication
-  const workflowsByFile = new Map<string, WorkflowWithSource>();
+  // Map of filename -> workflow+source for deduplication. Paths stay internal.
+  const workflowsByFile = new Map<string, TrackedWorkflow>();
+  // Original bundled path by filename. Later scopes replace the workflow but not this.
+  const originalBundledPaths = new Map<string, string>();
   const allErrors: WorkflowLoadError[] = [];
 
   // 1. Load from app's bundled defaults (unless opted out)
   const loadDefaultWorkflows = options?.loadDefaults !== false;
   if (loadDefaultWorkflows) {
     if (isBinaryBuild()) {
-      // Binary: load from embedded bundled content
+      // Binary: load from embedded bundled content. There is no filesystem path.
       getLog().debug('loading_bundled_default_workflows');
       const bundledResult = loadBundledWorkflows();
       for (const [filename, workflow] of bundledResult.workflows) {
-        workflowsByFile.set(filename, { workflow, source: 'bundled' });
+        const path = bundledWorkflowMarker(filename);
+        workflowsByFile.set(filename, { workflow, source: 'bundled', path });
+        originalBundledPaths.set(filename, path);
       }
       allErrors.push(...bundledResult.errors);
       getLog().info({ count: bundledResult.workflows.size }, 'bundled_default_workflows_loaded');
@@ -259,7 +301,9 @@ export async function discoverWorkflows(
         await access(appDefaultsPath);
         const appResult = await loadWorkflowsFromDir(appDefaultsPath);
         for (const [filename, workflow] of appResult.workflows) {
-          workflowsByFile.set(filename, { workflow, source: 'bundled' });
+          const path = appResult.paths.get(filename) ?? join(appDefaultsPath, filename);
+          workflowsByFile.set(filename, { workflow, source: 'bundled', path });
+          originalBundledPaths.set(filename, path);
         }
         if (appResult.errors.length > 0) {
           getLog().warn(
@@ -289,10 +333,23 @@ export async function discoverWorkflows(
     await access(homeWorkflowPath);
     const homeResult = await loadWorkflowsFromDir(homeWorkflowPath);
     for (const [filename, workflow] of homeResult.workflows) {
-      if (workflowsByFile.has(filename)) {
-        getLog().debug({ filename }, 'home_workflow_overrides_bundled');
+      const effectivePath = homeResult.paths.get(filename) ?? join(homeWorkflowPath, filename);
+      const bundledPath = originalBundledPaths.get(filename);
+      // Warn only for a remembered bundled filename. A home-only file stays quiet.
+      // No home root-wins rule: whichever home file the directory walk kept is the winner.
+      if (bundledPath !== undefined) {
+        getLog().warn(
+          {
+            filename,
+            workflowName: workflow.name,
+            source: 'global',
+            effectivePath,
+            bundledPath,
+          },
+          'home_workflow_overrides_bundled'
+        );
       }
-      workflowsByFile.set(filename, { workflow, source: 'global' });
+      workflowsByFile.set(filename, { workflow, source: 'global', path: effectivePath });
     }
     allErrors.push(...homeResult.errors);
     getLog().info({ count: homeResult.workflows.size }, 'home_workflows_loaded');
@@ -321,39 +378,47 @@ export async function discoverWorkflows(
     // without parsing files twice or duplicating parser warning side effects.
     for (const [filename, workflow] of repoResult.directWorkflows) {
       repoResult.workflows.set(filename, workflow);
+      const directPath = repoResult.directPaths.get(filename);
+      if (directPath !== undefined) repoResult.paths.set(filename, directPath);
     }
 
     // Repo workflows override bundled AND home scope by exact filename match.
-    // Preserve 'bundled' source for workflows loaded from the defaults/ subdirectory
-    // that were already registered as bundled in step 1.
+    // A defaults/ rediscovery keeps source 'bundled' only when bundled was still
+    // the previous winner. If home already replaced it, the repo file wins as
+    // project and the earlier home warning is the shadow record -- no second
+    // repo event, so the canary still sees a non-bundled lane.
+    // Any other winning project file (root or grouped) warns when this filename
+    // was shipped as a bundled default, even if home replaced the map entry.
     for (const [filename, workflow] of repoResult.workflows) {
       const existing = workflowsByFile.get(filename);
-      if (repoResult.directWorkflows.has(filename)) {
-        // A root-level project workflow file with the same name as a bundled
-        // default silently shadows it. This is a documented, intentional
-        // override surface for consumers of Archon -- but for a repo whose
-        // own defaults/ IS the source of truth (e.g. bdc-harness authoring its
-        // own bundled workflows), it can only be an accidental leak (a run
-        // artifact committed by mistake) freezing all future defaults/ fixes.
-        // WARN (not debug) so this is visible without LOG_LEVEL=debug.
-        if (existing?.source === 'bundled') {
-          getLog().warn({ filename }, 'repo_workflow_shadows_bundled_default_by_filename');
-        }
-        workflowsByFile.set(filename, { workflow, source: 'project' });
-      } else if (existing?.source === 'bundled') {
-        // This file was already loaded as a bundled default -- the repo's defaults/
-        // subdirectory is re-discovering it. Keep the bundled source label.
+      const effectivePath = repoResult.paths.get(filename) ?? join(workflowPath, filename);
+      const bundledPath = originalBundledPaths.get(filename);
+      const defaultsRediscovery = isDefaultsRediscovery(effectivePath);
+
+      if (defaultsRediscovery && existing?.source === 'bundled') {
         getLog().debug({ filename }, 'repo_default_preserves_bundled_source');
-        workflowsByFile.set(filename, { workflow, source: 'bundled' });
-      } else {
-        if (existing) {
-          getLog().debug(
-            { filename, overriddenSource: existing.source },
-            'repo_workflow_overrides_lower_scope'
-          );
-        }
-        workflowsByFile.set(filename, { workflow, source: 'project' });
+        workflowsByFile.set(filename, { workflow, source: 'bundled', path: effectivePath });
+        continue;
       }
+
+      if (!defaultsRediscovery && bundledPath !== undefined) {
+        getLog().warn(
+          {
+            filename,
+            workflowName: workflow.name,
+            source: 'project',
+            effectivePath,
+            bundledPath,
+          },
+          'repo_workflow_shadows_bundled_default_by_filename'
+        );
+      } else if (!repoResult.directWorkflows.has(filename) && existing) {
+        getLog().debug(
+          { filename, overriddenSource: existing.source },
+          'repo_workflow_overrides_lower_scope'
+        );
+      }
+      workflowsByFile.set(filename, { workflow, source: 'project', path: effectivePath });
     }
 
     // Surface repo workflow errors to users (these are actionable)
@@ -390,7 +455,9 @@ export async function discoverWorkflows(
     getLog().debug({ workflowPath }, 'workflow_folder_not_found');
   }
 
-  const workflows = Array.from(workflowsByFile.values());
+  const workflows: WorkflowWithSource[] = Array.from(workflowsByFile.values()).map(
+    ({ workflow, source }) => ({ workflow, source })
+  );
   getLog().info(
     { count: workflows.length, errorCount: allErrors.length },
     'workflows_discovery_completed'

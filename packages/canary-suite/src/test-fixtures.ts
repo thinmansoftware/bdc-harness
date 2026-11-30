@@ -1,5 +1,28 @@
 import { CANARY_LANES, type CanaryManifest, type CanarySnapshot } from './types';
 
+const SHIPPED_FEATURE_LANE = /^bdc-feature-development(-[a-z0-9-]+)?$/;
+
+/** Shipped feature lanes absent from CANARY_LANES. Kept after the manifest lanes. */
+const EXTRA_SHIPPED_FEATURE_LANES = [
+  'bdc-feature-development-astra',
+  'bdc-feature-development-cursor',
+  'bdc-feature-development-fusion-cx-kimi',
+  'bdc-feature-development-kimi-k3',
+  'bdc-feature-development-zero-claude',
+] as const;
+
+function workflowSnapshot(
+  name: string,
+  source: 'bundled' | 'project'
+): CanarySnapshot['workflows'][number] {
+  return {
+    name,
+    source,
+    revision: `sha256:${name}`,
+    capabilityIssues: [],
+  };
+}
+
 export const manifest: CanaryManifest = {
   schemaVersion: 1,
   environment: {
@@ -65,12 +88,12 @@ export const baseSnapshot: CanarySnapshot = {
     activeRunIds: [],
     updatedAt: null,
   },
-  workflows: CANARY_LANES.map(name => ({
-    name,
-    source: 'project',
-    revision: `sha256:${name}`,
-    capabilityIssues: [],
-  })),
+  workflows: [
+    ...CANARY_LANES.map(name =>
+      workflowSnapshot(name, SHIPPED_FEATURE_LANE.test(name) ? 'bundled' : 'project')
+    ),
+    ...EXTRA_SHIPPED_FEATURE_LANES.map(name => workflowSnapshot(name, 'bundled')),
+  ],
   providers: [],
   loaderErrors: [],
   ladder: {
