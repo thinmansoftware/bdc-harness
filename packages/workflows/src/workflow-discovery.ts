@@ -383,12 +383,12 @@ export async function discoverWorkflows(
     }
 
     // Repo workflows override bundled AND home scope by exact filename match.
-    // A defaults/ rediscovery keeps source 'bundled' only when bundled was still
-    // the previous winner. If home already replaced it, the repo file wins as
-    // project and the earlier home warning is the shadow record -- no second
-    // repo event, so the canary still sees a non-bundled lane.
-    // Any other winning project file (root or grouped) warns when this filename
-    // was shipped as a bundled default, even if home replaced the map entry.
+    // A defaults/ rediscovery keeps source 'bundled' and stays silent only when
+    // bundled was still the previous winner (early return below). If home already
+    // replaced it, the repo defaults/ file wins as project and emits the same
+    // project shadow warning as any other winning project file, naming the
+    // winning workflow and both paths. The earlier home warning stays the record
+    // of the displaced home file.
     for (const [filename, workflow] of repoResult.workflows) {
       const existing = workflowsByFile.get(filename);
       const effectivePath = repoResult.paths.get(filename) ?? join(workflowPath, filename);
@@ -401,7 +401,7 @@ export async function discoverWorkflows(
         continue;
       }
 
-      if (!defaultsRediscovery && bundledPath !== undefined) {
+      if (bundledPath !== undefined) {
         getLog().warn(
           {
             filename,

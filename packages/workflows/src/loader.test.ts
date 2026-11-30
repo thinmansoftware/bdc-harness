@@ -1483,7 +1483,7 @@ nodes:
       expect(shadowWarnings('repo_workflow_shadows_bundled_default_by_filename')).toHaveLength(0);
     });
 
-    it('keeps a home shadow non-bundled when repo defaults rediscover the filename', async () => {
+    it('warns when repo defaults win a bundled filename after a home override', async () => {
       const homeFile = join(homeDir, 'workflows', 'archon-assist.yaml');
       const repoFile = join(testDir, '.archon', 'workflows', 'defaults', 'archon-assist.yaml');
       await writeWorkflow(homeFile, 'home-assist', 'Home override');
@@ -1503,7 +1503,15 @@ nodes:
           bundledPath: sourceBundledPath,
         },
       ]);
-      expect(shadowWarnings('repo_workflow_shadows_bundled_default_by_filename')).toHaveLength(0);
+      expect(shadowWarnings('repo_workflow_shadows_bundled_default_by_filename')).toEqual([
+        {
+          filename: 'archon-assist.yaml',
+          workflowName: 'defaults-assist',
+          source: 'project',
+          effectivePath: repoFile,
+          bundledPath: sourceBundledPath,
+        },
+      ]);
     });
 
     it('does not warn for an unrelated custom filename', async () => {
