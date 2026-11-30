@@ -11,7 +11,7 @@ test('plans all nine direct lanes and four conductor probes exactly', () => {
     matches: [
       {
         name: 'bdc-feature-development-grok',
-        source: 'project',
+        source: 'bundled',
         revision: 'sha256:bdc-feature-development-grok',
         capabilityIssues: [],
       },

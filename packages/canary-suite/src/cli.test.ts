@@ -1,7 +1,12 @@
 import { expect, mock, test } from 'bun:test';
+import { mkdtemp, rm } from 'fs/promises';
+import { join } from 'path';
+import { tmpdir } from 'os';
 import type { IAgentProvider, MessageChunk } from '@archon/providers/types';
 import { runCanaryCli } from './cli';
-import type { CanaryReport, RunCanaryResult } from './types';
+import { runCanary, type RunCanaryOptions } from './runner';
+import { baseSnapshot } from './test-fixtures';
+import type { CanaryReport, CanarySnapshot, RunCanaryResult } from './types';
 import type { TaskmasterCanaryResult } from './taskmaster-canary';
 
 const baseReport: CanaryReport = {
@@ -370,3 +375,134 @@ test('dispatch-worker with the real check: a fresh row exits 0, a stale row 2, a
     }
   }
 });
+
+const smartCauldronManifest = join(
+  import.meta.dir,
+  '..',
+  '..',
+  '..',
+  '.archon',
+  'canaries',
+  'smart-cauldron.yaml'
+);
+
+function withLaneSource(
+  name: string,
+  source: CanarySnapshot['workflows'][number]['source']
+): CanarySnapshot {
+  return {
+    ...baseSnapshot,
+    workflows: baseSnapshot.workflows.map(workflow =>
+      workflow.name === name ? { ...workflow, source } : workflow
+    ),
+  };
+}
+
+function withoutLane(name: string): CanarySnapshot {
+  return {
+    ...baseSnapshot,
+    workflows: baseSnapshot.workflows.filter(workflow => workflow.name !== name),
+  };
+}
+
+async function runSmartCauldronCli(
+  command: 'check' | 'plan',
+  body: CanarySnapshot
+): Promise<{ exit: number; stdout: string; stderr: string }> {
+  const outputRoot = await mkdtemp(join(tmpdir(), 'canary-cli-lane-'));
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  try {
+    const exit = await runCanaryCli(
+      [
+        command,
+        '--manifest',
+        smartCauldronManifest,
+        '--api-base',
+        'http://127.0.0.1:3090',
+        '--codebase-id',
+        'codebase-1',
+        '--output-root',
+        outputRoot,
+        '--json',
+      ],
+      { ARCHON_OPERATOR_TOKEN: 'operator-token' },
+      {
+        runner: (options: RunCanaryOptions) =>
+          runCanary({
+            ...options,
+            fetcher: async () => Response.json(body),
+          }),
+        stdout: value => stdout.push(value),
+        stderr: value => stderr.push(value),
+      }
+    );
+    return { exit, stdout: stdout.join('\n'), stderr: stderr.join('\n') };
+  } finally {
+    await rm(outputRoot, { recursive: true, force: true });
+  }
+}
+
+test.each(['check', 'plan'] as const)(
+  '%s fails a global shipped-lane override with lane evidence',
+  async command => {
+    const result = await runSmartCauldronCli(
+      command,
+      withLaneSource('bdc-feature-development', 'global')
+    );
+    expect(result.exit).toBe(2);
+    expect(result.stderr).toBe('');
+    const report = JSON.parse(result.stdout) as CanaryReport;
+    expect(report.verdict).toBe('failed');
+    expect(report.reasonCodes).toContain('bundled_lane_override');
+    expect(result.stdout).toContain('bundled_lane_override');
+    expect(result.stdout).toContain('bdc-feature-development');
+    expect(result.stdout).toContain('workflow:bdc-feature-development:source:global');
+  }
+);
+
+test.each(['check', 'plan'] as const)(
+  '%s fails a project override of bdc-feature-development-cursor',
+  async command => {
+    const body = withLaneSource('bdc-feature-development-cursor', 'project');
+    const cursor = body.workflows.find(
+      workflow => workflow.name === 'bdc-feature-development-cursor'
+    );
+    expect(cursor?.revision).toBe('sha256:bdc-feature-development-cursor');
+    const result = await runSmartCauldronCli(command, body);
+    expect(result.exit).toBe(2);
+    const report = JSON.parse(result.stdout) as CanaryReport;
+    expect(report.verdict).toBe('failed');
+    expect(result.stdout).toContain('bundled_lane_override');
+    expect(result.stdout).toContain('bdc-feature-development-cursor');
+    expect(result.stdout).toContain('workflow:bdc-feature-development-cursor:source:project');
+  }
+);
+
+test.each(['check', 'plan'] as const)(
+  '%s fails when non-manifest bdc-feature-development-astra is missing',
+  async command => {
+    const result = await runSmartCauldronCli(command, withoutLane('bdc-feature-development-astra'));
+    expect(result.exit).toBe(2);
+    const report = JSON.parse(result.stdout) as CanaryReport;
+    expect(report.verdict).toBe('failed');
+    expect(result.stdout).toContain('bundled_lane_override');
+    expect(result.stdout).toContain('bdc-feature-development-astra');
+    expect(result.stdout).toContain('workflow:bdc-feature-development-astra:missing');
+  }
+);
+
+test.each(['check', 'plan'] as const)(
+  '%s keeps static_only when shipped feature lanes are bundled',
+  async command => {
+    const multiStage = baseSnapshot.workflows.find(
+      workflow => workflow.name === 'bdc-multi-stage-development'
+    );
+    expect(multiStage?.source).toBe('project');
+    const result = await runSmartCauldronCli(command, baseSnapshot);
+    expect(result.exit).toBe(5);
+    const report = JSON.parse(result.stdout) as CanaryReport;
+    expect(report.verdict).toBe('static_only');
+    expect(result.stdout).not.toContain('bundled_lane_override');
+  }
+);
