@@ -11,14 +11,14 @@ description: |
         worthy, runs comprehensive review (5 parallel review aspects); if
         decline-worthy, drafts a polite-decline comment that you approve before
         it posts.
-  Provider: Pi (Minimax M2.7) -- runs cheaper than Claude. Each review aspect
-  is its own Archon node, so Pi handles them as independent calls.
+  Provider: Claude Sonnet. Each review aspect is its own Archon node and
+  runs as an independent call.
   NOT for: Comprehensive review of a PR you've already decided to merge
            (use archon-comprehensive-pr-review). Quick triage of all open PRs
            (use maintainer-standup).
 
-provider: pi
-model: minimax/MiniMax-M2.7
+provider: claude
+model: sonnet
 
 interactive: true # Required for the decline-approval gate
 

@@ -1,6 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { getOpenRouterXaiRefusal, setOpenRouterProviderIdResolver } from './openrouter-guard';
+import {
+  getOpenRouterMinimaxRefusal,
+  getOpenRouterXaiRefusal,
+  setOpenRouterProviderIdResolver,
+} from './openrouter-guard';
 import { registerBuiltinProviders, registerCommunityProviders } from './registry';
 
 const REFUSAL = 'openrouter_xai_refused: Grok is reached via provider cursor (grok-4.7-high)';
@@ -46,5 +50,23 @@ describe('getOpenRouterXaiRefusal', () => {
   test('guard module reads no environment variable', () => {
     const source = readFileSync(new URL('./openrouter-guard.ts', import.meta.url), 'utf8');
     expect(source.includes('process.env')).toBe(false);
+  });
+});
+
+describe('getOpenRouterMinimaxRefusal', () => {
+  test.each([
+    ' MiNiMaX/MiniMax-M2.7 ',
+    'openrouter/minimax/minimax-m2',
+    'MiniMax/MiniMax-M2:free',
+    '~minimax/x',
+    'openrouter/auto',
+  ])('refuses %s and preserves the supplied id', model => {
+    expect(getOpenRouterMinimaxRefusal(model)).toBe(
+      `openrouter_minimax_refused: Model "${model}" is denied by harness security policy.`
+    );
+  });
+
+  test('accepts another vendor with minimax only in its model name', () => {
+    expect(getOpenRouterMinimaxRefusal('other/minimax-lookalike')).toBeNull();
   });
 });
