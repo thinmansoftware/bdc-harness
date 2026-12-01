@@ -1256,7 +1256,7 @@ nodes:
     idle_timeout: 600000
     provider: codex
     model: gpt-6.1-sol
-    depends_on: [prep-dependencies, repair-gate, resolve-review-base]
+    depends_on: [prep-dependencies, resolve-review-base, repair-gate]
     trigger_rule: all_done
     when: "$repair-gate.output.REPAIR_GATE_ALLOW == 'yes' && $gate-already-satisfied.output.ALREADY_SATISFIED != 'true'"
     task_class: medium_work
