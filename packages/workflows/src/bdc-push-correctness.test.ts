@@ -873,7 +873,8 @@ describe('Codex implement declared-base handoff', () => {
 
   const implement = workflow.nodes.find(node => node.id === 'implement');
   const resolver = workflow.nodes.find(node => node.id === 'resolve-review-base');
-  if (!implement?.loop || !resolver?.bash) throw new Error('Codex lane is missing the base handoff');
+  if (!implement?.loop || !resolver?.bash)
+    throw new Error('Codex lane is missing the base handoff');
   const implementPrompt = implement.loop.prompt;
   const resolveScript = resolver.bash;
 
@@ -891,7 +892,10 @@ describe('Codex implement declared-base handoff', () => {
     const artifacts = mkdtempSync(join(tmpdir(), 'bdc-review-base-'));
     try {
       mkdirSync(join(artifacts, 'authority'));
-      writeFileSync(join(artifacts, 'authority', 'work-order.md'), `Base branch: ${fixture.branch}\n`);
+      writeFileSync(
+        join(artifacts, 'authority', 'work-order.md'),
+        `Base branch: ${fixture.branch}\n`
+      );
       const result = bash(resolveScript, worktreeDir, {
         ARTIFACTS_DIR: artifacts.replace(/\\/g, '/'),
         BASE_BRANCH: 'staging',
