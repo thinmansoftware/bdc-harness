@@ -142,7 +142,7 @@ for lane in $LANES; do
   expected_impl_dep="    depends_on: [prep-dependencies, repair-gate]"
   if [ "$lane" = "bdc-feature-development.yaml" ]; then
     expected_impl_dep="    depends_on: [prep-dependencies, lane-scope-check, repair-gate]"
-  elif [ "$lane" = "bdc-feature-development-codex.yaml" ]; then
+  elif [ "$lane" = "bdc-feature-development-codex.yaml" ] || [ "$lane" = "bdc-feature-development-astra.yaml" ]; then
     expected_impl_dep="    depends_on: [prep-dependencies, resolve-review-base, repair-gate]"
   fi
   assert_eq "implement depends_on $lane" "$expected_impl_dep" "$impl_dep"
