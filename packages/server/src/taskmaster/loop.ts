@@ -1319,7 +1319,7 @@ export function digestProposal(
   const githubPools =
     github?.pools
       .map(row => {
-        const state = `${row.pool_id}/${row.resource} ${row.remaining}/${row.limit}.`;
+        const state = `${row.pool_id}/${row.resource} remaining ${row.remaining} of ${row.limit}.`;
         if (row.limit > 0 && row.remaining < row.limit * 0.2) {
           return `${state} GITHUB-QUOTA-LOW ${row.pool_id}/${row.resource} (${(github.servicesByPool.get(row.pool_id) ?? []).join(', ')}).`;
         }
