@@ -1,5 +1,23 @@
 import { OpenAPIHono, createRoute, z } from '@hono/zod-openapi';
 import type { Context } from 'hono';
+import type { IDatabase } from '@archon/core/db/adapters/types';
+import {
+  authenticateDispatchPrincipal,
+  DispatchPrincipalAuthError,
+  type DispatchPrincipalCredential,
+} from '@archon/core/db/dispatch-sender-authority';
+import {
+  completeStagingOperation,
+  readStagingRequest,
+  releaseStagingTurn,
+  renewStagingTurn,
+  STAGING_SERVICE_KEYS,
+  startStagingTurn,
+  submitStagingRequest,
+  type StagingCoordinator,
+  type StagingOperationBinding,
+  type StagingRequestView,
+} from '@archon/core/db/overseer-control-plane';
 import type {
   acquireRepositoryMutationLease,
   admitOverseerParent,
@@ -38,6 +56,227 @@ import {
   verifierAssertionSchema,
   verifierRegistryRegisterSchema,
 } from './schemas/overseer-control-plane.schemas';
+
+const STAGING_PREFIX = '/api/overseer/staging';
+const stagingText = z.string().trim().min(1).max(128);
+const stagingRequestSchema = z
+  .object({
+    keys: z.array(z.enum(STAGING_SERVICE_KEYS)).min(1).max(STAGING_SERVICE_KEYS.length),
+    intent: z.enum(['proof', 'restart']),
+    idempotency_key: stagingText,
+    run_id: stagingText.optional(),
+  })
+  .strict();
+const stagingFenceSchema = z.object({ fence: z.number().int().positive() }).strict();
+const stagingOperationSchema = stagingFenceSchema.extend({ operation_id: stagingText }).strict();
+const stagingStartSchema = stagingOperationSchema
+  .extend({
+    announcement_id: z.number().int().positive().optional(),
+  })
+  .strict();
+const stagingAuthoritySchema = z
+  .object({
+    coordinators: z.record(
+      z.string(),
+      z.union([z.literal(6277), z.literal(6803), z.literal(1501), z.literal(6436)])
+    ),
+    executors: z.record(z.string(), stagingText),
+  })
+  .strict();
+type StagingAuthority = z.infer<typeof stagingAuthoritySchema>;
+
+export interface StagingTurnRouteDeps {
+  readonly database?: IDatabase;
+  readonly credentialsJson?: string;
+  readonly authority?: StagingAuthority;
+  readonly verifyRunLink?: (owner: StagingCoordinator, runId: string) => Promise<boolean>;
+  readonly verifyStart?: (
+    binding: StagingOperationBinding,
+    request: StagingRequestView,
+    announcementId: number | undefined
+  ) => Promise<boolean>;
+  readonly verifyIdle?: (
+    binding: StagingOperationBinding,
+    request: StagingRequestView
+  ) => Promise<boolean>;
+}
+
+export function isStagingTurnRoute(method: string, path: string): boolean {
+  return (
+    (method === 'GET' && /^\/api\/overseer\/staging\/requests\/[^/]+$/.test(path)) ||
+    (method === 'POST' &&
+      (path === `${STAGING_PREFIX}/requests` ||
+        /^\/api\/overseer\/staging\/turns\/[^/]+\/(start|renew|release|complete)$/.test(path)))
+  );
+}
+
+function stagingOwner(
+  c: Context,
+  deps: StagingTurnRouteDeps,
+  role: 'coordinator' | 'executor'
+): { owner: StagingCoordinator; principal: string } | Response {
+  let credential: DispatchPrincipalCredential;
+  try {
+    credential = authenticateDispatchPrincipal({
+      principal_id: c.req.header('x-dispatch-principal-id'),
+      token: c.req.header('x-dispatch-principal-token'),
+      credentialsJson: deps.credentialsJson,
+      require_send_role: false,
+    });
+  } catch (error) {
+    if (error instanceof DispatchPrincipalAuthError) {
+      return c.json({ code: error.code }, error.httpStatus);
+    }
+    return c.json({ code: 'staging_principal_unavailable' }, 500);
+  }
+  if (credential.status !== 'active') return c.json({ code: 'staging_principal_forbidden' }, 403);
+
+  const raw = process.env.OVERSEER_STAGING_AUTHORITY_JSON;
+  const authority = stagingAuthoritySchema.safeParse(
+    deps.authority ?? (raw ? parseStagingJson(raw) : { coordinators: {}, executors: {} })
+  );
+  if (!authority.success) return c.json({ code: 'staging_authority_unavailable' }, 503);
+  const { coordinators, executors } = authority.data;
+  const principal = credential.principal_id;
+  const isExecutor = Object.hasOwn(executors, principal);
+  const ownerId = role === 'executor' && isExecutor ? executors[principal] : principal;
+  const issue = Object.hasOwn(coordinators, ownerId) ? coordinators[ownerId] : undefined;
+  if (
+    !issue ||
+    (role === 'coordinator' && isExecutor) ||
+    (role === 'executor' && (!isExecutor || Object.hasOwn(coordinators, principal)))
+  ) {
+    return c.json({ code: 'staging_principal_forbidden' }, 403);
+  }
+  return { owner: { principal: ownerId, product_issue: issue }, principal };
+}
+
+function parseStagingJson(raw: string): unknown {
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+function stagingError(c: Context, error: unknown): Response {
+  const code = error instanceof Error ? error.message : '';
+  switch (code) {
+    case 'staging_request_not_found':
+      return c.json({ code }, 404);
+    case 'staging_request_invalid':
+    case 'staging_operation_binding_invalid':
+      return c.json({ code }, 400);
+    case 'staging_request_replay_mismatch':
+    case 'staging_turn_stale':
+    case 'staging_operation_already_started':
+    case 'staging_operation_not_idle':
+    case 'staging_operation_receipt_mismatch':
+    case 'staging_restart_announcement_required':
+      return c.json({ code }, 409);
+    default:
+      return c.json({ code: 'staging_store_unavailable' }, 503);
+  }
+}
+
+/** Mount only the authenticated staging routes. No general control-plane actions. */
+export function registerStagingTurnRoutes(app: OpenAPIHono, deps: StagingTurnRouteDeps = {}): void {
+  app.post(`${STAGING_PREFIX}/requests`, async c => {
+    const auth = stagingOwner(c, deps, 'coordinator');
+    if (auth instanceof Response) return auth;
+    const input = stagingRequestSchema.safeParse(parseStagingJson(await c.req.text()));
+    if (!input.success) return c.json({ code: 'staging_request_invalid' }, 400);
+    try {
+      const { run_id: run } = input.data;
+      if (run && !(await deps.verifyRunLink?.(auth.owner, run))) {
+        return c.json({ code: 'staging_run_link_forbidden' }, 403);
+      }
+      const request = await submitStagingRequest(auth.owner, input.data, deps.database);
+      if (request.state === 'queued') {
+        return c.json({ ...request, code: 'staging_target_busy' }, 409);
+      }
+      return c.json(request, request.state === 'granted' ? 201 : 200);
+    } catch (error) {
+      return stagingError(c, error);
+    }
+  });
+
+  app.get(`${STAGING_PREFIX}/requests/:id`, async c => {
+    const auth = stagingOwner(c, deps, 'coordinator');
+    if (auth instanceof Response) return auth;
+    try {
+      return c.json(await readStagingRequest(auth.owner, c.req.param('id'), deps.database));
+    } catch (error) {
+      return stagingError(c, error);
+    }
+  });
+
+  for (const action of ['start', 'renew', 'release', 'complete'] as const) {
+    app.post(`${STAGING_PREFIX}/turns/:id/${action}`, async c => {
+      const auth = stagingOwner(
+        c,
+        deps,
+        action === 'start' || action === 'complete' ? 'executor' : 'coordinator'
+      );
+      if (auth instanceof Response) return auth;
+      const id = c.req.param('id');
+      const body = parseStagingJson(await c.req.text());
+      try {
+        if (action === 'renew' || action === 'release') {
+          const input = stagingFenceSchema.safeParse(body);
+          if (!input.success) return c.json({ code: 'staging_request_invalid' }, 400);
+          if (action === 'renew') {
+            return c.json(await renewStagingTurn(auth.owner, id, input.data.fence, deps.database));
+          }
+          await releaseStagingTurn(auth.owner, id, input.data.fence, deps.database);
+          return c.json({ state: 'released' });
+        }
+
+        const input = stagingStartSchema.safeParse(body);
+        if (!input.success || (action === 'complete' && input.data.announcement_id !== undefined)) {
+          return c.json({ code: 'staging_request_invalid' }, 400);
+        }
+        const { announcement_id: announcement, ...operation } = input.data;
+        const binding = { request_id: id, executor: auth.principal, ...operation };
+        const request = await readStagingRequest(auth.owner, id, deps.database);
+        if (action === 'complete') {
+          if (!deps.verifyIdle) return c.json({ code: 'staging_executor_unavailable' }, 503);
+          if (!(await deps.verifyIdle(binding, request))) {
+            return c.json({ code: 'staging_operation_not_idle' }, 409);
+          }
+          await completeStagingOperation(binding, deps.database);
+          return c.json({ state: 'released' });
+        }
+
+        if (request.fence !== binding.fence) return c.json({ code: 'staging_turn_stale' }, 409);
+        if (request.start_count !== 0)
+          return c.json({ code: 'staging_operation_already_started' }, 409);
+        if (request.intent === 'restart' && announcement === undefined) {
+          return c.json({ code: 'staging_restart_announcement_required' }, 409);
+        }
+        if (!deps.verifyStart) return c.json({ code: 'staging_executor_unavailable' }, 503);
+        if (!(await deps.verifyStart(binding, request, announcement))) {
+          return c.json({ code: 'staging_executor_start_unverified' }, 409);
+        }
+        return c.json(
+          await startStagingTurn(
+            auth.owner,
+            { ...binding, announcement_id: announcement },
+            deps.database
+          )
+        );
+      } catch (error) {
+        return stagingError(c, error);
+      }
+    });
+  }
+}
+
+export function createStagingTurnApp(deps: StagingTurnRouteDeps): OpenAPIHono {
+  const app = new OpenAPIHono();
+  registerStagingTurnRoutes(app, deps);
+  return app;
+}
 
 export interface OverseerControlPlanePrincipal {
   readonly actor: string;

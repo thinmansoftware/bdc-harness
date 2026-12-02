@@ -19,6 +19,8 @@ export async function withOverseerControlPlaneImmediateTransaction<T>(
   if (transactionContext.getStore() === database) {
     throw new Error('overseer_control_plane_immediate_transaction_nested');
   }
+  // Initialize lazy SQLite schema upgrades before taking the control-plane mutex.
+  await database.query('SELECT 1');
 
   const prior = transactionTail;
   let release!: () => void;
@@ -140,9 +142,33 @@ const SQLITE_STATEMENTS = [
       (status = 'RELEASED' AND call_started_at IS NULL AND actual_microusd IS NULL AND reconciled_at IS NULL AND released_at IS NOT NULL AND length(trim(release_reason)) > 0)
     )
   )`,
-  `CREATE TABLE IF NOT EXISTS overseer_control_events (
+  `CREATE TABLE IF NOT EXISTS overseer_staging_requests (
+    id TEXT PRIMARY KEY,
+    sequence INTEGER NOT NULL UNIQUE CHECK (sequence > 0),
+    principal TEXT NOT NULL,
+    product_issue INTEGER NOT NULL CHECK (product_issue IN (6277,6803,1501,6436)),
+    idempotency_key TEXT NOT NULL,
+    payload TEXT NOT NULL CHECK (json_valid(payload) AND json_type(payload) = 'object'),
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('queued','granted','released','expired')),
+    executor TEXT,
+    operation_id TEXT,
+    UNIQUE (principal, idempotency_key),
+    UNIQUE (executor, operation_id),
+    CHECK ((executor IS NULL) = (operation_id IS NULL))
+  )`,
+  `CREATE INDEX IF NOT EXISTS overseer_staging_requests_active
+    ON overseer_staging_requests (sequence) WHERE state IN ('queued','granted')`,
+  `CREATE TABLE IF NOT EXISTS overseer_staging_turns (
+    service_key TEXT PRIMARY KEY CHECK (service_key IN ('shopops-api-staging','lspro-ce-staging','lspro-staging')),
+    request_id TEXT NOT NULL REFERENCES overseer_staging_requests(id)
+  )`,
+] as const;
+
+const CREATE_CONTROL_EVENTS = `CREATE TABLE IF NOT EXISTS overseer_control_events (
     event_id TEXT PRIMARY KEY CHECK (event_id LIKE 'ocp-event-%'),
-    resource_kind TEXT NOT NULL CHECK (resource_kind IN ('PARENT','CHILD','REPOSITORY_LEASE','VERIFIER_REGISTRY','FUSION_BUDGET')),
+    resource_kind TEXT NOT NULL CHECK (resource_kind IN ('PARENT','CHILD','REPOSITORY_LEASE','VERIFIER_REGISTRY','FUSION_BUDGET','STAGING_TURN')),
     resource_key TEXT NOT NULL,
     event_kind TEXT NOT NULL CHECK (event_kind IN ('ADMITTED','HEARTBEAT','STATE_CHANGED','CHILD_LINKED','CRASH_RECONCILED','LEASE_ACQUIRED','LEASE_TAKEN_OVER','LEASE_RELEASED','REGISTRY_FROZEN','BUDGET_RESERVED','BUDGET_CALL_STARTED','BUDGET_RECONCILED','BUDGET_OVERAGE_RECORDED','BUDGET_RELEASED')),
     actor TEXT NOT NULL,
@@ -153,8 +179,9 @@ const SQLITE_STATEMENTS = [
     created_at TEXT NOT NULL CHECK (strftime('%Y-%m-%dT%H:%M:%fZ', created_at) = created_at),
     UNIQUE (resource_kind, resource_key, event_sequence),
     CHECK ((event_sequence = 1 AND previous_event_digest IS NULL) OR event_sequence > 1)
-  )`,
-  `CREATE TRIGGER IF NOT EXISTS overseer_control_events_validate_chain
+  )`;
+
+const CREATE_CONTROL_EVENTS_CHAIN = `CREATE TRIGGER IF NOT EXISTS overseer_control_events_validate_chain
     BEFORE INSERT ON overseer_control_events BEGIN
       SELECT CASE WHEN NEW.event_sequence > 1 AND NOT EXISTS (
         SELECT 1 FROM overseer_control_events previous
@@ -163,8 +190,7 @@ const SQLITE_STATEMENTS = [
           AND previous.event_sequence = NEW.event_sequence - 1
           AND previous.event_digest = NEW.previous_event_digest
       ) THEN RAISE(ABORT, 'overseer control event predecessor mismatch') END;
-    END`,
-] as const;
+    END`;
 
 const APPEND_ONLY_TABLES = [
   'overseer_verifier_registries',
@@ -344,6 +370,31 @@ export async function installOverseerControlPlaneSqlite(database: IDatabase): Pr
     throw new Error('overseer_control_plane_sqlite_installer_wrong_dialect');
   }
   for (const statement of SQLITE_STATEMENTS) await database.query(statement);
+  await withOverseerControlPlaneImmediateTransaction(database, async query => {
+    const current = await query<{ sql: string }>(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name='overseer_control_events'"
+    );
+    if (current.rows[0] && !current.rows[0].sql.includes("'STAGING_TURN'")) {
+      // SQLite cannot alter a CHECK constraint. Preserve the audit rows and their digests.
+      await query(
+        'ALTER TABLE overseer_control_events RENAME TO overseer_control_events_before_staging'
+      );
+      await query(CREATE_CONTROL_EVENTS);
+      await query(
+        'INSERT INTO overseer_control_events SELECT * FROM overseer_control_events_before_staging'
+      );
+      await query('DROP TABLE overseer_control_events_before_staging');
+    }
+    await query(CREATE_CONTROL_EVENTS);
+    await query(CREATE_CONTROL_EVENTS_CHAIN);
+    for (const action of ['DELETE', 'UPDATE']) {
+      await query(
+        `CREATE TRIGGER IF NOT EXISTS overseer_control_events_reject_${action.toLowerCase()}
+         BEFORE ${action} ON overseer_control_events
+         BEGIN SELECT RAISE(ABORT, 'overseer_control_events is append-only'); END`
+      );
+    }
+  });
   for (const table of DELETE_REJECT_TABLES) {
     await database.query(
       `CREATE TRIGGER IF NOT EXISTS ${table}_reject_delete BEFORE DELETE ON ${table} BEGIN SELECT RAISE(ABORT, '${table} rejects delete'); END`

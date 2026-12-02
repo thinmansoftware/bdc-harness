@@ -1,7 +1,10 @@
 import { describe, expect, mock, test } from 'bun:test';
 import { OpenAPIHono } from '@hono/zod-openapi';
+import { createHash } from 'crypto';
+import { SqliteAdapter } from '@archon/core/db/adapters/sqlite';
 import {
   registerOverseerControlPlaneRoutes,
+  registerStagingTurnRoutes,
   type OverseerControlPlaneRouteDeps,
 } from './overseer-control-plane.routes';
 
@@ -54,6 +57,124 @@ const validParent = {
   correlation_id: 'correlation-1',
   state: 'BUILDING',
 } as const;
+
+describe('staging turn routes', () => {
+  test('verifies the principal, refuses scope spoofing, and binds start and completion', async () => {
+    const database = new SqliteAdapter(':memory:');
+    try {
+      const token = 'fixture-staging-token-that-is-not-live';
+      const credentialsJson = JSON.stringify(
+        ['shop', 'ce', 'executor', 'retiring', 'other'].map(name => ({
+          principal_id: name,
+          credential_id: name,
+          token_sha256: createHash('sha256').update(token).digest('hex'),
+          status: name === 'retiring' ? 'retiring' : 'active',
+          roles: ['send'],
+          send_as: [name],
+          receive_as: [],
+        }))
+      );
+      const app = new OpenAPIHono();
+      const verifyStart = mock(async () => true);
+      const verifyIdle = mock(async () => false);
+      registerStagingTurnRoutes(app, {
+        database,
+        credentialsJson,
+        authority: {
+          coordinators: { shop: 6277, ce: 6803, retiring: 6436 },
+          executors: { executor: 'shop' },
+        },
+        verifyRunLink: async () => false,
+        verifyStart,
+        verifyIdle,
+      });
+      const send = (path: string, principal: string, body?: unknown): Promise<Response> =>
+        app.request(path, {
+          method: body === undefined ? 'GET' : 'POST',
+          headers: {
+            'x-dispatch-principal-id': principal,
+            'x-dispatch-principal-token': token,
+            'content-type': 'application/json',
+          },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+      const prefix = '/api/overseer/staging';
+      const valid = {
+        keys: ['shopops-api-staging'],
+        intent: 'restart',
+        idempotency_key: 'fixture-1',
+      };
+      expect((await post(app, `${prefix}/requests`, valid)).status).toBe(401);
+      expect((await send(`${prefix}/requests`, 'other', valid)).status).toBe(403);
+      expect((await send(`${prefix}/requests`, 'retiring', valid)).status).toBe(403);
+      expect((await send(`${prefix}/requests`, 'shop', { ...valid, owner: 'ce' })).status).toBe(
+        400
+      );
+      expect(
+        (await send(`${prefix}/requests`, 'shop', { ...valid, keys: ['production'] })).status
+      ).toBe(400);
+      expect(
+        (await send(`${prefix}/requests`, 'shop', { ...valid, keys: ['unknown'] })).status
+      ).toBe(400);
+      expect(
+        (await send(`${prefix}/requests`, 'shop', { ...valid, run_id: 'other-run' })).status
+      ).toBe(403);
+
+      const first = await send(`${prefix}/requests`, 'shop', valid);
+      expect(first.status).toBe(201);
+      const turn = (await first.json()) as { id: string; fence: number };
+      const readback = await send(`${prefix}/requests/${turn.id}`, 'shop');
+      expect(await readback.json()).toMatchObject({
+        id: turn.id,
+        product_issue: 6277,
+        state: 'granted',
+      });
+      expect((await send(`${prefix}/requests/${turn.id}`, 'ce')).status).toBe(404);
+      const second = await send(`${prefix}/requests`, 'ce', valid);
+      expect(second.status).toBe(409);
+      const contender = (await second.json()) as { id: string };
+      expect(contender).toMatchObject({
+        code: 'staging_target_busy',
+        blocker: { product_issue: 6277, kind: 'active', expires_at: expect.any(String) },
+      });
+
+      const path = `${prefix}/turns/${turn.id}`;
+      const binding = { fence: turn.fence, operation_id: 'fixture-run' };
+      expect((await send(`${path}/start`, 'shop', binding)).status).toBe(403);
+      expect((await send(`${path}/start`, 'executor', binding)).status).toBe(409);
+      expect(
+        (
+          await send(`${path}/start`, 'executor', {
+            ...binding,
+            announcement_id: 17,
+            fence: turn.fence + 1,
+          })
+        ).status
+      ).toBe(409);
+      expect(verifyStart).not.toHaveBeenCalled();
+      expect(
+        (await send(`${path}/start`, 'executor', { ...binding, announcement_id: 17 })).status
+      ).toBe(200);
+      expect(verifyStart).toHaveBeenCalledTimes(1);
+      expect((await send(`${path}/release`, 'shop', { fence: turn.fence })).status).toBe(409);
+      expect((await send(`${path}/complete`, 'shop', binding)).status).toBe(403);
+      expect((await send(`${path}/complete`, 'executor', binding)).status).toBe(409);
+      expect(await (await send(`${prefix}/requests/${contender.id}`, 'ce')).json()).toMatchObject({
+        state: 'queued',
+      });
+      verifyIdle.mockResolvedValue(true);
+      expect((await send(`${path}/complete`, 'executor', binding)).status).toBe(200);
+      expect(await (await send(`${prefix}/requests/${contender.id}`, 'ce')).json()).toMatchObject({
+        state: 'granted',
+      });
+      expect(
+        (await send('/internal/overseer/control-plane/parents/admit', 'executor', {})).status
+      ).toBe(404);
+    } finally {
+      await database.close();
+    }
+  });
+});
 
 describe('registerOverseerControlPlaneRoutes', () => {
   test('authenticates before strict parsing and maps frozen statuses without provider authority', async () => {
