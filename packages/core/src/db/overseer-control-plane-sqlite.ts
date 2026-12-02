@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { Database } from 'bun:sqlite';
 import type { IDatabase, QueryResult } from './adapters/types';
 
 export type OverseerControlPlaneQuery = <T>(
@@ -19,9 +20,6 @@ export async function withOverseerControlPlaneImmediateTransaction<T>(
   if (transactionContext.getStore() === database) {
     throw new Error('overseer_control_plane_immediate_transaction_nested');
   }
-  // Initialize lazy SQLite schema upgrades before taking the control-plane mutex.
-  await database.query('SELECT 1');
-
   const prior = transactionTail;
   let release!: () => void;
   const current = new Promise<void>(resolve => {
@@ -192,11 +190,7 @@ const CREATE_CONTROL_EVENTS_CHAIN = `CREATE TRIGGER IF NOT EXISTS overseer_contr
       ) THEN RAISE(ABORT, 'overseer control event predecessor mismatch') END;
     END`;
 
-const APPEND_ONLY_TABLES = [
-  'overseer_verifier_registries',
-  'overseer_verifier_entries',
-  'overseer_control_events',
-] as const;
+const APPEND_ONLY_TABLES = ['overseer_verifier_registries', 'overseer_verifier_entries'] as const;
 
 const DELETE_REJECT_TABLES = [
   'overseer_parent_commitments',
@@ -365,36 +359,46 @@ const MUTABLE_UPDATE_GUARDS = [
   },
 ] as const;
 
+export function installOverseerControlEventsSqlite(database: Database): void {
+  const tableDefinition = database.query<{ sql: string }, []>(
+    "SELECT sql FROM sqlite_master WHERE type='table' AND name='overseer_control_events'"
+  );
+  // Installing a fresh or upgraded stream is atomic. Do not yield while holding
+  // the SQLite write lock: a second adapter can block this JS thread on DDL.
+  if (tableDefinition.get()?.sql.includes("'STAGING_TURN'")) return;
+  database
+    .transaction(() => {
+      const current = tableDefinition.get();
+      if (current?.sql.includes("'STAGING_TURN'")) return;
+      if (current) {
+        database.run(
+          'ALTER TABLE overseer_control_events RENAME TO overseer_control_events_before_staging'
+        );
+      }
+      database.run(CREATE_CONTROL_EVENTS);
+      if (current) {
+        // SQLite cannot alter a CHECK constraint. Preserve the existing rows and digests.
+        database.run(
+          'INSERT INTO overseer_control_events SELECT * FROM overseer_control_events_before_staging'
+        );
+        database.run('DROP TABLE overseer_control_events_before_staging');
+      }
+      database.run(CREATE_CONTROL_EVENTS_CHAIN);
+      database.run(`CREATE TRIGGER overseer_control_events_reject_delete
+      BEFORE DELETE ON overseer_control_events
+      BEGIN SELECT RAISE(ABORT, 'overseer_control_events rejects delete'); END`);
+      database.run(`CREATE TRIGGER overseer_control_events_reject_update
+      BEFORE UPDATE ON overseer_control_events
+      BEGIN SELECT RAISE(ABORT, 'overseer_control_events is append-only'); END`);
+    })
+    .immediate();
+}
+
 export async function installOverseerControlPlaneSqlite(database: IDatabase): Promise<void> {
   if (database.dialect !== 'sqlite') {
     throw new Error('overseer_control_plane_sqlite_installer_wrong_dialect');
   }
   for (const statement of SQLITE_STATEMENTS) await database.query(statement);
-  await withOverseerControlPlaneImmediateTransaction(database, async query => {
-    const current = await query<{ sql: string }>(
-      "SELECT sql FROM sqlite_master WHERE type='table' AND name='overseer_control_events'"
-    );
-    if (current.rows[0] && !current.rows[0].sql.includes("'STAGING_TURN'")) {
-      // SQLite cannot alter a CHECK constraint. Preserve the audit rows and their digests.
-      await query(
-        'ALTER TABLE overseer_control_events RENAME TO overseer_control_events_before_staging'
-      );
-      await query(CREATE_CONTROL_EVENTS);
-      await query(
-        'INSERT INTO overseer_control_events SELECT * FROM overseer_control_events_before_staging'
-      );
-      await query('DROP TABLE overseer_control_events_before_staging');
-    }
-    await query(CREATE_CONTROL_EVENTS);
-    await query(CREATE_CONTROL_EVENTS_CHAIN);
-    for (const action of ['DELETE', 'UPDATE']) {
-      await query(
-        `CREATE TRIGGER IF NOT EXISTS overseer_control_events_reject_${action.toLowerCase()}
-         BEFORE ${action} ON overseer_control_events
-         BEGIN SELECT RAISE(ABORT, 'overseer_control_events is append-only'); END`
-      );
-    }
-  });
   for (const table of DELETE_REJECT_TABLES) {
     await database.query(
       `CREATE TRIGGER IF NOT EXISTS ${table}_reject_delete BEFORE DELETE ON ${table} BEGIN SELECT RAISE(ABORT, '${table} rejects delete'); END`
