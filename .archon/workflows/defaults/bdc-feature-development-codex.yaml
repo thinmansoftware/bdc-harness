@@ -1256,7 +1256,7 @@ nodes:
     idle_timeout: 600000
     provider: codex
     model: gpt-6.1-sol
-    depends_on: [prep-dependencies, repair-gate]
+    depends_on: [prep-dependencies, resolve-review-base, repair-gate]
     trigger_rule: all_done
     when: "$repair-gate.output.REPAIR_GATE_ALLOW == 'yes' && $gate-already-satisfied.output.ALREADY_SATISFIED != 'true'"
     task_class: medium_work
@@ -1303,6 +1303,16 @@ nodes:
         Anchor: run 04daeafc judged "already done" against a sibling worktree + origin/main,
         made an empty verify-only commit on the wrong thread, and emitted a fraudulent
         COMPLETE. The review pipeline inspected THIS worktree (correctly empty) and blocked.
+
+        ## Checkout and implementation review base
+        The lane report below is also used by the downstream implementation diff:
+        $resolve-review-base.output
+        Use REVIEW_BASE for any implementation-review base check in this worktree.
+        If the spec requires a declared base, verify before making changes or pushing
+        that REVIEW_BASE_SOURCE is declared, that REVIEW_BASE matches the spec, and
+        that this checkout is based on that branch. If any required proof is missing
+        or mismatched, report BLOCKED. Tracking branch agreement alone does not prove
+        that the lane used the declared base.
 
         ## Execution Rules
         - Modify only the files identified as in scope by the spec.

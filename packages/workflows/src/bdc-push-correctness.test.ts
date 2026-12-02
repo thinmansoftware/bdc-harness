@@ -17,7 +17,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, delimiter, join } from 'path';
 import { parseWorkflow } from './loader';
@@ -863,6 +863,55 @@ describe('Review diff-base resolution from declared Base branch', () => {
     expect(lastResort.exitCode).toBe(0);
     expect(lastResort.stdout).toContain('REVIEW_BASE=master');
     expect(lastResort.stdout).toContain('REVIEW_BASE_SOURCE=fallback-master');
+  });
+});
+
+describe('Codex implement declared-base handoff', () => {
+  const lane = 'bdc-feature-development-codex.yaml';
+  const { workflow, error } = parseWorkflow(readFileSync(join(DEFAULTS_DIR, lane), 'utf8'), lane);
+  if (!workflow) throw new Error(error?.error ?? 'Unable to load the Codex lane');
+
+  const implement = workflow.nodes.find(node => node.id === 'implement');
+  const resolver = workflow.nodes.find(node => node.id === 'resolve-review-base');
+  if (!implement?.loop || !resolver?.bash)
+    throw new Error('Codex lane is missing the base handoff');
+  const implementPrompt = implement.loop.prompt;
+  const resolveScript = resolver.bash;
+
+  it('waits for the authoritative review-base resolver', () => {
+    expect(implement.depends_on).toContain('resolve-review-base');
+  });
+
+  it.each([
+    { branch: 'ce-staging', existsOnOrigin: true, base: 'ce-staging', source: 'declared' },
+    { branch: 'ce-staging', existsOnOrigin: false, base: 'staging', source: 'env-default' },
+  ])('renders the $source review-base report into the actual implement loop', fixture => {
+    if (fixture.existsOnOrigin) {
+      git(['push', 'origin', `HEAD:refs/heads/${fixture.branch}`], worktreeDir);
+    }
+    const artifacts = mkdtempSync(join(tmpdir(), 'bdc-review-base-'));
+    try {
+      mkdirSync(join(artifacts, 'authority'));
+      writeFileSync(
+        join(artifacts, 'authority', 'work-order.md'),
+        `Base branch: ${fixture.branch}\n`
+      );
+      const result = bash(resolveScript, worktreeDir, {
+        ARTIFACTS_DIR: artifacts.replace(/\\/g, '/'),
+        BASE_BRANCH: 'staging',
+      });
+      expect(result.exitCode).toBe(0);
+      const report = `REVIEW_BASE=${fixture.base}\nREVIEW_BASE_SOURCE=${fixture.source}`;
+      expect(result.stdout.replace(/\r\n/g, '\n').trim()).toBe(report);
+
+      const outputs = new Map<string, NodeOutput>([
+        ['resolve-review-base', { state: 'completed', output: report }],
+      ]);
+      const prompt = substituteNodeOutputRefs(implementPrompt, outputs);
+      expect(prompt).toContain(report);
+    } finally {
+      rmSync(artifacts, { recursive: true, force: true });
+    }
   });
 });
 
