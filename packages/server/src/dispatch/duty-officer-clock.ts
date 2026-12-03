@@ -406,6 +406,30 @@ function escalationSubjectKey(subjectKey: string | null): string | undefined {
   return undefined;
 }
 
+function quotaDigestVerdict(message: DispatchMessage): DutyOfficerJudgeVerdict | undefined {
+  const subject = message.subject_key ?? '';
+  if (
+    !isTaskmasterMailbox(message) ||
+    message.sender_principal_id !== 'system:taskmaster' ||
+    message.task_type !== 'agent_message' ||
+    !/^digest:\d{4}-\d{2}-\d{2}$/.test(subject) ||
+    message.idempotency_key !== `tm:${subject}`
+  ) {
+    return undefined;
+  }
+  // Taskmaster calculates the low flag. The daily digest's raw counts are informational.
+  const alerts = (
+    message.body.match(/(?<!\S)GITHUB-QUOTA-LOW [^\s/]+\/[^\s/]+ \([^\r\n)]*\)\./g) ?? []
+  ).join(' ');
+  return {
+    status: 'ok',
+    action: alerts ? 'escalate_xo' : 'nudge',
+    reason: alerts ? 'github_quota_low' : 'taskmaster_digest',
+    body: alerts,
+    failures: [],
+  };
+}
+
 function mechanicalVerdict(claimed: DispatchMessage): DutyOfficerJudgeVerdict {
   if (isTaskmasterSelfPause(claimed)) {
     return {
@@ -519,7 +543,7 @@ async function handleClaimed(deps: DutyOfficerClockDeps, claimed: DispatchMessag
     });
     return;
   }
-  let verdict = await deps.judge(claimed);
+  let verdict = quotaDigestVerdict(claimed) ?? (await deps.judge(claimed));
   if (verdict.status === 'unconfigured') {
     verdict = mechanicalVerdict(claimed);
   }
