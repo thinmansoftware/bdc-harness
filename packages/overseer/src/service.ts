@@ -190,7 +190,7 @@ export async function runReconcileScheduler(input: {
       log.error({ err: error as Error }, 'overseer.reconcile.iteration_failed_isolated');
     }
     if (input.once || input.signal?.aborted) return;
-    await waitForDeliveryInterval(input.intervalMs ?? 30_000, input.signal);
+    await waitForDeliveryInterval(input.intervalMs ?? 120_000, input.signal);
   }
 }
 
@@ -490,9 +490,11 @@ function githubCanDriveMergeBridge(github: GitHubClientDeps): boolean {
 function createMergeExecutionBridgeRun(github: GitHubClientDeps): () => Promise<void> {
   const readSiblingContext = github.readSiblingMergeContext?.bind(github);
   const listMergedFiles = github.listMergedPullRequestFiles?.bind(github);
+  const heldPollAfter = new Map<string, number>();
   return (): Promise<void> =>
     runMergeExecutionBridgeOnce({
       github,
+      heldPollAfter,
       readRunEvents: listRunEventsForOverseer,
       findOriginatingRun: (input): Promise<OriginatingRun | null> =>
         findOriginatingRunForPullRequest(input, listOriginatingRunCandidates),

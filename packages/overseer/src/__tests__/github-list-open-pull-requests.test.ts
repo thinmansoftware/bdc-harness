@@ -43,6 +43,36 @@ interface FakePullRequest {
   labels?: { name?: string | null }[];
 }
 
+test('draft and held PRs skip review reads until the live listing releases them', async () => {
+  const calls: number[][] = [];
+  const pull = (number: number, extra: Partial<FakePullRequest>): FakePullRequest => ({
+    number,
+    title: `PR ${number}`,
+    state: 'open',
+    html_url: `https://github.com/thinmansoftware/bdc-harness/pull/${number}`,
+    head: { sha: 'head' },
+    ...extra,
+  });
+  const held = pull(2, { labels: [{ name: 'Merge-Hold' }] });
+  const octokit = octokitWith(
+    [pull(1, { draft: true }), held, pull(3, {})],
+    {},
+    {
+      graphqlDecisions: { 1: 'APPROVED', 2: 'APPROVED', 3: 'APPROVED' },
+      graphqlBatchLog: calls,
+    }
+  );
+  const list = createRealListOpenPullRequests(octokit);
+  const input = { owner: 'thinmansoftware', repo: 'bdc-harness' };
+  const before = await list(input);
+  expect(before.map(pr => pr.reviewDecision)).toEqual([null, null, 'APPROVED']);
+  expect(calls).toEqual([[3]]);
+  held.labels = [];
+  const after = await list(input);
+  expect(after.map(pr => pr.reviewDecision)).toEqual([null, 'APPROVED', 'APPROVED']);
+  expect(calls).toEqual([[3], [2, 3]]);
+});
+
 interface FakeReview {
   user: { login?: string | null } | null;
   state: string;

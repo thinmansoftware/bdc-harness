@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { Octokit } from '@octokit/rest';
 import { createAppAuth } from '@octokit/auth-app';
 import { createLogger } from '@archon/paths';
+import { createGitHubConditionalFetch } from '@archon/core/github/conditional-get';
 import { resolveServiceGitHubAuth, type GitHubService } from '@archon/core/github/service-identity';
 import {
   assertPersistedGitHubPoolAvailable,
@@ -1245,9 +1246,10 @@ function buildOctokit(
   options: RealOctokitAuthOptions,
   clientOptions: SharedClientOptions
 ): Octokit {
-  return new Octokit(
-    clientOptions.fetch ? { ...options, request: { fetch: clientOptions.fetch } } : options
-  );
+  return new Octokit({
+    ...options,
+    request: { fetch: createGitHubConditionalFetch(clientOptions.fetch ?? fetch) },
+  });
 }
 
 export function createRealOctokitClient(
@@ -2666,13 +2668,18 @@ export function createRealListOpenPullRequests(
 
     const matchesBase = (baseRef: string): boolean =>
       bases.length === 0 || bases.includes(baseRef.trim().toLowerCase());
+    const needsReviewDecision = (pr: OpenPullRequestPage[number]): boolean =>
+      matchesBase(pr.base?.ref ?? '') &&
+      !mergeHoldReason({
+        draft: pr.draft,
+        title: pr.title,
+        labels: pullRequestLabelNames(pr.labels),
+      });
 
     // Batch GitHub's authoritative decision for every PR we will actually
     // evaluate. PRs on unwatched bases are excluded upstream on base grounds,
     // so spending query budget on them buys nothing.
-    const evaluatedNumbers = listedPulls
-      .filter(pr => matchesBase(pr.base?.ref ?? ''))
-      .map(pr => pr.number);
+    const evaluatedNumbers = listedPulls.filter(needsReviewDecision).map(pr => pr.number);
     const lookup = await fetchReviewDecisions(octokit, {
       owner: input.owner,
       repo: input.repo,
@@ -2714,11 +2721,8 @@ export function createRealListOpenPullRequests(
     const discovered: DiscoveredPullRequest[] = [];
     for (const pr of listedPulls) {
       const baseRef = pr.base?.ref ?? '';
-      // Filter bases here rather than via the API's `base` param so that a PR
-      // targeting an unwatched base is still COUNTED as evaluated upstream and
-      // reports `base_branch_not_watched`, instead of silently not existing --
-      // silent absence is the exact failure #758 is about.
-      if (!matchesBase(baseRef)) {
+      // Keep held and unwatched PRs in the listing for named exclusions.
+      if (!needsReviewDecision(pr)) {
         discovered.push({
           owner: input.owner,
           repo: input.repo,

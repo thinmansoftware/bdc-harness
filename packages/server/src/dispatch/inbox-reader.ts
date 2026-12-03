@@ -10,6 +10,7 @@ import {
   type DispatchMessage,
 } from '@archon/core/db/dispatch';
 import { serviceGitHubFetchWithPermissionFallback } from '@archon/core/github/request';
+import { GitHubCoreQuotaReservedError } from '@archon/core/github/metering';
 import { createLogger, getArchonHome } from '@archon/paths';
 import { parseGithubSubject, type DutyOfficerStaleIssue } from './duty-officer-clock';
 import {
@@ -442,6 +443,8 @@ async function githubGet(
     : await serviceGitHubFetchWithPermissionFallback({
         service: 'duty_officer',
         url,
+        conditionalGet: true,
+        reserveCore: true,
         init: {
           headers: {
             Accept: 'application/vnd.github+json',
@@ -507,6 +510,28 @@ export async function readDutyOfficerSubjectDefault(
   return { ok: true, state: 'open', comments };
 }
 
+/** Used by the clock. Explicit operator runs can still request fresh proof. */
+export function createDutyOfficerSubjectPoller(
+  read = readDutyOfficerSubjectDefault,
+  now = Date.now
+): typeof readDutyOfficerSubjectDefault {
+  const nextPoll = new Map<string, number>();
+  return async (issue, fetchImpl) => {
+    const key = `${issue.owner.toLowerCase()}/${issue.repo.toLowerCase()}#${issue.number}`;
+    if ((nextPoll.get(key) ?? 0) > now()) return absentDutyOfficerProof();
+    const evidence = await read(issue, fetchImpl);
+    if (evidence.ok) {
+      nextPoll.delete(key);
+      if (nextPoll.size >= 2048) {
+        const oldest = nextPoll.keys().next().value;
+        if (oldest !== undefined) nextPoll.delete(oldest);
+      }
+      nextPoll.set(key, now() + 20 * 60_000);
+    }
+    return evidence;
+  };
+}
+
 export async function runInboxReader(
   deps: InboxReaderDeps = {},
   config = resolveInboxReaderConfig(process.env)
@@ -529,19 +554,25 @@ export async function runInboxReader(
   const logger = deps.log ?? realLog;
   const readSubject = deps.readDutyOfficerSubject ?? readDutyOfficerSubjectDefault;
   const evidenceCache = new Map<string, DutyOfficerSubjectEvidence>();
+  let coreReserved = false;
   const evidenceFor = async (issue: DutyOfficerStaleIssue): Promise<DutyOfficerSubjectEvidence> => {
     const key = `${issue.owner.toLowerCase()}/${issue.repo.toLowerCase()}#${issue.number}`;
     const cached = evidenceCache.get(key);
     if (cached) return cached;
+    if (coreReserved) return absentDutyOfficerProof();
     let evidence: DutyOfficerSubjectEvidence;
     try {
       evidence = await readSubject(issue);
     } catch (error) {
       const errorName = error instanceof Error ? error.name : 'Error';
-      logger.warn(
-        { owner: issue.owner, repo: issue.repo, number: issue.number, errorName },
-        'duty_officer_subject_lookup_failed'
-      );
+      coreReserved = error instanceof GitHubCoreQuotaReservedError;
+      if (coreReserved) logger.info({}, 'duty_officer_subject_reads_deferred_for_core_quota');
+      else {
+        logger.warn(
+          { owner: issue.owner, repo: issue.repo, number: issue.number, errorName },
+          'duty_officer_subject_lookup_failed'
+        );
+      }
       evidence = { ok: false };
     }
     if (!evidence.ok) evidence = { ok: false };
@@ -913,12 +944,13 @@ export function startInboxReader(deps: InboxReaderDeps = {}): void {
   if (timer !== undefined) return;
   const config = resolveInboxReaderConfig(process.env);
   if (config.intervalMs === 0) return;
+  const readDutyOfficerSubject = deps.readDutyOfficerSubject ?? createDutyOfficerSubjectPoller();
   let inFlight = false;
   const tick = async (): Promise<void> => {
     if (inFlight) return;
     inFlight = true;
     try {
-      await runInboxReader(deps, config);
+      await runInboxReader({ ...deps, readDutyOfficerSubject }, config);
     } finally {
       inFlight = false;
     }

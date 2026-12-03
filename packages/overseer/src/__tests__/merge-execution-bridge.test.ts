@@ -1559,6 +1559,50 @@ describe('merge hold', () => {
     expect(reads).toBe(0);
   });
 
+  test('a held verdict is polled less often without delaying an active verdict', async () => {
+    const h = harness([verdict('held-poll'), verdict('active-poll')], greenPr());
+    let now = new Date('2026-12-03T00:00:00Z');
+    const reads: string[] = [];
+    let held = true;
+    const options = {
+      store: {
+        ...h.store,
+        getRunById: async (runId: string) => ({
+          ...(await h.store.getRunById(runId)),
+          owner: 'thinmansoftware',
+          repo: 'bdc-harness',
+          headBranch: runId,
+        }),
+      },
+      github: {
+        ...h.github,
+        findPullRequest: async ({ headBranch }: { headBranch?: string }) => {
+          reads.push(headBranch ?? '');
+          return greenPr({ labels: headBranch === 'run-held-poll' && held ? ['merge-hold'] : [] });
+        },
+      },
+      readPolicy: () => policy(),
+      now: () => now,
+      heldPollAfter: new Map<string, number>(),
+    };
+    await runMergeExecutionBridgeOnce(options);
+    expect(reads).toEqual(['run-held-poll', 'run-active-poll']);
+    expect(h.merges).toBe(1);
+    now = new Date('2026-12-03T00:00:30Z');
+    held = false;
+    await runMergeExecutionBridgeOnce(options);
+    expect(reads.filter(branch => branch === 'run-held-poll')).toHaveLength(1);
+    now = new Date('2026-12-03T00:02:00Z');
+    await runMergeExecutionBridgeOnce(options);
+    expect(reads.filter(branch => branch === 'run-held-poll')).toHaveLength(2);
+    expect(h.outcomes).toContainEqual(
+      expect.objectContaining({
+        verdictId: 'held-poll',
+        reason: 'merge_executed',
+      })
+    );
+  });
+
   // WO-HARNESS-EVIDENCE-GATE-NOT-GATED-AND-BASE-UNRUNNABLE-01: the run:blocked label is enforced
   // in the shared execution guard, so the originating-run path (a merge_ready verdict from a
   // run, not from PR discovery) cannot merge a PR opened from a BLOCKED run.

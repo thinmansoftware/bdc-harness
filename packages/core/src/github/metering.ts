@@ -51,6 +51,7 @@ const usage = new Map<string, UsageAggregate>();
 const sites = new Map<string, SiteAggregate>();
 let sitesIntervalStartedAt = Date.now();
 const poolState = new Map<string, GitHubApiObservation>();
+const latestCore = new Map<string, { remaining: number; limit: number; resetAt: number }>();
 const backoff = new Map<string, number>();
 let lastFlushAt = 0;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -206,6 +207,25 @@ export function recordGitHubApiCall(observation: GitHubApiObservation): void {
   site.rateLimited += observation.rateLimited ? 1 : 0;
   sites.set(siteKey, site);
   if (
+    observation.resource === 'core' &&
+    observation.remaining !== undefined &&
+    observation.limit !== undefined &&
+    observation.reset !== undefined
+  ) {
+    const resetAt = observation.reset * 1000;
+    const previous = latestCore.get(observation.poolId);
+    if (!previous || resetAt >= previous.resetAt) {
+      latestCore.set(observation.poolId, {
+        remaining:
+          resetAt === previous?.resetAt
+            ? Math.min(previous.remaining, observation.remaining)
+            : observation.remaining,
+        limit: observation.limit,
+        resetAt,
+      });
+    }
+  }
+  if (
     observation.limit !== undefined ||
     observation.remaining !== undefined ||
     observation.reset !== undefined
@@ -243,23 +263,63 @@ export function assertGitHubPoolAvailable(
   if (until > now) throw new Error(`github_pool_backoff:${poolId}/${resource}:${until}`);
 }
 
+export class GitHubCoreQuotaReservedError extends Error {
+  constructor(poolId: string, resetAt: number) {
+    super(`github_core_quota_reserved:${poolId}/core:${resetAt}`);
+    this.name = 'GitHubCoreQuotaReservedError';
+  }
+}
+
+function assertCoreReserve(
+  poolId: string,
+  state: { remaining: number | null; limit: number | null; resetAt: number },
+  now: number
+): void {
+  if (
+    state.resetAt > now &&
+    state.remaining !== null &&
+    state.limit !== null &&
+    state.remaining >= 0 &&
+    state.limit > 0 &&
+    state.remaining * 10 < state.limit
+  ) {
+    throw new GitHubCoreQuotaReservedError(poolId, state.resetAt);
+  }
+}
+
 /** Read shared state afresh: command drivers do not share the server's Map. */
 export async function assertPersistedGitHubPoolAvailable(
   poolId: string,
   resources: readonly string[],
   db: IDatabase = getDatabase(),
-  now = Date.now()
+  now = Date.now(),
+  reserveCore = false
 ): Promise<void> {
   for (const resource of resources) {
     assertGitHubPoolAvailable(poolId, resource, now);
-    const result = await db.query<{ remaining: number | null; reset_at: string | null }>(
-      'SELECT remaining, reset_at FROM github_api_pool_state WHERE pool_id = $1 AND (resource = $2 OR resource = $3)',
+    const throttled = reserveCore && resource === 'core';
+    const live = throttled ? latestCore.get(poolId) : undefined;
+    if (live) assertCoreReserve(poolId, live, now);
+    const result = await db.query<{
+      resource: string;
+      limit: number | null;
+      remaining: number | null;
+      reset_at: string | null;
+    }>(
+      'SELECT resource, "limit", remaining, reset_at FROM github_api_pool_state WHERE pool_id = $1 AND (resource = $2 OR resource = $3)',
       [poolId, resource, `backoff:${resource}`]
     );
     for (const state of result.rows) {
       const until = state.reset_at ? Date.parse(state.reset_at) : 0;
       if (state.remaining === 0 && until > now) {
         throw new Error(`github_pool_backoff:${poolId}/${resource}:${until}`);
+      }
+      if (throttled && state.resource === 'core') {
+        assertCoreReserve(
+          poolId,
+          { remaining: state.remaining, limit: state.limit, resetAt: until },
+          now
+        );
       }
     }
   }
@@ -362,6 +422,7 @@ export function resetGitHubApiMeterForTests(): void {
   sitesIntervalStartedAt = Date.now();
   callSiteLogEnabled = false;
   poolState.clear();
+  latestCore.clear();
   backoff.clear();
   if (flushTimer) clearTimeout(flushTimer);
   flushTimer = null;

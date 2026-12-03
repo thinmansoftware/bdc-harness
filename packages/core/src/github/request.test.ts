@@ -3,6 +3,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import { serviceGitHubFetch, serviceGitHubFetchWithPermissionFallback } from './request';
 import {
   assertGitHubPoolAvailable,
+  assertPersistedGitHubPoolAvailable,
   recordGitHubApiCall,
   flushGitHubApiMeter,
   resetGitHubApiMeterForTests,
@@ -10,6 +11,108 @@ import {
 } from './metering';
 
 afterEach(resetGitHubApiMeterForTests);
+
+it('reserves a low core pool for critical reads until its reset', async () => {
+  const url = 'https://api.github.com/repos/thinmansoftware/bdc-xo/issues/123';
+  const reset = Math.floor(Date.now() / 1000) + 600;
+  let calls = 0;
+  let remaining = '1500';
+  const fakeFetch = (async () => {
+    calls += 1;
+    return Response.json(
+      {},
+      {
+        headers: {
+          'x-ratelimit-limit': '15000',
+          'x-ratelimit-remaining': remaining,
+          'x-ratelimit-reset': String(reset),
+        },
+      }
+    );
+  }) as typeof fetch;
+  const request = {
+    url,
+    fetch: fakeFetch,
+    service: 'duty_officer' as const,
+    identity: {
+      kind: 'pat',
+      service: 'duty_officer',
+      token: 'synthetic-quota',
+      poolId: 'user-pat',
+      distinct: false,
+    } as const,
+  };
+  await serviceGitHubFetch({ ...request, reserveCore: true });
+  remaining = '1499';
+  await serviceGitHubFetch({ ...request, reserveCore: true });
+  await expect(
+    serviceGitHubFetchWithPermissionFallback({ ...request, reserveCore: true })
+  ).rejects.toThrow('github_core_quota_reserved');
+  expect(calls).toBe(2);
+  await serviceGitHubFetch({ ...request, service: 'overseer' });
+  await serviceGitHubFetch({ ...request, reserveCore: false });
+  expect(calls).toBe(4);
+  await flushGitHubApiMeter();
+  resetGitHubApiMeterForTests();
+  await expect(serviceGitHubFetch({ ...request, reserveCore: true })).rejects.toThrow(
+    'github_core_quota_reserved'
+  );
+  await expect(
+    assertPersistedGitHubPoolAvailable('another-app', ['core'], undefined, undefined, true)
+  ).resolves.toBeUndefined();
+  await expect(
+    assertPersistedGitHubPoolAvailable('user-pat', ['core'], undefined, reset * 1000, true)
+  ).resolves.toBeUndefined();
+  expect(calls).toBe(4);
+});
+
+it('uses a validated page with its Link, counts both calls, and never serves stale evidence on refusal', async () => {
+  const url = 'https://api.github.com/repos/thinmansoftware/bdc-xo/issues/123/comments?page=1';
+  const next = `<${url.replace('page=1', 'page=2')}>; rel="next"`;
+  const tags: (string | null)[] = [];
+  let status = 200;
+  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+    tags.push(new Headers(init?.headers).get('if-none-match'));
+    return status === 200
+      ? Response.json([{ id: 1 }], { headers: { ETag: '"page-one"', Link: next } })
+      : new Response(null, { status });
+  }) as typeof fetch;
+  const request = {
+    service: 'duty_officer' as const,
+    url,
+    fetch: fetchImpl,
+    conditionalGet: true,
+    identity: {
+      kind: 'pat',
+      service: 'duty_officer',
+      token: 'synthetic-one',
+      poolId: 'user-pat',
+      distinct: false,
+    } as const,
+  };
+  expect(await (await serviceGitHubFetch(request)).json()).toEqual([{ id: 1 }]);
+  status = 304;
+  const validated = await serviceGitHubFetch(request);
+  expect(await validated.json()).toEqual([{ id: 1 }]);
+  expect(validated.headers.get('link')).toBe(next);
+  expect(takeGitHubCallSiteSummary().total).toBe(2);
+  expect(
+    (
+      await serviceGitHubFetch({
+        ...request,
+        identity: { ...request.identity, token: 'synthetic-two' },
+      })
+    ).status
+  ).toBe(304);
+  expect(
+    (await serviceGitHubFetch({ ...request, url: url.replace('page=1', 'page=2') })).status
+  ).toBe(304);
+  status = 403;
+  expect((await serviceGitHubFetch(request)).status).toBe(403);
+  status = 304;
+  expect((await serviceGitHubFetch(request)).status).toBe(304);
+  expect(tags).toEqual([null, '"page-one"', null, null, '"page-one"', null]);
+});
 
 it('consults the fallback PAT search pool before sending a permission retry', async () => {
   resetGitHubApiMeterForTests();
