@@ -743,11 +743,16 @@ async function suiteBlockingChecksAreGreen(
  *    the event the deferral was waiting for. Requiring a name here would make
  *    the deferral case permanently unrecoverable.
  *
- *  - `changes_requested` DOES name its checks, in the finding text
- *    (`[major] checks/test (windows-latest): ...`). A completion is relevant
- *    only when the verdict's summary mentions that check's name. This is the
- *    fail-closed direction: an unrecognised name is treated as unrelated, so a
- *    stray green job cannot clear a real rejection.
+ *  - A no-findings INDETERMINATE summary (historical `changes_requested` rows
+ *    and the `review_incomplete` COMMENT form) also names no check. Any
+ *    completion is relevant. Requiring a job-name match would leave both forms
+ *    stuck: the summary never mentions one. Passing is enforced by the caller.
+ *
+ *  - `changes_requested` that DOES name its checks, in the finding text
+ *    (`[major] checks/test (windows-latest): ...`), is relevant only when the
+ *    verdict's summary mentions that check's name. This is the fail-closed
+ *    direction: an unrecognised name is treated as unrelated, so a stray green
+ *    job cannot clear a real rejection.
  *
  *  - A SUITE-level unit (`workflow_run`, `check_suite`) is relevant only when
  *    the payload name matches a verdict-named `checks/` finding
@@ -769,6 +774,17 @@ export function completionIsRelevantToVerdict(
 ): boolean {
   // The deferral case names nothing and is unblocked by any passing completion.
   if (verdict.disposition === 'checks_pending') return true;
+
+  // No-findings INDETERMINATE names no job either (historical CHANGES_REQUESTED
+  // rows and the COMMENT review_incomplete form). Any completion is the
+  // evidence the reviewer was missing. Checked before the check-name rule so
+  // a summary that never mentions a job is not treated as unrelated.
+  if (
+    (verdict.disposition === 'changes_requested' || verdict.disposition === 'review_incomplete') &&
+    summaryIsNoFindingsIndeterminate(verdict.summary)
+  ) {
+    return true;
+  }
 
   // Mixed check-and-code rejections must not auto-clear: a green check does
   // not unwind a code finding that still stands. Checked before the suite-level

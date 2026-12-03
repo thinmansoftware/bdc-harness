@@ -84,13 +84,14 @@ function checkRunPayload(
     conclusion?: string | null;
     id?: number;
     prNumbers?: number[];
+    name?: string;
   } = {}
 ): string {
   return JSON.stringify({
     action: overrides.action ?? 'completed',
     check_run: {
       id: overrides.id ?? 999001,
-      name: 'test (windows-latest)',
+      name: overrides.name ?? 'test (windows-latest)',
       status: overrides.status ?? 'completed',
       conclusion: overrides.conclusion === undefined ? 'success' : overrides.conclusion,
       head_sha: HEAD,
@@ -131,6 +132,25 @@ const CHECK_CAUSED_VERDICT: StandingVerdict = {
 const MIXED_FINDINGS_SUMMARY =
   '[major] checks/test (windows-latest): required check failed at this head\n' +
   '[major] packages/overseer/src/pr-review-submit.ts: missing null guard on head';
+
+const NO_FINDINGS_SENTENCE =
+  'The independent review could not reach a determinate verdict. No approval was issued.';
+
+/** Historical rows posted REQUEST_CHANGES with no finding lines. */
+const HISTORICAL_NO_FINDINGS: StandingVerdict = {
+  headSha: HEAD,
+  disposition: 'changes_requested',
+  summary: `${NO_FINDINGS_SENTENCE} Reason code: evidence_error.`,
+  recordedAt: null,
+};
+
+/** The current evidence_error path posts a COMMENT and records review_incomplete. */
+const COMMENT_NO_FINDINGS: StandingVerdict = {
+  headSha: HEAD,
+  disposition: 'review_incomplete',
+  summary: `${NO_FINDINGS_SENTENCE} Reason code: evidence_error.\nMissing evidence: check_runs.`,
+  recordedAt: null,
+};
 
 describe('ingestCheckCompletionEvent', () => {
   test('a check_run completion on a check-caused CHANGES_REQUESTED head queues exactly one re-review, and a second identical event queues none', async () => {
@@ -311,6 +331,68 @@ describe('ingestCheckCompletionEvent', () => {
     expect(recorded.enqueued).toHaveLength(1);
   });
 
+  test('a historical no-findings INDETERMINATE enqueues on a check the summary does not name', async () => {
+    const recorded: Recorded = { enqueued: [], receipts: [] };
+    const deps = makeDeps(HISTORICAL_NO_FINDINGS, recorded);
+    const rawBody = checkRunPayload({ id: 6174899682, name: 'Test' });
+    const result = await ingestCheckCompletionEvent(
+      { rawBody, signature: sign(rawBody), eventType: 'check_run', deliveryId: 'd-hist-nf' },
+      deps
+    );
+    expect(result.disposition).toBe('queued');
+    expect(recorded.enqueued).toHaveLength(1);
+    expect(recorded.enqueued[0]?.idempotencyKey).toContain('check_run:6174899682');
+    expect(recorded.enqueued[0]?.repeatReason).toContain('Test');
+  });
+
+  test('a COMMENT review_incomplete no-findings verdict enqueues without a check-name match', async () => {
+    const recorded: Recorded = { enqueued: [], receipts: [] };
+    const deps = makeDeps(COMMENT_NO_FINDINGS, recorded);
+    const rawBody = workflowRunPayload('CI', { id: 88001 });
+    const result = await ingestCheckCompletionEvent(
+      { rawBody, signature: sign(rawBody), eventType: 'workflow_run', deliveryId: 'd-comment-nf' },
+      deps
+    );
+    expect(result.disposition).toBe('queued');
+    expect(recorded.enqueued).toHaveLength(1);
+    expect(recorded.enqueued[0]?.idempotencyKey).toContain('workflow_run:88001');
+  });
+
+  test('a no-findings verdict still ignores a check that did not pass', async () => {
+    const recorded: Recorded = { enqueued: [], receipts: [] };
+    const deps = makeDeps(COMMENT_NO_FINDINGS, recorded);
+    const rawBody = checkRunPayload({ conclusion: 'failure', name: 'Test' });
+    const result = await ingestCheckCompletionEvent(
+      { rawBody, signature: sign(rawBody), eventType: 'check_run', deliveryId: 'd-nf-red' },
+      deps
+    );
+    expect(result.disposition).toBe('ignored_no_authorizing_verdict');
+    expect(recorded.enqueued).toHaveLength(0);
+    expect(
+      recorded.receipts.some(r => r.reason?.includes('rereview_skipped_check_not_success'))
+    ).toBe(true);
+  });
+
+  test('a failed COMMENT submission does not enqueue, even when the summary is the no-findings sentence', async () => {
+    const recorded: Recorded = { enqueued: [], receipts: [] };
+    const deps = makeDeps(
+      {
+        headSha: HEAD,
+        disposition: 'submission_failed',
+        summary: HISTORICAL_NO_FINDINGS.summary,
+        recordedAt: null,
+      },
+      recorded
+    );
+    const rawBody = checkRunPayload({ name: 'Test' });
+    const result = await ingestCheckCompletionEvent(
+      { rawBody, signature: sign(rawBody), eventType: 'check_run', deliveryId: 'd-submit-failed' },
+      deps
+    );
+    expect(result.disposition).toBe('ignored_no_authorizing_verdict');
+    expect(recorded.enqueued).toHaveLength(0);
+  });
+
   test('conclusionIsPassing and completionIsRelevantToVerdict, directly', () => {
     expect(conclusionIsPassing('success')).toBe(true);
     expect(conclusionIsPassing('SUCCESS')).toBe(true);
@@ -371,6 +453,30 @@ describe('ingestCheckCompletionEvent', () => {
         checkName: 'CI',
         checkId: 'workflow_run:1',
       })
+    ).toBe(false);
+
+    // No-findings forms name no job, so an unrelated completion is still relevant.
+    expect(
+      completionIsRelevantToVerdict(HISTORICAL_NO_FINDINGS, {
+        checkName: 'Test',
+        checkId: 'check_run:1',
+      })
+    ).toBe(true);
+    expect(
+      completionIsRelevantToVerdict(COMMENT_NO_FINDINGS, {
+        checkName: 'CI',
+        checkId: 'workflow_run:1',
+      })
+    ).toBe(true);
+    expect(
+      completionIsRelevantToVerdict(
+        {
+          headSha: HEAD,
+          disposition: 'review_incomplete',
+          summary: 'Review incomplete: review_body_credential_leak. No approval was recorded.',
+        },
+        { checkName: 'Test', checkId: 'check_run:1' }
+      )
     ).toBe(false);
   });
 

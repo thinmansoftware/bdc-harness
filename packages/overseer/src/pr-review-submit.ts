@@ -664,9 +664,20 @@ export async function runAndSubmitReview(
       submitMessage = errorCode(error);
     }
     const reason = `indeterminate:evidence_error:${missingEvidence}`;
+    // A COMMENT that never landed is a submission failure. Keeping
+    // review_incomplete plus the no-findings summary would authorize a
+    // same-head recheck for a review that was not posted. The posted form
+    // keeps both; the failed form keeps neither.
+    if (!submitted) {
+      return finish(deps, work, work.headSha, {
+        disposition: 'submission_failed',
+        reason: `${reason}:comment_failed:${submitMessage ?? 'unknown'}`,
+        event: 'COMMENT',
+      });
+    }
     return finish(deps, work, work.headSha, {
       disposition: 'review_incomplete',
-      reason: submitted ? reason : `${reason}:comment_failed:${submitMessage ?? 'unknown'}`,
+      reason,
       event: 'COMMENT',
       ...summaryField(verdict),
     });

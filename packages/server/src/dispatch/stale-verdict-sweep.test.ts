@@ -163,6 +163,39 @@ describe('runStaleVerdictSweep', () => {
     expect(new Set(recorded.enqueued.map(row => row.idempotencyKey)).size).toBe(1);
   });
 
+  test('re-reviews a COMMENT review_incomplete no-findings head once after its checks complete', async () => {
+    const recorded: Recorded = { enqueued: [], githubReads: 0 };
+    const verdict: StandingVerdict = {
+      headSha: HEAD,
+      disposition: 'review_incomplete',
+      summary:
+        'The independent review could not reach a determinate verdict. No approval was issued. Reason code: evidence_error.\nMissing evidence: check_runs.',
+      recordedAt: '2026-12-03T17:24:05.000Z',
+    };
+    const completion: LatestCheckCompletion = {
+      checkId: 'check_run:88001',
+      checkName: 'CI',
+      conclusion: 'success',
+      completedAt: '2026-12-03T17:34:05.000Z',
+      allChecksGreen: true,
+    };
+    const deps = makeDeps([candidate()], recorded, {
+      readStandingVerdict: mock(async () => verdict),
+      readLatestCheckCompletion: mock(async () => {
+        recorded.githubReads += 1;
+        return completion;
+      }),
+    });
+
+    const first = await runStaleVerdictSweep(deps, 3);
+    expect(first.enqueued).toBe(1);
+    expect(recorded.enqueued).toHaveLength(1);
+
+    const second = await runStaleVerdictSweep(deps, 3);
+    expect(second.enqueued).toBe(0);
+    expect(second.duplicates).toBe(1);
+  });
+
   test('honours the per-heartbeat bound', async () => {
     const recorded: Recorded = { enqueued: [], githubReads: 0 };
     const candidates = [1, 2, 3, 4, 5, 6].map(number => candidate(number, `head-${number}`));
