@@ -743,6 +743,41 @@ async function collectBundleRecordReview(
   };
 }
 
+const PASSTHROUGH_EVIDENCE_MESSAGES = new Set([
+  'pr_review_diff_evidence_unavailable',
+  'pr_review_head_moved',
+]);
+
+function evidenceErrorStatus(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const candidate = error as { status?: unknown; response?: { status?: unknown } };
+  if (typeof candidate.status === 'number') return candidate.status;
+  if (typeof candidate.response?.status === 'number') return candidate.response.status;
+  return undefined;
+}
+
+/**
+ * Replace an escaping API error with a fixed evidence label. Rate limits and
+ * the two safe tokens the caller already throws are rethrown unchanged. The
+ * label is the whole message; a numeric status is copied so a 304 can defer.
+ */
+function rethrowLabeledEvidence(error: unknown, label: string): never {
+  if (classifyRateLimitError(error)) throw error;
+  if (error instanceof Error && PASSTHROUGH_EVIDENCE_MESSAGES.has(error.message)) throw error;
+  const status = evidenceErrorStatus(error);
+  const labeled = new Error(label) as Error & { status?: number };
+  if (typeof status === 'number') labeled.status = status;
+  throw labeled;
+}
+
+async function withEvidenceLabel<T>(work: Promise<T>, label: string): Promise<T> {
+  try {
+    return await work;
+  } catch (error) {
+    rethrowLabeledEvidence(error, label);
+  }
+}
+
 /**
  * @param attemptStore Where the required-contexts deferral counts are kept.
  *   Defaults to the DURABLE store, because this is the long-running reviewer
@@ -762,12 +797,15 @@ export function createRealFetchExactHeadPullRequestEvidence(
   headSha: string;
 }) => Promise<ExactHeadPullRequestEvidence> {
   return async input => {
-    const pr = await octokit.pulls.get({
-      owner: input.owner,
-      repo: input.repo,
-      pull_number: input.prNumber,
-      head_sha: input.headSha,
-    });
+    const pr = await withEvidenceLabel(
+      octokit.pulls.get({
+        owner: input.owner,
+        repo: input.repo,
+        pull_number: input.prNumber,
+        head_sha: input.headSha,
+      }),
+      'pull_request'
+    );
     if (pr.data.head.sha !== input.headSha) {
       throw new Error('pr_review_head_moved');
     }
@@ -776,15 +814,21 @@ export function createRealFetchExactHeadPullRequestEvidence(
       throw new Error('pr_review_diff_api_unavailable');
     }
     const [comparison, checkRuns] = await Promise.all([
-      octokit.repos.compareCommits({
-        owner: input.owner,
-        repo: input.repo,
-        base: baseSha,
-        head: input.headSha,
-      }),
+      withEvidenceLabel(
+        octokit.repos.compareCommits({
+          owner: input.owner,
+          repo: input.repo,
+          base: baseSha,
+          head: input.headSha,
+        }),
+        'diff'
+      ),
       // Every attempt, every page (filter=all): the twin-job reducer needs the
       // non-skipped sibling of a skipped run, which filter=latest can omit.
-      listEveryCheckRun(octokit, { owner: input.owner, repo: input.repo, ref: input.headSha }),
+      withEvidenceLabel(
+        listEveryCheckRun(octokit, { owner: input.owner, repo: input.repo, ref: input.headSha }),
+        'check_runs'
+      ),
     ]);
     const files = comparison.data.files ?? [];
     let diff = files
@@ -794,13 +838,16 @@ export function createRealFetchExactHeadPullRequestEvidence(
       try {
         // The file listing omits large text patches as well as binary patches.
         // Compare immutable SHAs, never a moving PR ref or an unauthenticated URL.
-        const whole = await octokit.repos.compareCommits({
-          owner: input.owner,
-          repo: input.repo,
-          base: baseSha,
-          head: input.headSha,
-          headers: { accept: 'application/vnd.github.diff' },
-        });
+        const whole = await withEvidenceLabel(
+          octokit.repos.compareCommits({
+            owner: input.owner,
+            repo: input.repo,
+            base: baseSha,
+            head: input.headSha,
+            headers: { accept: 'application/vnd.github.diff' },
+          }),
+          'diff'
+        );
         const body: unknown = whole.data;
         if (typeof body !== 'string' || !body.startsWith('diff --git ')) {
           throw new Error('invalid_diff_response');
@@ -848,6 +895,10 @@ export function createRealFetchExactHeadPullRequestEvidence(
       } catch (error) {
         // Preserve the existing safe rate-limit projection and Retry-After.
         if (classifyRateLimitError(error)) throw error;
+        // A labeled 304 is an unmatched cache read, not missing diff evidence.
+        // Keep its status so the evaluator defers (TRANSPORT_ERROR) instead of
+        // collapsing the read into a terminal outcome.
+        if (evidenceErrorStatus(error) === 304) throw error;
         // Fixed safe error only: neither provider messages nor private diff leak.
         throw new Error('pr_review_diff_evidence_unavailable');
       }
@@ -930,26 +981,30 @@ export function createRealFetchExactHeadPullRequestEvidence(
     // by the review worker, so an unknown state re-resolves as soon as the
     // lookup succeeds; it is never silently downgraded to an approval path.
     const baseRef = pr.data.base?.ref;
-    const resolution = await resolveRequiredContexts({
-      owner: input.owner,
-      repo: input.repo,
-      baseRef,
-      headSha: input.headSha,
-      // Every fetcher is bound to its own client. Octokit's REST methods read
-      // `this` for the request machinery, so passing the bare method reference
-      // would call it detached and throw at request time.
-      fetchWithAppClient: bindRepoMethod(octokit, 'getAllStatusCheckContexts'),
-      // The App installation lacks the branch-protection permission (2026-09-07
-      // incident); the PAT in the same container can read it. Absent when no
-      // separate PAT client was supplied.
-      fetchWithPatClient: bindRepoMethod(patOctokit, 'getAllStatusCheckContexts'),
-      fetchBranchRules:
-        bindRepoMethod(octokit, 'getBranchRules') ?? bindRepoMethod(patOctokit, 'getBranchRules'),
-      fetchBranch: bindRepoMethod(octokit, 'getBranch') ?? bindRepoMethod(patOctokit, 'getBranch'),
-      // Durable by default. The bound only means anything if the count survives
-      // this process (#777 review [major]).
-      attemptStore,
-    });
+    const resolution = await withEvidenceLabel(
+      resolveRequiredContexts({
+        owner: input.owner,
+        repo: input.repo,
+        baseRef,
+        headSha: input.headSha,
+        // Every fetcher is bound to its own client. Octokit's REST methods read
+        // `this` for the request machinery, so passing the bare method reference
+        // would call it detached and throw at request time.
+        fetchWithAppClient: bindRepoMethod(octokit, 'getAllStatusCheckContexts'),
+        // The App installation lacks the branch-protection permission (2026-09-07
+        // incident); the PAT in the same container can read it. Absent when no
+        // separate PAT client was supplied.
+        fetchWithPatClient: bindRepoMethod(patOctokit, 'getAllStatusCheckContexts'),
+        fetchBranchRules:
+          bindRepoMethod(octokit, 'getBranchRules') ?? bindRepoMethod(patOctokit, 'getBranchRules'),
+        fetchBranch:
+          bindRepoMethod(octokit, 'getBranch') ?? bindRepoMethod(patOctokit, 'getBranch'),
+        // Durable by default. The bound only means anything if the count survives
+        // this process (#777 review [major]).
+        attemptStore,
+      }),
+      'required_contexts'
+    );
     // EXHAUSTED does NOT relax `requiredContexts`: the set is still unknown, so
     // it stays `null` and checksAreTerminal still fails closed. The separate
     // flag is what tells the reviewer to stop deferring and block visibly.

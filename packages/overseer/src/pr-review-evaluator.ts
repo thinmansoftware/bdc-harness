@@ -545,16 +545,60 @@ function transportError(
  * The safe, postable half of an evaluator error string.
  *
  * Evaluator errors are shaped `code:detail` (`model_error:E2BIG ...`,
- * `model_timeout:codex`, `evidence_error:<api message>`). Only the code before
- * the FIRST colon may ever reach GitHub: the detail half carries model output,
- * API messages, and binary names that can embed tokens or provider internals.
- * Reduced to a conservative identifier charset so a malformed error can never
- * smuggle text through.
+ * `model_timeout:codex`, `evidence_error:<label>`). Only the code before
+ * the FIRST colon may ever reach GitHub as the reason code: the detail half
+ * carries model output, API messages, and binary names that can embed tokens
+ * or provider internals. Reduced to a conservative identifier charset so a
+ * malformed error can never smuggle text through.
+ *
+ * An evidence failure's detail is a label from EVIDENCE_ERROR_LABELS, never
+ * the API message. `evidenceErrorLabel` is the only reader allowed to use it.
  */
+const EVIDENCE_ERROR_LABELS: ReadonlySet<string> = new Set([
+  'pull_request',
+  'diff',
+  'check_runs',
+  'commit_statuses',
+  'required_contexts',
+  'bundle',
+  'unknown',
+]);
+
 export function reviewErrorCode(error: string | undefined): string | null {
   if (!nonEmpty(error)) return null;
   const code = error.split(':', 1)[0]?.trim() ?? '';
   return /^[a-z0-9_]{1,40}$/.test(code) ? code : null;
+}
+
+/** The allowlisted label of an `evidence_error:<label>` string, or null. */
+export function evidenceErrorLabel(error: string | undefined): string | null {
+  if (!error) return null;
+  const prefix = 'evidence_error:';
+  if (!error.startsWith(prefix)) return null;
+  const label = error.slice(prefix.length);
+  return EVIDENCE_ERROR_LABELS.has(label) ? label : null;
+}
+
+function thrownHttpStatus(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const candidate = error as { status?: unknown; response?: { status?: unknown } };
+  if (typeof candidate.status === 'number') return candidate.status;
+  if (typeof candidate.response?.status === 'number') return candidate.response.status;
+  return undefined;
+}
+
+/**
+ * Safe evidence label. An allowlisted message is the adapter's label. The two
+ * head/diff tokens the adapter still throws map to pull_request. Anything else
+ * (including the raw API text) is unknown, so the posted body never quotes it.
+ */
+function safeEvidenceLabel(error: unknown): string {
+  const message = error instanceof Error && error.message ? error.message : '';
+  if (EVIDENCE_ERROR_LABELS.has(message)) return message;
+  if (message === 'pr_review_head_moved' || message === 'pr_review_diff_api_unavailable') {
+    return 'pull_request';
+  }
+  return 'unknown';
 }
 
 function trustedProcessOutage(result: PrReviewModelResult): JudgeOutage | null {
@@ -713,7 +757,13 @@ export async function evaluatePullRequest(
     // deferral loop (#774).
     const rateLimit = classifyRateLimitError(error);
     if (rateLimit) return rateLimited(input, deps, rateLimit, 'fetch_evidence');
-    return indeterminate(input, deps, false, `evidence_error:${errorMessage(error)}`);
+    // A raw 304 is a cache read that reached Octokit, not a judgment. Defer
+    // with the transport backoff. Any other unrecognized error stays
+    // INDETERMINATE so a real permission fault cannot defer forever.
+    if (thrownHttpStatus(error) === 304) {
+      return transportError(input, deps, false, 'github_not_modified');
+    }
+    return indeterminate(input, deps, false, `evidence_error:${safeEvidenceLabel(error)}`);
   }
 
   // BOUNDED DEFERRAL, ESCALATING (#775). The required-contexts lookup has now

@@ -98,10 +98,11 @@ export function createGitHubConditionalFetch(fetchImpl: typeof fetch): typeof fe
       .update(JSON.stringify([url.href, Array.from(headers.entries()).sort()]))
       .digest('hex');
     const saved = pages.get(key);
+    const sentOwnValidator = Boolean(saved);
     if (saved) headers.set('if-none-match', saved.etag);
-    const response = await fetchImpl(input, { ...init, headers });
-    const etag = response.headers.get('etag');
-    const sameOrigin = !response.url || new URL(response.url).origin === url.origin;
+    let response = await fetchImpl(input, { ...init, headers });
+    let etag = response.headers.get('etag');
+    let sameOrigin = !response.url || new URL(response.url).origin === url.origin;
     if (response.status === 304 && sameOrigin && saved && (!etag || etag === saved.etag)) {
       // Take quota headers from this request only. Keep representation
       // metadata (especially Link) when the 304 does not repeat it.
@@ -117,6 +118,16 @@ export function createGitHubConditionalFetch(fetchImpl: typeof fetch): typeof fe
     }
 
     if (pages.get(key) === saved) remove(key);
+    // An unmatched 304 is retried once only when the wrapper sent
+    // if-none-match from a saved page, such as for an etag mismatch or
+    // another origin. A 304 sent without a wrapper validator and a second
+    // 304 are returned as received. Do not loop.
+    if (response.status === 304 && sentOwnValidator) {
+      headers.delete('if-none-match');
+      response = await fetchImpl(input, { ...init, headers });
+      etag = response.headers.get('etag');
+      sameOrigin = !response.url || new URL(response.url).origin === url.origin;
+    }
     if (
       response.status !== 200 ||
       !sameOrigin ||

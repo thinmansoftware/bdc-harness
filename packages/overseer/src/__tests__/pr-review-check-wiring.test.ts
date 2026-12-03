@@ -215,6 +215,100 @@ describe('the recovered summary drives the authorization decision', () => {
     expect(verdictAuthorizesRecheck(asVerdict(codeCaused.body))).toBe(false);
   });
 
+  test('a posted no-findings COMMENT enqueues; a failed COMMENT submission does not', async () => {
+    const summary =
+      'The independent review could not reach a determinate verdict. No approval was issued. Reason code: evidence_error.\nMissing evidence: check_runs.';
+    const posted = await persistedResultBody({
+      approved: false,
+      summary,
+      reviewedHeadSha: HEAD,
+      reasonCode: 'evidence_error:check_runs',
+    });
+    const failed = await persistedResultBody(
+      {
+        approved: false,
+        summary,
+        reviewedHeadSha: HEAD,
+        reasonCode: 'evidence_error:check_runs',
+      },
+      {
+        submitReview: async () => ({ submitted: false, message: 'github_review_unprocessable' }),
+      }
+    );
+    const historical = await persistedResultBody({
+      approved: false,
+      summary:
+        'The independent review could not reach a determinate verdict. No approval was issued. Reason code: model_timeout.',
+      reviewedHeadSha: HEAD,
+      reasonCode: 'model_timeout',
+    });
+
+    expect(posted.outcome.disposition).toBe('review_incomplete');
+    expect(historical.outcome.disposition).toBe('changes_requested');
+    expect(failed.outcome.disposition).toBe('submission_failed');
+    expect(failed.outcome.summary).toBeUndefined();
+
+    const asVerdict = (body: string, disposition: string): StandingVerdict => ({
+      headSha: HEAD,
+      disposition,
+      summary: extractReviewSummary(body),
+    });
+    expect(verdictAuthorizesRecheck(asVerdict(posted.body, posted.outcome.disposition))).toBe(true);
+    expect(
+      verdictAuthorizesRecheck(asVerdict(historical.body, historical.outcome.disposition))
+    ).toBe(true);
+    expect(verdictAuthorizesRecheck(asVerdict(failed.body, failed.outcome.disposition))).toBe(
+      false
+    );
+
+    const payload = JSON.stringify({
+      action: 'completed',
+      check_run: {
+        id: 6174899682,
+        name: 'Test',
+        status: 'completed',
+        conclusion: 'success',
+        head_sha: HEAD,
+        pull_requests: [{ number: PR_NUMBER, head: { sha: HEAD } }],
+      },
+      repository: { name: REPO, owner: { login: OWNER } },
+    });
+    const signature = `sha256=${createHmac('sha256', SECRET).update(payload).digest('hex')}`;
+    const ingest = async (verdict: StandingVerdict) => {
+      const queued: string[] = [];
+      const deps: RecheckIngestDeps = {
+        webhookSecret: SECRET,
+        async readStandingVerdict() {
+          return verdict;
+        },
+        async enqueueRecheckWork(input) {
+          queued.push(input.idempotencyKey);
+          return { messageId: 'msg-recheck', alreadyExisted: false };
+        },
+        async recordReceipt() {},
+      };
+      const result = await ingestCheckCompletionEvent(
+        { rawBody: payload, signature, eventType: 'check_run', deliveryId: 'delivery-nf' },
+        deps
+      );
+      return { result, queued };
+    };
+
+    const postedIngest = await ingest(asVerdict(posted.body, posted.outcome.disposition));
+    expect(postedIngest.result.disposition).toBe('queued');
+    expect(postedIngest.queued).toHaveLength(1);
+
+    const historicalIngest = await ingest(
+      asVerdict(historical.body, historical.outcome.disposition)
+    );
+    expect(historicalIngest.result.disposition).toBe('queued');
+    expect(historicalIngest.queued).toHaveLength(1);
+
+    const failedIngest = await ingest(asVerdict(failed.body, failed.outcome.disposition));
+    expect(failedIngest.result.disposition).toBe('ignored_no_authorizing_verdict');
+    expect(failedIngest.queued).toHaveLength(0);
+  });
+
   test('a MIXED check-and-code changes_requested does not authorize', async () => {
     const mixed = await persistedResultBody({
       approved: false,

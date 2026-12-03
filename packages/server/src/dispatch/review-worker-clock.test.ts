@@ -74,8 +74,9 @@ const REAL_LEASE_STORE: ReviewSpoolLeaseStore = {
 };
 import type { DispatchMessage, SeqCursorMessage } from '@archon/core/db/dispatch';
 import type { ReviewRouteConfig } from '@archon/overseer/pr-review-wiring';
-import type { SubmitDeps, SubmitOutcome } from '@archon/overseer/pr-review-submit';
+import type { SubmitDeps, SubmitOutcome, ReviewerVerdict } from '@archon/overseer/pr-review-submit';
 import { runAndSubmitReview } from '@archon/overseer/pr-review-submit';
+import { evaluatePullRequest, type PrReviewResult } from '@archon/overseer/pr-review-evaluator';
 import type { createRealOctokitClient } from '@archon/overseer/adapters/github-real-deps';
 import {
   acquireReviewSpoolLeaseHandle,
@@ -448,6 +449,101 @@ describe('review worker clock', () => {
       defer_until: string;
     };
     expect(new Date(deferArg.defer_until).getTime()).toBeGreaterThan(before);
+    expect(deps.postResult).not.toHaveBeenCalled();
+  });
+
+  function deferralFromEvaluation(result: PrReviewResult): ReviewerVerdict {
+    if (result.verdict === 'CHECKS_PENDING') {
+      return {
+        approved: false,
+        summary: '',
+        reviewedHeadSha: result.reviewed_head_sha,
+        checksPending: true,
+        ...(result.pendingChecks ? { pendingChecks: result.pendingChecks } : {}),
+      };
+    }
+    if (result.verdict === 'TRANSPORT_ERROR') {
+      return {
+        approved: false,
+        summary: '',
+        reviewedHeadSha: result.reviewed_head_sha,
+        transportError: true,
+        ...(typeof result.retry_after_ms === 'number'
+          ? { retryAfterMs: result.retry_after_ms }
+          : {}),
+      };
+    }
+    throw new Error(`unexpected evaluator verdict ${result.verdict}:${result.error ?? ''}`);
+  }
+
+  test.each([
+    ['checks still in progress', 'pending-deadline'],
+    ['evidence read throws 304', 'not-modified-deadline'],
+  ] as const)('defers and does not post when %s at the deadline', async (kind, id) => {
+    const headSha = '6fa1a62e535db9250b0afa2202bb93532fcecafe';
+    let submitted = 0;
+    const deps = fakeDeps([
+      {
+        ...message(id, headSha),
+        created_at: new Date().toISOString(),
+        not_before: new Date(Date.now() - 60_000).toISOString(),
+      },
+    ]);
+    deps.runAndSubmitReview = runAndSubmitReview;
+    deps.createSubmitDeps = () => ({
+      reviewerIdentity: CONFIG.reviewerIdentity,
+      runReviewer: async work => {
+        const result = await evaluatePullRequest(
+          {
+            owner: work.owner,
+            repo: work.repo,
+            pr_number: work.prNumber,
+            head_sha: work.headSha,
+          },
+          {
+            reviewer: { provider: 'test-provider', model: 'review-model' },
+            fetchEvidence: async () => {
+              if (kind === 'evidence read throws 304') {
+                const error = new Error('Not Modified');
+                error.name = 'HttpError';
+                throw Object.assign(error, { status: 304 });
+              }
+              return {
+                diff: '+ pending',
+                checks: [
+                  { name: 'Test', status: 'in_progress', conclusion: null },
+                  { name: 'Test Web', status: 'in_progress', conclusion: null },
+                ],
+              };
+            },
+            fetchAcceptanceCriteria: async () => null,
+            invokeModel: async () => {
+              throw new Error('model must not run');
+            },
+          }
+        );
+        return deferralFromEvaluation(result);
+      },
+      submitReview: async () => {
+        submitted += 1;
+        return { submitted: true };
+      },
+      currentHeadSha: async () => headSha,
+      isDraft: async () => false,
+      recordReceipt: async () => undefined,
+    });
+
+    const before = Date.now();
+    await tickReviewWorkerClock(CONFIG, deps);
+
+    expect(deps.deferMessage).toHaveBeenCalledTimes(1);
+    const deferArg = (deps.deferMessage as ReturnType<typeof mock>).mock.calls[0]?.[0] as {
+      id: string;
+      defer_until: string;
+    };
+    expect(deferArg.id).toBe(id);
+    expect(new Date(deferArg.defer_until).getTime()).toBeGreaterThan(before);
+    expect(submitted).toBe(0);
     expect(deps.postResult).not.toHaveBeenCalled();
   });
 

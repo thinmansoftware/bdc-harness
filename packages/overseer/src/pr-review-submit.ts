@@ -25,6 +25,7 @@ import { readFile } from 'node:fs/promises';
 import { createLogger } from '@archon/paths';
 import { hasDistinctMergeIdentity } from './adapters/github-real-deps';
 import { classifyRateLimitError } from './github-rate-limit';
+import { evidenceErrorLabel } from './pr-review-evaluator';
 import { resolveMergeManagerMode } from './merge-manager';
 import type { IndependentReviewFinding } from './independent-review-evidence.ts';
 import {
@@ -636,6 +637,47 @@ export async function runAndSubmitReview(
       reason: submitted
         ? 'required_contexts_unavailable_blocked'
         : `required_contexts_unavailable_blocked:comment_failed:${submitMessage ?? 'unknown'}`,
+      event: 'COMMENT',
+      ...summaryField(verdict),
+    });
+  }
+
+  // evidence_error is a COMMENT that names the missing evidence. It never
+  // approves and it is not handed back as a code rejection. Other
+  // INDETERMINATE codes continue through REQUEST_CHANGES below.
+  const missingEvidence = evidenceErrorLabel(verdict.reasonCode);
+  if (missingEvidence) {
+    let submitted = false;
+    let submitMessage: string | undefined;
+    try {
+      const result = await deps.submitReview({
+        owner: work.owner,
+        repo: work.repo,
+        number: work.prNumber,
+        event: 'COMMENT',
+        body: buildReviewBody(work, verdict),
+        commitId: work.headSha,
+      });
+      submitted = result.submitted;
+      submitMessage = result.message;
+    } catch (error) {
+      submitMessage = errorCode(error);
+    }
+    const reason = `indeterminate:evidence_error:${missingEvidence}`;
+    // A COMMENT that never landed is a submission failure. Keeping
+    // review_incomplete plus the no-findings summary would authorize a
+    // same-head recheck for a review that was not posted. The posted form
+    // keeps both; the failed form keeps neither.
+    if (!submitted) {
+      return finish(deps, work, work.headSha, {
+        disposition: 'submission_failed',
+        reason: `${reason}:comment_failed:${submitMessage ?? 'unknown'}`,
+        event: 'COMMENT',
+      });
+    }
+    return finish(deps, work, work.headSha, {
+      disposition: 'review_incomplete',
+      reason,
       event: 'COMMENT',
       ...summaryField(verdict),
     });

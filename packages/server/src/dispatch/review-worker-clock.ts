@@ -676,17 +676,18 @@ export async function tickReviewWorkerClock(
         // ran -- the bug this fixes. The backoff comes from the evaluator so a
         // persistent spawn failure cannot spin the worker every tick.
         if (outcome.disposition === 'transport_error') {
+          const deferUntil = new Date(
+            Date.now() + (outcome.retryAfterMs ?? CHECKS_PENDING_BACKOFF_MS)
+          ).toISOString();
           log.warn(
-            { messageId: claimed.id, reason: outcome.reason },
+            { messageId: claimed.id, reason: outcome.reason, defer_until: deferUntil },
             'overseer_review_transport_error_deferred'
           );
-          await deps.releaseMessage({
+          await deps.deferMessage({
             id: claimed.id,
             worker_id: REVIEW_WORKER_ID,
             fencing_token: claimed.fencing_token,
-            not_before: new Date(
-              Date.now() + (outcome.retryAfterMs ?? CHECKS_PENDING_BACKOFF_MS)
-            ).toISOString(),
+            defer_until: deferUntil,
           });
           continue;
         }

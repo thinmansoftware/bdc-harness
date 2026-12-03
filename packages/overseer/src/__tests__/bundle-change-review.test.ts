@@ -974,7 +974,7 @@ describe('WO-HARNESS-BUNDLE-REVIEW-01 actual bundle record review', () => {
       })
     );
     expect(movedResult.verdict).toBe('INDETERMINATE');
-    expect(movedResult.error).toBe('evidence_error:pr_review_head_moved');
+    expect(movedResult.error).toBe('evidence_error:pull_request');
     expect(movedCalls).toBe(0);
     expect(moved.reads).toEqual([]);
 
