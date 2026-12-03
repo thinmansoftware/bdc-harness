@@ -135,7 +135,7 @@ export function makeDeps(
     transitionPendingFireAction: async (
       id: string,
       expectedJson: string,
-      outcome: 'pending' | 'sent' | 'expired',
+      outcome: 'pending' | 'sent' | 'expired' | 'deferred',
       proposalJson: string
     ) => {
       const row = world.journal.find(row => row.id === id);

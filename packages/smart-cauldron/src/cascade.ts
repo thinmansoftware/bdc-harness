@@ -30,6 +30,7 @@ import { loadRuleset, pickEntryTier } from './conductor.js';
 import { resolveWoSignals } from './wo-signals.js';
 import {
   admitClaudeTier,
+  CLAUDE_SEAT_CUTOFF_FALLBACK_PERCENT,
   chooseHeadroomEntry,
   formatRungSeatSkip,
   resolveEntryThreshold,
@@ -489,6 +490,8 @@ export interface RunCascadeOptions {
    * the run is still running or paused. A throwing callback never affects the
    * cascade.
    */
+  /** Recovery has one admitted successor. The caller owns subsequent evidence checks. */
+  admitOnly?: boolean;
   onRunDiscovered?: (runId: string, cascadeId: string, tierName: string) => void;
   /**
    * Passed through to the poller: a normally-terminal status that is a
@@ -800,6 +803,10 @@ export async function runCascade(opts: RunCascadeOptions): Promise<CascadeRunRec
       seatCutoffPercent = null;
     }
   }
+  // The Claude seat uses the live operator cutoff, or 95 when it cannot be read
+  // (WO-HARNESS-CLAUDE-LANE-REOPEN-95-01); the entry threshold above stays for the other seats.
+  const claudeCutoffPercent = (): number =>
+    seatCutoffPercent ?? CLAUDE_SEAT_CUTOFF_FALLBACK_PERCENT;
   let entrySelection: EntrySelection = chooseHeadroomEntry({
     picked: entryTierName,
     tiers,
@@ -812,11 +819,14 @@ export async function runCascade(opts: RunCascadeOptions): Promise<CascadeRunRec
   entryTierName = entrySelection.entry;
 
   if (entryTierName === 'claude') {
-    const admission = admitClaudeTier({ usage: seatUsage, thresholdPercent });
+    const admission = admitClaudeTier({
+      usage: seatUsage,
+      thresholdPercent: claudeCutoffPercent(),
+    });
     if (!admission.admitted && entryOverride === 'claude') {
       throw new Error(
         `[smart-cauldron/cascade] Refused Claude entry tier "claude": ${admission.reason}. ` +
-          'The Claude seat must be measured below the entry headroom threshold.'
+          'The Claude seat is measured at or over its cutoff (the live operator cutoff, or 95).'
       );
     }
     if (!admission.admitted) {
@@ -866,7 +876,10 @@ export async function runCascade(opts: RunCascadeOptions): Promise<CascadeRunRec
         continue;
       }
       if (skipped.length > 0 && tier.name === 'claude') {
-        const claudeAdmission = admitClaudeTier({ usage: seatUsage, thresholdPercent });
+        const claudeAdmission = admitClaudeTier({
+          usage: seatUsage,
+          thresholdPercent: claudeCutoffPercent(),
+        });
         if (!claudeAdmission.admitted) {
           console.log(
             `[smart-cauldron] Skipping tier "claude" during entry: ${claudeAdmission.reason}`
@@ -1162,7 +1175,10 @@ export async function runCascade(opts: RunCascadeOptions): Promise<CascadeRunRec
           continue;
         }
         if (candidate.name === 'claude') {
-          const admission = admitClaudeTier({ usage: seatUsage, thresholdPercent });
+          const admission = admitClaudeTier({
+            usage: seatUsage,
+            thresholdPercent: claudeCutoffPercent(),
+          });
           console.log(
             `[smart-cauldron] Claude tier decision during ${context}: ${admission.reason}`
           );
@@ -1604,6 +1620,17 @@ export async function runCascade(opts: RunCascadeOptions): Promise<CascadeRunRec
         } catch {
           // Observation hook only; never alters the climb.
         }
+      }
+
+      if (opts.admitOnly) {
+        if (!fireResult.ok) {
+          attempt.outcome = 'infra-error';
+          attempt.infraErrorReason = fireResult.infraError;
+          attempt.completedAt = new Date().toISOString();
+          status = 'infra-alert';
+        }
+        await checkpoint();
+        break;
       }
 
       // Infra error: alert + stop (do NOT count as "too hard")

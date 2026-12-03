@@ -203,6 +203,12 @@ CREATE TABLE IF NOT EXISTS remote_agent_workflow_runs (
   archive_reason TEXT
 );
 
+CREATE TABLE IF NOT EXISTS wo_run_admissions (
+  wo_id TEXT PRIMARY KEY,
+  reservation_id TEXT NOT NULL,
+  expires_at_epoch BIGINT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_conversation
   ON remote_agent_workflow_runs(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_status
@@ -924,6 +930,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_t3_command_admissions_wo_fire_lock
 CREATE TABLE IF NOT EXISTS cascade_wo_claims (
   wo_id TEXT NOT NULL,
   project TEXT NOT NULL,
+  target_repo TEXT,
+  target_branch TEXT,
   cascade_id TEXT NOT NULL,
   holder TEXT NOT NULL,
   state TEXT NOT NULL CHECK (state IN ('active', 'released')),

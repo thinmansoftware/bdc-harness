@@ -17,7 +17,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, delimiter, join } from 'path';
 import { parseWorkflow } from './loader';
@@ -866,6 +866,55 @@ describe('Review diff-base resolution from declared Base branch', () => {
   });
 });
 
+describe('Codex implement declared-base handoff', () => {
+  const lane = 'bdc-feature-development-codex.yaml';
+  const { workflow, error } = parseWorkflow(readFileSync(join(DEFAULTS_DIR, lane), 'utf8'), lane);
+  if (!workflow) throw new Error(error?.error ?? 'Unable to load the Codex lane');
+
+  const implement = workflow.nodes.find(node => node.id === 'implement');
+  const resolver = workflow.nodes.find(node => node.id === 'resolve-review-base');
+  if (!implement?.loop || !resolver?.bash)
+    throw new Error('Codex lane is missing the base handoff');
+  const implementPrompt = implement.loop.prompt;
+  const resolveScript = resolver.bash;
+
+  it('waits for the authoritative review-base resolver', () => {
+    expect(implement.depends_on).toContain('resolve-review-base');
+  });
+
+  it.each([
+    { branch: 'ce-staging', existsOnOrigin: true, base: 'ce-staging', source: 'declared' },
+    { branch: 'ce-staging', existsOnOrigin: false, base: 'staging', source: 'env-default' },
+  ])('renders the $source review-base report into the actual implement loop', fixture => {
+    if (fixture.existsOnOrigin) {
+      git(['push', 'origin', `HEAD:refs/heads/${fixture.branch}`], worktreeDir);
+    }
+    const artifacts = mkdtempSync(join(tmpdir(), 'bdc-review-base-'));
+    try {
+      mkdirSync(join(artifacts, 'authority'));
+      writeFileSync(
+        join(artifacts, 'authority', 'work-order.md'),
+        `Base branch: ${fixture.branch}\n`
+      );
+      const result = bash(resolveScript, worktreeDir, {
+        ARTIFACTS_DIR: artifacts.replace(/\\/g, '/'),
+        BASE_BRANCH: 'staging',
+      });
+      expect(result.exitCode).toBe(0);
+      const report = `REVIEW_BASE=${fixture.base}\nREVIEW_BASE_SOURCE=${fixture.source}`;
+      expect(result.stdout.replace(/\r\n/g, '\n').trim()).toBe(report);
+
+      const outputs = new Map<string, NodeOutput>([
+        ['resolve-review-base', { state: 'completed', output: report }],
+      ]);
+      const prompt = substituteNodeOutputRefs(implementPrompt, outputs);
+      expect(prompt).toContain(report);
+    } finally {
+      rmSync(artifacts, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('Lane consistency: all feature-development lanes share review-base wiring', () => {
   it('feeds open-pr-if-needed from the byte-identical decide-push-target handoff file', () => {
     for (const lane of FEATURE_DEV_LANES) {
@@ -888,9 +937,24 @@ describe('Lane consistency: all feature-development lanes share review-base wiri
       const yaml = readFileSync(lane, 'utf8').replace(/\r\n/g, '\n');
       expect(yaml).toContain('  - id: resolve-review-base\n');
       expect(yaml).toContain('depends_on: [war-council-validator, resolve-review-base]');
-      expect(yaml).toContain(
-        'depends_on: [diff-review, classify-diff-review, resolve-review-base, implement-block-gate, repair-gate]'
-      );
+      if (basename(lane) === 'bdc-feature-development.yaml') {
+        const { workflow, error } = parseWorkflow(yaml, basename(lane));
+        if (!workflow) throw new Error(error?.error ?? 'Unable to load the default lane');
+        const node = (id: string) => workflow.nodes.find(candidate => candidate.id === id);
+        expect(node('diff-review')?.depends_on).toContain('capture-diff');
+        expect(node('classify-diff-review')?.depends_on).toContain('diff-review');
+        expect(node('repair-round-1')?.depends_on).toContain('classify-diff-review');
+        expect(node('repair-round-1')?.when).toContain(
+          "$repair-gate.output.REPAIR_GATE_ALLOW == 'yes'"
+        );
+        expect(node('repair-round-1')?.when).toContain(
+          "$assert-implement-produced-work.output != 'BUILD_OUTCOME=RETURNED_TO_AUTHOR'"
+        );
+      } else {
+        expect(yaml).toContain(
+          'depends_on: [diff-review, classify-diff-review, resolve-review-base, implement-block-gate, repair-gate]'
+        );
+      }
       expect(yaml).toContain('depends_on: [checkpoint-diff-repair, resolve-review-base]');
       expect(yaml).not.toContain('BASE_REF="origin/${BASE_BRANCH:-main}"');
       expect(yaml).toContain('base_branch_override');
@@ -1409,7 +1473,12 @@ describe('Spec-authorized repair onto wo and Cauldron task branches', () => {
       expect(yaml, label).toContain('CHECKOUT_OUTPUT=$checkout-repair-target.output');
       const repairAssign = block.indexOf('UNIQUE_BRANCH="$REPAIR_TARGET_BRANCH"');
       const ordinaryAssign = block.indexOf(ORDINARY_BRANCH_PATTERN);
-      const threadAssign = block.indexOf('UNIQUE_BRANCH="${BRANCH}-thread-${THREAD_ID}"');
+      // WO-HARNESS-JUNE-SHAPE-LANE-REBUILD-01: the rebuilt lane's new run branch ends -run-<12 hex>.
+      const threadAssign = block.indexOf(
+        label === 'bdc-feature-development.yaml'
+          ? 'UNIQUE_BRANCH="${BRANCH}-thread-${THREAD_ID}-run-${RUN_MARKER:-}"'
+          : 'UNIQUE_BRANCH="${BRANCH}-thread-${THREAD_ID}"'
+      );
       expect(repairAssign, label).toBeGreaterThanOrEqual(0);
       expect(ordinaryAssign, label).toBeGreaterThan(repairAssign);
       expect(threadAssign, label).toBeGreaterThan(ordinaryAssign);

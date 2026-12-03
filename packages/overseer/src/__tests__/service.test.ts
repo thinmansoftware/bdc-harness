@@ -1208,6 +1208,7 @@ describe('service', () => {
         setTestEnv('OVERSEER_JUDGE_FIRST', '1');
         const mergeCoordinator = mock(async () => undefined);
         const bridgeRun = mock(async () => undefined);
+        const reconcilePromotionComments = mock(async () => {});
         await runOverseerService({
           once: true,
           enabled: true,
@@ -1216,6 +1217,7 @@ describe('service', () => {
           mergeCoordinator,
           mergeBridgeEnabled: true,
           mergeBridgeRun: bridgeRun,
+          reconcilePromotionComments,
           deps: {
             listRunsForWatch: listRunsForOverseerWatch,
             listRunEvents: async () => [],
@@ -1229,6 +1231,7 @@ describe('service', () => {
           },
         });
         expect(bridgeRun).toHaveBeenCalledTimes(2);
+        expect(reconcilePromotionComments).toHaveBeenCalledTimes(1);
         expect(mergeCoordinator).not.toHaveBeenCalled();
         expect(judgeSpy).not.toHaveBeenCalled();
         expect(spawnSpy).not.toHaveBeenCalled();
