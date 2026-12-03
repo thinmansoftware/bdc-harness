@@ -98,6 +98,7 @@ export function createGitHubConditionalFetch(fetchImpl: typeof fetch): typeof fe
       .update(JSON.stringify([url.href, Array.from(headers.entries()).sort()]))
       .digest('hex');
     const saved = pages.get(key);
+    const sentOwnValidator = Boolean(saved);
     if (saved) headers.set('if-none-match', saved.etag);
     let response = await fetchImpl(input, { ...init, headers });
     let etag = response.headers.get('etag');
@@ -117,12 +118,11 @@ export function createGitHubConditionalFetch(fetchImpl: typeof fetch): typeof fe
     }
 
     if (pages.get(key) === saved) remove(key);
-    // An unmatched 304 is not a cache hit. Callers that sent their own
-    // validator returned above. Drop any saved page and re-issue this GET
-    // once without if-none-match. Every unmatched 304 is retried, including
-    // a bare 304 that has no saved page and no etag. A second 304 is
-    // returned as-is; do not loop.
-    if (response.status === 304) {
+    // An unmatched 304 is retried once only when the wrapper sent
+    // if-none-match from a saved page, such as for an etag mismatch or
+    // another origin. A 304 sent without a wrapper validator and a second
+    // 304 are returned as received. Do not loop.
+    if (response.status === 304 && sentOwnValidator) {
       headers.delete('if-none-match');
       response = await fetchImpl(input, { ...init, headers });
       etag = response.headers.get('etag');

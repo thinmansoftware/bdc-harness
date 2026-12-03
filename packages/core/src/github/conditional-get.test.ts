@@ -68,33 +68,26 @@ describe('conditional fetch never returns an unvalidated 304', () => {
     expect(seen[2]?.ifNoneMatch).toBeNull();
   });
 
-  test('a 304 with no saved page is retried once without if-none-match', async () => {
-    const { fetchImpl, seen } = scriptedFetch([notModified('W/"b"'), jsonPage(BODY_B, 'W/"b"')]);
+  test('a 304 with no saved page is returned as received with no retry', async () => {
+    const { fetchImpl, seen } = scriptedFetch([notModified('W/"b"')]);
     const wrapped = createGitHubConditionalFetch(fetchImpl);
 
     const result = await wrapped(CHECK_RUNS_URL, AUTH);
 
-    expect(result.status).toBe(200);
-    expect(await result.json()).toEqual(BODY_B);
-    expect(seen).toHaveLength(2);
+    expect(result.status).toBe(304);
+    expect(seen).toHaveLength(1);
     expect(seen[0]?.ifNoneMatch).toBeNull();
-    expect(seen[1]?.ifNoneMatch).toBeNull();
   });
 
-  test('a bare 304 with no etag and no saved page is retried once', async () => {
-    const { fetchImpl, seen } = scriptedFetch([
-      new Response(null, { status: 304 }),
-      jsonPage(BODY_B, 'W/"b"'),
-    ]);
+  test('a bare 304 with no etag and no saved page is returned as received with no retry', async () => {
+    const { fetchImpl, seen } = scriptedFetch([new Response(null, { status: 304 })]);
     const wrapped = createGitHubConditionalFetch(fetchImpl);
 
     const result = await wrapped(CHECK_RUNS_URL, AUTH);
 
-    expect(result.status).toBe(200);
-    expect(await result.json()).toEqual(BODY_B);
-    expect(seen).toHaveLength(2);
+    expect(result.status).toBe(304);
+    expect(seen).toHaveLength(1);
     expect(seen[0]?.ifNoneMatch).toBeNull();
-    expect(seen[1]?.ifNoneMatch).toBeNull();
   });
 
   test('a cross-origin 304 is retried once without if-none-match', async () => {
