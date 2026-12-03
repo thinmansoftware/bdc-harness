@@ -9,7 +9,11 @@
 import { describe, expect, test } from 'bun:test';
 import { buildIndeterminateSummary } from '../pr-review-wiring.ts';
 import { evaluatePullRequest } from '../pr-review-evaluator.ts';
-import { runAndSubmitReview } from '../pr-review-submit.ts';
+import {
+  runAndSubmitReview,
+  type ReviewExecutionContext,
+  type ReviewExecutionProof,
+} from '../pr-review-submit.ts';
 
 test('#6357 oversize summary names the cap and bytes without arbitrary error detail', () => {
   const summary = buildIndeterminateSummary('prompt_too_large:bytes=1048577:cap=1048576');
@@ -439,6 +443,111 @@ describe('createRealSubmitDeps -- evaluator binding', () => {
     expect(observedReviewer).not.toEqual(
       expect.objectContaining({ provider: deps.reviewerIdentity })
     );
+  });
+
+  test('evidence_error posts a COMMENT naming the missing evidence, and model_timeout stays REQUEST_CHANGES', async () => {
+    const submitted: { event?: string; body?: string }[] = [];
+    const evidenceDeps = createRealSubmitDeps('review-app[bot]', {
+      octokit: submitOctokit(),
+      recordApprovalVerdict: async () => {},
+      evaluate: async () =>
+        reviewResult({ verdict: 'INDETERMINATE', error: 'evidence_error:check_runs' }),
+    });
+    const evidence = await runAndSubmitReview(work, {
+      ...evidenceDeps,
+      isDraft: async () => false,
+      currentHeadSha: async () => HEAD,
+      submitReview: async submission => {
+        submitted.push(submission);
+        return { submitted: true };
+      },
+    });
+    expect(submitted).toHaveLength(1);
+    expect(submitted[0]?.event).toBe('COMMENT');
+    expect(submitted[0]?.body).toContain('Reason code: evidence_error.');
+    expect(submitted[0]?.body).toContain('Missing evidence: check_runs.');
+    expect(evidence.disposition).toBe('review_incomplete');
+    expect(evidence.reason).toBe('indeterminate:evidence_error:check_runs');
+
+    const timeoutSubmitted: { event?: string }[] = [];
+    const timeoutDeps = createRealSubmitDeps('review-app[bot]', {
+      octokit: submitOctokit(),
+      recordApprovalVerdict: async () => {},
+      evaluate: async () =>
+        reviewResult({ verdict: 'INDETERMINATE', error: 'model_timeout:codex' }),
+    });
+    const timeout = await runAndSubmitReview(work, {
+      ...timeoutDeps,
+      isDraft: async () => false,
+      currentHeadSha: async () => HEAD,
+      submitReview: async submission => {
+        timeoutSubmitted.push(submission);
+        return { submitted: true };
+      },
+    });
+    expect(timeoutSubmitted[0]?.event).toBe('REQUEST_CHANGES');
+    expect(timeout.disposition).toBe('changes_requested');
+    expect(timeout.reason).toBe('indeterminate:model_timeout');
+  });
+
+  test('a not-modified transport error defers even with an execution context, and another transport error stays incomplete', async () => {
+    const executionContext: ReviewExecutionContext = {
+      requestId: 'req-1',
+      workerId: 'worker-1',
+      fencingToken: 1,
+      owner: 'thinmansoftware',
+      repo: 'bdc-harness',
+      prNumber: 42,
+      headSha: HEAD,
+      checkoutPath: '/tmp/overseer-evidence-error-missing-checkout',
+      reviewerIdentity: 'review-app[bot]',
+      rung: 'review-model',
+      checkPlanStatus: 'absent',
+      checkPlan: [],
+    };
+    const executionProof: ReviewExecutionProof = {
+      requestId: 'req-1',
+      headSha: HEAD,
+      treeSha: 'c'.repeat(40),
+      cwd: executionContext.checkoutPath,
+      nativePolicy: 'codex_bubblewrap',
+      nativeVersion: 'test',
+      runtimeUid: 1,
+      inspectionObserved: true,
+      check_plan: 'absent',
+      checks: [],
+      startedAt: '2026-12-03T00:00:00.000Z',
+      endedAt: '2026-12-03T00:00:01.000Z',
+    };
+    const deferred = await createRealSubmitDeps('review-app[bot]', {
+      octokit: submitOctokit(),
+      recordApprovalVerdict: async () => {},
+      observeExecution: async () => executionProof,
+      evaluate: async () =>
+        reviewResult({
+          verdict: 'TRANSPORT_ERROR',
+          error: 'github_not_modified',
+          retry_after_ms: 60_000,
+        }),
+    }).runReviewer({ ...work, executionContext });
+    expect(deferred.transportError).toBe(true);
+    expect(deferred.summary).toBe('');
+    expect(deferred.retryAfterMs).toBe(60_000);
+    expect(deferred.reasonCode).toBe('github_not_modified');
+
+    const other = await createRealSubmitDeps('review-app[bot]', {
+      octokit: submitOctokit(),
+      recordApprovalVerdict: async () => {},
+      observeExecution: async () => executionProof,
+      evaluate: async () =>
+        reviewResult({
+          verdict: 'TRANSPORT_ERROR',
+          error: 'spawn_failed',
+          retry_after_ms: 60_000,
+        }),
+    }).runReviewer({ ...work, executionContext });
+    expect(other.transportError).toBeUndefined();
+    expect(other.summary).toBe('Native sandbox inspection or declared checks did not complete.');
   });
 });
 

@@ -750,6 +750,67 @@ describe('verdictAuthorizesRecheck', () => {
   test('a check-only rejection still authorizes', () => {
     expect(verdictAuthorizesRecheck(CHECK_CAUSED_VERDICT)).toBe(true);
   });
+
+  test('a no-findings INDETERMINATE authorizes, and code or other incomplete reasons do not', () => {
+    const sentence =
+      'The independent review could not reach a determinate verdict. No approval was issued.';
+    expect(
+      verdictAuthorizesRecheck({
+        headSha: HEAD,
+        disposition: 'changes_requested',
+        summary: `${sentence} Reason code: evidence_error.`,
+      })
+    ).toBe(true);
+    expect(
+      verdictAuthorizesRecheck({
+        headSha: HEAD,
+        disposition: 'changes_requested',
+        summary: `${sentence} Reason code: model_timeout.`,
+      })
+    ).toBe(true);
+    expect(
+      verdictAuthorizesRecheck({
+        headSha: HEAD,
+        disposition: 'review_incomplete',
+        summary: `${sentence} Reason code: evidence_error.\nMissing evidence: check_runs.`,
+      })
+    ).toBe(true);
+    expect(
+      verdictAuthorizesRecheck({
+        headSha: HEAD,
+        disposition: 'changes_requested',
+        summary: '[major] src/app.ts: null dereference',
+      })
+    ).toBe(false);
+    expect(
+      verdictAuthorizesRecheck({
+        headSha: HEAD,
+        disposition: 'review_incomplete',
+        summary: 'Review incomplete: review_body_credential_leak. No approval was recorded.',
+      })
+    ).toBe(false);
+    expect(
+      verdictAuthorizesRecheck({
+        headSha: HEAD,
+        disposition: 'approved',
+        summary: `${sentence} Reason code: evidence_error.`,
+      })
+    ).toBe(false);
+    expect(
+      verdictAuthorizesRecheck({
+        headSha: HEAD,
+        disposition: 'changes_requested',
+        summary: MIXED_FINDINGS_SUMMARY,
+      })
+    ).toBe(false);
+    expect(
+      verdictAuthorizesRecheck({
+        headSha: HEAD,
+        disposition: 'submission_failed',
+        summary: `${sentence} Reason code: evidence_error.`,
+      })
+    ).toBe(false);
+  });
 });
 
 describe('summaryNamesACheck', () => {

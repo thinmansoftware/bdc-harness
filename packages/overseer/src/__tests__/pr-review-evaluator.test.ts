@@ -31,6 +31,7 @@ import {
   parseReviewVerdict,
   partitionChecksByRequired,
   runReviewModelProcess,
+  TRANSPORT_ERROR_RETRY_MS,
   DEFAULT_CURSOR_JUDGE_MODEL,
   type PrReviewDeps,
   type PrReviewInput,
@@ -1305,5 +1306,136 @@ describe('Phase A sanitized termination production seams', () => {
     const first = await diagnosticFixture({});
     const second = await diagnosticFixture({});
     expect(first.requestId).not.toBe(second.requestId);
+  });
+});
+
+function notModifiedError(statusOn: 'status' | 'response' = 'status'): Error {
+  const error = new Error('Not Modified');
+  error.name = 'HttpError';
+  if (statusOn === 'status') return Object.assign(error, { status: 304 });
+  return Object.assign(error, { response: { status: 304 } });
+}
+
+describe('evidence read failures', () => {
+  test('a thrown 304 defers and a plain error stays INDETERMINATE', async () => {
+    const deferred = await evaluatePullRequest(
+      input,
+      deps({
+        fetchEvidence: async () => {
+          throw notModifiedError();
+        },
+      })
+    );
+    expect(deferred.verdict).toBe('TRANSPORT_ERROR');
+    expect(deferred.error).toBe('github_not_modified');
+    expect(deferred.retry_after_ms).toBe(TRANSPORT_ERROR_RETRY_MS);
+    expect(Number.isFinite(deferred.retry_after_ms)).toBe(true);
+
+    const unknown = await evaluatePullRequest(
+      input,
+      deps({
+        fetchEvidence: async () => {
+          throw new Error('boom');
+        },
+      })
+    );
+    expect(unknown.verdict).toBe('INDETERMINATE');
+    expect(unknown.error).toBe('evidence_error:unknown');
+    expect(unknown.error?.startsWith('evidence_error:')).toBe(true);
+  });
+
+  test('a 304 carried on response.status also defers', async () => {
+    const deferred = await evaluatePullRequest(
+      input,
+      deps({
+        fetchEvidence: async () => {
+          throw notModifiedError('response');
+        },
+      })
+    );
+    expect(deferred.verdict).toBe('TRANSPORT_ERROR');
+    expect(deferred.error).toBe('github_not_modified');
+  });
+
+  test('a check-runs 304 keeps its status and safe label, and evaluates as a deferral', async () => {
+    const blown = notModifiedError();
+    const octokit = {
+      pulls: {
+        get: async () => ({ data: { head: { sha: HEAD_A }, base: { sha: HEAD_B, ref: 'dev' } } }),
+      },
+      repos: {
+        compareCommits: async () => ({ data: { files: [{ filename: 'a.ts', patch: '+ ok' }] } }),
+        getBranch: async () => {
+          throw new Error('branch lookup must not be required');
+        },
+      },
+      checks: {
+        listForRef: async () => {
+          throw blown;
+        },
+      },
+    } as unknown as RealGitHubOctokitLike;
+
+    const thrown = await createRealFetchExactHeadPullRequestEvidence(
+      octokit,
+      undefined,
+      inMemoryAttemptCounterStore
+    )({
+      owner: input.owner,
+      repo: input.repo,
+      prNumber: input.pr_number,
+      headSha: input.head_sha,
+    }).then(
+      () => {
+        throw new Error('check run failure must reject');
+      },
+      (error: unknown) => error
+    );
+    expect(thrown).toBeInstanceOf(Error);
+    const failure = thrown as Error & { status?: number };
+    expect(failure.message).toBe('check_runs');
+    expect(failure.status).toBe(304);
+    expect(failure.message).not.toContain('Not Modified');
+
+    const result = await evaluatePullRequest(
+      input,
+      deps({
+        fetchEvidence: async () => {
+          throw failure;
+        },
+      })
+    );
+    expect(result.verdict).toBe('TRANSPORT_ERROR');
+    expect(result.error).toBe('github_not_modified');
+    expect(result.retry_after_ms).toBe(TRANSPORT_ERROR_RETRY_MS);
+  });
+
+  test('a generic compare failure is labeled diff and hides the API text', async () => {
+    const octokit = {
+      pulls: {
+        get: async () => ({ data: { head: { sha: HEAD_A }, base: { sha: HEAD_B, ref: 'dev' } } }),
+      },
+      repos: {
+        compareCommits: async () => {
+          throw new Error('GitHub exploded token=secret');
+        },
+      },
+      checks: {
+        listForRef: async () => ({ data: { check_runs: [] } }),
+      },
+    } as unknown as RealGitHubOctokitLike;
+
+    await expect(
+      createRealFetchExactHeadPullRequestEvidence(
+        octokit,
+        undefined,
+        inMemoryAttemptCounterStore
+      )({
+        owner: input.owner,
+        repo: input.repo,
+        prNumber: input.pr_number,
+        headSha: input.head_sha,
+      })
+    ).rejects.toThrow('diff');
   });
 });

@@ -858,7 +858,7 @@ export function extractCheckCompletion(
 /**
  * Does this standing verdict authorize an automatic re-review at the same head?
  *
- * TWO cases, both from the spec:
+ * THREE cases:
  *  - `checks_pending`: the reviewer explicitly deferred because CI was not
  *    terminal. A completion is exactly the event it was waiting for.
  *  - `changes_requested` BECAUSE OF A CHECK. A rejection grounded in a CODE
@@ -866,15 +866,38 @@ export function extractCheckCompletion(
  *    so the finding still stands and a re-review would waste a model call and
  *    could churn the verdict. Only a rejection whose evidence names a check is
  *    auto-cleared.
+ *  - a no-findings INDETERMINATE summary (historical `changes_requested` rows
+ *    and the `review_incomplete` COMMENT form). It names no code finding, so
+ *    the same head is reviewed again once its checks complete.
  *
  * Everything else -- approved, custody conflicts, submission failures, and any
  * disposition this module does not recognize -- is deliberately NOT authorizing.
  * Failing closed here costs one missed automatic re-review; failing open would
  * let any completion re-run the reviewer on every PR in the repository.
  */
+const NO_FINDINGS_INDETERMINATE_PREFIX =
+  'The independent review could not reach a determinate verdict. No approval was issued.';
+
+/**
+ * A no-findings INDETERMINATE standing verdict (historical CHANGES_REQUESTED
+ * rows and the COMMENT review_incomplete form). Finding lines mean something
+ * was judged, so those stay on the check-naming rule below.
+ */
+function summaryIsNoFindingsIndeterminate(summary: string | null | undefined): boolean {
+  if (typeof summary !== 'string') return false;
+  if (!summary.startsWith(NO_FINDINGS_INDETERMINATE_PREFIX)) return false;
+  return parseReviewFindingLines(summary).length === 0;
+}
+
 export function verdictAuthorizesRecheck(verdict: StandingVerdict | null): boolean {
   if (!verdict) return false;
   if (verdict.disposition === 'checks_pending') return true;
+  if (
+    (verdict.disposition === 'changes_requested' || verdict.disposition === 'review_incomplete') &&
+    summaryIsNoFindingsIndeterminate(verdict.summary)
+  ) {
+    return true;
+  }
   if (verdict.disposition !== 'changes_requested') return false;
   return summaryNamesACheck(verdict.summary);
 }
