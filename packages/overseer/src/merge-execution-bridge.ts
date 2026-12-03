@@ -496,6 +496,7 @@ async function resolveRunlessTarget(
       repo: ref.repo,
       prNumber: ref.prNumber,
       includeChangedFiles: true,
+      skipHeldMergeEvidence: true,
     });
   } catch (error) {
     log.warn(
@@ -588,6 +589,7 @@ async function resolveMergeTarget(
     headBranch: run.headBranch,
     woId: run.woId,
     includeChangedFiles: true,
+    skipHeldMergeEvidence: true,
   });
   return {
     pr,

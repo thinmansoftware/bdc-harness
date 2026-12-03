@@ -66,6 +66,35 @@ it('reserves a low core pool for critical reads until its reset', async () => {
   expect(calls).toBe(4);
 });
 
+it('retains an ETag for a full PR listing page', async () => {
+  const tags: (string | null)[] = [];
+  const page = Array.from({ length: 100 }, (_, i) => ({ number: i + 1, body: 'x'.repeat(16_000) }));
+  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+    tags.push(new Headers(init?.headers).get('if-none-match'));
+    return tags.length === 1
+      ? Response.json(page, { headers: { ETag: '"full-page"' } })
+      : new Response(null, { status: 304 });
+  }) as typeof fetch;
+  const options = {
+    service: 'overseer',
+    url: 'https://api.github.com/repos/thinmansoftware/bdc-xo/pulls?state=open&per_page=100',
+    fetch: fetchImpl,
+    conditionalGet: true,
+    identity: {
+      kind: 'pat',
+      service: 'overseer',
+      token: 'synthetic',
+      poolId: 'user-pat',
+      distinct: false,
+    },
+  } as const;
+  expect(await (await serviceGitHubFetch(options)).json()).toHaveLength(100);
+  expect(tags).toEqual([null]);
+  const reused = await serviceGitHubFetch(options);
+  expect(tags).toEqual([null, '"full-page"']);
+  expect(await reused.json()).toEqual(page);
+});
+
 it('uses a validated page with its Link, counts both calls, and never serves stale evidence on refusal', async () => {
   const url = 'https://api.github.com/repos/thinmansoftware/bdc-xo/issues/123/comments?page=1';
   const next = `<${url.replace('page=1', 'page=2')}>; rel="next"`;
@@ -95,7 +124,10 @@ it('uses a validated page with its Link, counts both calls, and never serves sta
   const validated = await serviceGitHubFetch(request);
   expect(await validated.json()).toEqual([{ id: 1 }]);
   expect(validated.headers.get('link')).toBe(next);
-  expect(takeGitHubCallSiteSummary().total).toBe(2);
+  expect(takeGitHubCallSiteSummary()).toMatchObject({
+    total: 2,
+    byPool: { 'user-pat': { calls: 2, notModified: 1, rateLimited: 0 } },
+  });
   expect(
     (
       await serviceGitHubFetch({
@@ -223,6 +255,7 @@ it('tags the call with its normalized endpoint (Test 4)', async () => {
       pool: 'user-pat',
       endpoint: 'GET /repos/{o}/{r}/pulls/:n',
       calls: 1,
+      notModified: 0,
       rateLimited: 0,
     },
   ]);

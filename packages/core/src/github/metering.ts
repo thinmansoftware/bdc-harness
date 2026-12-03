@@ -1,6 +1,7 @@
 import { createLogger } from '@archon/paths';
 import { getDatabase } from '../db/connection';
 import type { IDatabase } from '../db/adapters/types';
+import { GITHUB_NETWORK_STATUS_HEADER } from './conditional-get';
 import type { GitHubService } from './service-identity';
 
 const log = createLogger('github/metering');
@@ -35,12 +36,16 @@ interface UsageAggregate {
   permissionFallbacks: number;
 }
 
-interface SiteAggregate {
+interface SiteCounts {
+  calls: number;
+  notModified: number;
+  rateLimited: number;
+}
+
+interface SiteAggregate extends SiteCounts {
   service: GitHubService;
   poolId: string;
   endpoint: string;
-  calls: number;
-  rateLimited: number;
 }
 
 const UNLABELLED = 'unlabelled';
@@ -89,13 +94,12 @@ export interface GitHubCallSiteSummary {
   intervalMs: number;
   total: number;
   byService: Record<string, number>;
-  top: {
+  byPool: Record<string, SiteCounts>;
+  top: (SiteCounts & {
     service: string;
     pool: string;
     endpoint: string;
-    calls: number;
-    rateLimited: number;
-  }[];
+  })[];
 }
 
 /**
@@ -116,20 +120,27 @@ export function takeGitHubCallSiteSummary(top = CALL_SITE_TOP): GitHubCallSiteSu
   const now = Date.now();
   const rows = [...sites.values()].sort((a, b) => b.calls - a.calls);
   const byService: Record<string, number> = {};
+  const byPool: Record<string, SiteCounts> = Object.create(null);
   let total = 0;
   for (const row of rows) {
     total += row.calls;
     byService[row.service] = (byService[row.service] ?? 0) + row.calls;
+    const pool = (byPool[row.poolId] ??= { calls: 0, notModified: 0, rateLimited: 0 });
+    pool.calls += row.calls;
+    pool.notModified += row.notModified;
+    pool.rateLimited += row.rateLimited;
   }
   const summary: GitHubCallSiteSummary = {
     intervalMs: now - sitesIntervalStartedAt,
     total,
     byService,
+    byPool,
     top: rows.slice(0, top).map(row => ({
       service: row.service,
       pool: row.poolId,
       endpoint: row.endpoint,
       calls: row.calls,
+      notModified: row.notModified,
       rateLimited: row.rateLimited,
     })),
   };
@@ -149,6 +160,10 @@ export function observationFromResponse(
   const retryAfter = response.headers.get('retry-after');
   const retrySeconds = finiteHeader(retryAfter);
   const retryDate = retryAfter ? Date.parse(retryAfter) : NaN;
+  const status =
+    response.status === 200 && response.headers.get(GITHUB_NETWORK_STATUS_HEADER) === '304'
+      ? 304
+      : response.status;
   const rateLimited =
     response.status === 429 ||
     (response.status === 403 && (remaining === 0 || response.headers.has('retry-after')));
@@ -156,7 +171,7 @@ export function observationFromResponse(
     service,
     poolId,
     resource: response.headers.get('x-ratelimit-resource') || 'core',
-    status: response.status,
+    status,
     limit: finiteHeader(response.headers.get('x-ratelimit-limit')),
     remaining,
     reset,
@@ -201,9 +216,11 @@ export function recordGitHubApiCall(observation: GitHubApiObservation): void {
     poolId: observation.poolId,
     endpoint,
     calls: 0,
+    notModified: 0,
     rateLimited: 0,
   };
   site.calls += 1;
+  site.notModified += observation.status === 304 ? 1 : 0;
   site.rateLimited += observation.rateLimited ? 1 : 0;
   sites.set(siteKey, site);
   if (
@@ -214,12 +231,13 @@ export function recordGitHubApiCall(observation: GitHubApiObservation): void {
   ) {
     const resetAt = observation.reset * 1000;
     const previous = latestCore.get(observation.poolId);
-    if (!previous || resetAt >= previous.resetAt) {
+    if (
+      !previous ||
+      resetAt > previous.resetAt ||
+      (resetAt === previous.resetAt && observation.remaining <= previous.remaining)
+    ) {
       latestCore.set(observation.poolId, {
-        remaining:
-          resetAt === previous?.resetAt
-            ? Math.min(previous.remaining, observation.remaining)
-            : observation.remaining,
+        remaining: observation.remaining,
         limit: observation.limit,
         resetAt,
       });
@@ -230,8 +248,10 @@ export function recordGitHubApiCall(observation: GitHubApiObservation): void {
     observation.remaining !== undefined ||
     observation.reset !== undefined
   ) {
+    const core = observation.resource === 'core' ? latestCore.get(observation.poolId) : undefined;
     poolState.set(`${observation.poolId}|${observation.resource}`, {
       ...observation,
+      ...(core ? { remaining: core.remaining, limit: core.limit, reset: core.resetAt / 1000 } : {}),
       observedAt,
     });
   }
@@ -385,7 +405,17 @@ async function flushBatch(db: IDatabase): Promise<void> {
            ON CONFLICT (pool_id, resource) DO UPDATE SET
              "limit" = excluded."limit", remaining = excluded.remaining,
              reset_at = excluded.reset_at, observed_at = excluded.observed_at
-           WHERE github_api_pool_state.observed_at <= excluded.observed_at`,
+           WHERE
+             ((excluded.resource <> 'core' OR github_api_pool_state.reset_at IS NULL)
+               AND github_api_pool_state.observed_at <= excluded.observed_at)
+             OR (excluded.resource = 'core' AND (
+               excluded.reset_at > github_api_pool_state.reset_at
+               OR (excluded.reset_at = github_api_pool_state.reset_at AND excluded.remaining IS NOT NULL
+                 AND (github_api_pool_state.remaining IS NULL
+                   OR excluded.remaining < github_api_pool_state.remaining
+                   OR (excluded.remaining = github_api_pool_state.remaining
+                     AND github_api_pool_state.observed_at <= excluded.observed_at)))
+             ))`,
           [
             row.poolId,
             row.resource,

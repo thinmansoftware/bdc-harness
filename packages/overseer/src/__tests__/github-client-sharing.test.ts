@@ -5,6 +5,7 @@
  */
 import { generateKeyPairSync } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { takeGitHubCallSiteSummary } from '@archon/core/github/metering';
 import {
   createRealMergeOctokitClient,
   createRealOctokitClient,
@@ -89,6 +90,7 @@ afterEach(() => {
 
 describe('shared GitHub clients', () => {
   test('an unchanged PR is revalidated by ETag and a moved head replaces it', async () => {
+    takeGitHubCallSiteSummary();
     const tags: (string | null)[] = [];
     const probe = countingFetch();
     const fakeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
@@ -104,6 +106,13 @@ describe('shared GitHub clients', () => {
     expect((await client.pulls.get(pull)).data.head.sha).toBe('first');
     expect((await client.pulls.get(pull)).data.head.sha).toBe('second');
     expect(tags).toEqual([null, '"first"', '"first"']);
+    expect(takeGitHubCallSiteSummary().top).toContainEqual(
+      expect.objectContaining({
+        endpoint: 'GET /repos/{owner}/{repo}/pulls/{pull_number}',
+        calls: 3,
+        notModified: 1,
+      })
+    );
   });
 
   test('2: twenty factory calls, one client, exactly one installation-token mint', async () => {

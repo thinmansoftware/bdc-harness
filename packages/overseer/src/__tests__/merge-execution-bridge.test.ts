@@ -949,6 +949,7 @@ describe('merge execution bridge -- run-less verdicts (#846)', () => {
         repo: 'bdc-harness',
         prNumber: RUNLESS_PR,
         includeChangedFiles: true,
+        skipHeldMergeEvidence: true,
       },
     ]);
     expect(h.merges).toBe(1);

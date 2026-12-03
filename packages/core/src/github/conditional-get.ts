@@ -3,9 +3,13 @@ import { createHash } from 'node:crypto';
 const MAX_ENTRIES = 1024;
 const MAX_BYTES = 24 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 512 * 1024;
+const MAX_PULL_LIST_BYTES = 4 * 1024 * 1024;
+// Carries the original status through Octokit's conversion of Response to a POJO.
+export const GITHUB_NETWORK_STATUS_HEADER = 'x-archon-github-network-status';
 const POLLED_REPO_ROUTE =
   /^\/repos\/[^/]+\/[^/]+\/(?:pulls(?:\/\d+(?:\/reviews|\/files)?)?|issues(?:\/\d+(?:\/comments)?)?|commits\/[^/]+\/(?:check-runs|statuses|status))$/;
 const POLLED_ISSUE_COMMENTS = /^\/repositories\/\d+\/issues\/\d+\/comments$/;
+const PULL_LIST_ROUTE = /^\/repos\/[^/]+\/[^/]+\/pulls$/;
 
 interface ValidatedPage {
   etag: string;
@@ -24,8 +28,11 @@ function cacheable(headers: Headers): boolean {
   );
 }
 
-async function readBoundedPage(response: Response): Promise<Uint8Array<ArrayBuffer> | null> {
-  if (Number(response.headers.get('content-length')) > MAX_RESPONSE_BYTES) return null;
+async function readBoundedPage(
+  response: Response,
+  maxBytes: number
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  if (Number(response.headers.get('content-length')) > maxBytes) return null;
   const reader = response.clone().body?.getReader();
   if (!reader) return null;
   const chunks: Uint8Array[] = [];
@@ -35,7 +42,7 @@ async function readBoundedPage(response: Response): Promise<Uint8Array<ArrayBuff
       const { value, done } = await reader.read();
       if (done) break;
       total += value.byteLength;
-      if (total > MAX_RESPONSE_BYTES) {
+      if (total > maxBytes) {
         // The other branch of the stream still belongs to the caller.
         void reader.cancel().catch(() => undefined);
         return null;
@@ -104,6 +111,7 @@ export function createGitHubConditionalFetch(fetchImpl: typeof fetch): typeof fe
       });
       validated.delete('content-length');
       validated.delete('content-encoding');
+      validated.set(GITHUB_NETWORK_STATUS_HEADER, '304');
       if (!cacheable(response.headers) && pages.get(key) === saved) remove(key);
       return new Response(saved.body.slice(), { status: 200, headers: validated });
     }
@@ -118,7 +126,8 @@ export function createGitHubConditionalFetch(fetchImpl: typeof fetch): typeof fe
     ) {
       return response;
     }
-    const body = await readBoundedPage(response);
+    const maxBytes = PULL_LIST_ROUTE.test(url.pathname) ? MAX_PULL_LIST_BYTES : MAX_RESPONSE_BYTES;
+    const body = await readBoundedPage(response, maxBytes);
     if (body && !pages.has(key)) {
       while (pages.size >= MAX_ENTRIES || bytes + body.byteLength > MAX_BYTES) {
         const oldest = pages.keys().next().value;

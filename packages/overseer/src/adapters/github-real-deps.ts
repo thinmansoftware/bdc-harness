@@ -1646,6 +1646,13 @@ export function createRealFindPullRequest(
         repo: input.repo,
         pull_number: prNumber,
       });
+      const isHeld = (): boolean =>
+        input.skipHeldMergeEvidence === true &&
+        mergeHoldReason({
+          draft: pr.data.draft,
+          title: pr.data.title,
+          labels: pullRequestLabelNames(pr.data.labels),
+        }) !== null;
 
       // GitHub computes mergeable ASYNCHRONOUSLY: null means "still computing,
       // check back shortly" (per GitHub's own docs), NOT "unmergeable" -- that's
@@ -1655,7 +1662,7 @@ export function createRealFindPullRequest(
       // sat merge-ready-looking forever with no automatic recheck. Poll a few
       // times with short backoff before handing evidence to the judge, so the
       // judge sees GitHub's real answer instead of a transient "don't know yet".
-      for (let attempt = 0; pr.data.mergeable === null && attempt < 3; attempt += 1) {
+      for (let attempt = 0; pr.data.mergeable === null && attempt < 3 && !isHeld(); attempt += 1) {
         await new Promise(resolve => setTimeout(resolve, 2000));
         pr = await octokit.pulls.get({
           owner: input.owner,
@@ -1665,13 +1672,11 @@ export function createRealFindPullRequest(
       }
 
       const headSha = pr.data.head.sha;
-      const latestCheckRuns = latestAttemptPerCheck(
-        await listEveryCheckRun(octokit, {
-          owner: input.owner,
-          repo: input.repo,
-          ref: headSha,
-        })
-      );
+      const held = isHeld();
+      const ref = { owner: input.owner, repo: input.repo, ref: headSha };
+      const latestCheckRuns = held
+        ? []
+        : latestAttemptPerCheck(await listEveryCheckRun(octokit, ref));
       const checks = summarizeChecks(latestCheckRuns);
       const checkRuns = latestCheckRuns.map(run => ({
         id: run.id,
@@ -1682,13 +1687,9 @@ export function createRealFindPullRequest(
         completed_at: run.completed_at,
         app: run.app,
       }));
-      const commitStatuses = await listEveryCommitStatus(octokit, {
-        owner: input.owner,
-        repo: input.repo,
-        ref: headSha,
-      });
+      const commitStatuses = held ? undefined : await listEveryCommitStatus(octokit, ref);
       let changedFilePaths: string[] | undefined;
-      if (input.includeChangedFiles) {
+      if (input.includeChangedFiles && !held) {
         if (!octokit.pulls.listFiles) throw new Error('overseer_real_adapter_missing_list_files');
         changedFilePaths = [];
         for (let page = 1; page <= 3; page += 1) {
