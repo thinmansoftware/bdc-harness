@@ -1410,6 +1410,65 @@ describe('evidence read failures', () => {
     expect(result.retry_after_ms).toBe(TRANSPORT_ERROR_RETRY_MS);
   });
 
+  test('a whole-diff fallback 304 keeps its status and evaluates as a deferral', async () => {
+    const blown = notModifiedError();
+    let diffAcceptCalls = 0;
+    const octokit = {
+      pulls: {
+        get: async () => ({ data: { head: { sha: HEAD_A }, base: { sha: HEAD_B, ref: 'dev' } } }),
+      },
+      repos: {
+        compareCommits: async (params: { headers?: { accept?: string } }) => {
+          if (params.headers?.accept === 'application/vnd.github.diff') {
+            diffAcceptCalls += 1;
+            throw blown;
+          }
+          return { data: { files: [{ filename: 'spec.md' }] } };
+        },
+        getBranch: async () => {
+          throw new Error('branch lookup must not be required');
+        },
+      },
+      checks: {
+        listForRef: async () => ({ data: { check_runs: [] } }),
+      },
+    } as unknown as RealGitHubOctokitLike;
+
+    const thrown = await createRealFetchExactHeadPullRequestEvidence(
+      octokit,
+      undefined,
+      inMemoryAttemptCounterStore
+    )({
+      owner: input.owner,
+      repo: input.repo,
+      prNumber: input.pr_number,
+      headSha: input.head_sha,
+    }).then(
+      () => {
+        throw new Error('whole diff failure must reject');
+      },
+      (error: unknown) => error
+    );
+    expect(diffAcceptCalls).toBe(1);
+    expect(thrown).toBeInstanceOf(Error);
+    const failure = thrown as Error & { status?: number };
+    expect(failure.message).toBe('diff');
+    expect(failure.status).toBe(304);
+    expect(failure.message).not.toContain('Not Modified');
+
+    const result = await evaluatePullRequest(
+      input,
+      deps({
+        fetchEvidence: async () => {
+          throw failure;
+        },
+      })
+    );
+    expect(result.verdict).toBe('TRANSPORT_ERROR');
+    expect(result.error).toBe('github_not_modified');
+    expect(result.retry_after_ms).toBe(TRANSPORT_ERROR_RETRY_MS);
+  });
+
   test('a generic compare failure is labeled diff and hides the API text', async () => {
     const octokit = {
       pulls: {

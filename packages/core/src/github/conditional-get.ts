@@ -117,10 +117,11 @@ export function createGitHubConditionalFetch(fetchImpl: typeof fetch): typeof fe
     }
 
     if (pages.get(key) === saved) remove(key);
-    // An unmatched 304 (etag differs, nothing saved, or another origin) is not
-    // a cache hit. Callers that sent their own validator returned above. Drop
-    // the saved page and re-issue this GET once without if-none-match. A second
-    // 304 is returned as-is; do not loop.
+    // An unmatched 304 is not a cache hit. Callers that sent their own
+    // validator returned above. Drop any saved page and re-issue this GET
+    // once without if-none-match. Every unmatched 304 is retried, including
+    // a bare 304 that has no saved page and no etag. A second 304 is
+    // returned as-is; do not loop.
     if (response.status === 304) {
       headers.delete('if-none-match');
       response = await fetchImpl(input, { ...init, headers });

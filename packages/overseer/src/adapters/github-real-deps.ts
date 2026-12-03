@@ -895,6 +895,10 @@ export function createRealFetchExactHeadPullRequestEvidence(
       } catch (error) {
         // Preserve the existing safe rate-limit projection and Retry-After.
         if (classifyRateLimitError(error)) throw error;
+        // A labeled 304 is an unmatched cache read, not missing diff evidence.
+        // Keep its status so the evaluator defers (TRANSPORT_ERROR) instead of
+        // collapsing the read into a terminal outcome.
+        if (evidenceErrorStatus(error) === 304) throw error;
         // Fixed safe error only: neither provider messages nor private diff leak.
         throw new Error('pr_review_diff_evidence_unavailable');
       }
