@@ -242,6 +242,8 @@ import * as m31TargetV2Db from '@archon/core/db/m31-target-v2';
 import * as m31Substrate from '@archon/overseer/m31-substrate';
 import type { M31LiveStateReader } from '@archon/overseer/m31-substrate';
 import { registerM31TargetV2Routes } from './m31-target-v2.routes';
+import { isStagingTurnRoute, registerStagingTurnRoutes } from './overseer-control-plane.routes';
+import { normalizeGitHubRemote } from '../services/canonical-remote';
 import {
   deriveBoardMotionNotificationKey,
   recordBoardPetitionDelivery,
@@ -3803,6 +3805,7 @@ export function registerApiRoutes(
   }
 
   function isDispatchPrincipalTransportRoute(method: string, path: string): boolean {
+    if (isStagingTurnRoute(method, path)) return true;
     if (path === '/api/dispatch/messages' && (method === 'GET' || method === 'POST')) return true;
     return method === 'POST' && /^\/api\/dispatch\/messages\/[^/]+\/ack$/.test(path);
   }
@@ -6454,6 +6457,28 @@ export function registerApiRoutes(
       getLog().error({ err: error }, 'provider_attempts_feed_failed');
       return apiError(c, 500, 'Failed to list provider attempts');
     }
+  });
+
+  // The staging surface has its own strict identity and scope checks on every path.
+  registerStagingTurnRoutes(app, {
+    verifyRunLink: async (owner, id) => {
+      const run = await workflowDb.getWorkflowRun(id);
+      const authority = run ? await workflowDb.getRunAuthority(run.id) : null;
+      if (!run?.codebase_id || authority?.codebaseId !== run.codebase_id) return false;
+      const remote = normalizeGitHubRemote(authority.canonicalRemote);
+      switch (owner.product_issue) {
+        case 6277:
+          return remote === 'thinmansoftware/shopops' && authority.baseBranch === 'staging';
+        case 6803:
+          return remote === 'thinmansoftware/lspro-react' && authority.baseBranch === 'ce-staging';
+        case 1501:
+          return remote === 'thinmansoftware/lspro-react' && authority.baseBranch === 'staging';
+        case 6436:
+          return (
+            remote === 'thinmansoftware/shopops-storefront' && authority.baseBranch === 'staging'
+          );
+      }
+    },
   });
 
   // M-42 Slice 8: mount reviewed isolated M-31 target-v2 route module.

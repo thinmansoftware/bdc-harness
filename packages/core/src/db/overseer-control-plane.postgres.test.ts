@@ -17,6 +17,10 @@ import {
   reconcileFusionBudget,
   reserveFusionBudget,
   transitionOverseerChildState,
+  submitStagingRequest,
+  readStagingRequest,
+  startStagingTurn,
+  completeStagingOperation,
 } from './overseer-control-plane';
 
 beforeAll(async () => {
@@ -29,6 +33,8 @@ beforeAll(async () => {
     throw new Error('Overseer control-plane test silently selected non-PostgreSQL');
   }
   await primary.query(`TRUNCATE TABLE
+    overseer_staging_turns,
+    overseer_staging_requests,
     overseer_control_events,
     overseer_fusion_budget_reservations,
     overseer_verifier_entries,
@@ -43,6 +49,69 @@ afterAll(async () => {
 });
 
 describe('Overseer control-plane PostgreSQL 17 behavior', () => {
+  test('staging turn orders overlapping work across connections and retains uncertain starts after expiry', async () => {
+    const firstOwner = { principal: 'pg-shop', product_issue: 6277 } as const;
+    const secondOwner = { principal: 'pg-ce', product_issue: 6803 } as const;
+    const input = {
+      keys: ['shopops-api-staging'],
+      intent: 'proof',
+      idempotency_key: 'race',
+    } as const;
+    const [first, second] = await Promise.all([
+      submitStagingRequest(firstOwner, input, primary),
+      submitStagingRequest(secondOwner, input, secondary),
+    ]);
+    expect(first.state).toBe('granted');
+    expect(second.state).toBe('queued');
+    expect(second.blocker).toMatchObject({ product_issue: 6277, kind: 'active' });
+    expect(
+      (
+        await secondary.query('SELECT * FROM overseer_staging_turns WHERE request_id=$1', [
+          second.id,
+        ])
+      ).rowCount
+    ).toBe(0);
+    expect(await submitStagingRequest(firstOwner, input, secondary)).toEqual(first);
+    await expect(
+      submitStagingRequest(firstOwner, { ...input, intent: 'restart' }, secondary)
+    ).rejects.toThrow('staging_request_replay_mismatch');
+    const receipt = {
+      request_id: first.id,
+      fence: first.fence!,
+      executor: 'pg-executor',
+      operation_id: 'pg-job',
+    };
+    await startStagingTurn(firstOwner, receipt, primary);
+    await secondary.query('UPDATE overseer_staging_requests SET expires_at=$1 WHERE id=$2', [
+      '2020-01-01T00:00:00.000Z',
+      first.id,
+    ]);
+    expect((await readStagingRequest(secondOwner, second.id, secondary)).state).toBe('queued');
+    await expect(startStagingTurn(firstOwner, receipt, primary)).rejects.toThrow(
+      'staging_turn_stale'
+    );
+    await completeStagingOperation(receipt, secondary);
+    const granted = await readStagingRequest(secondOwner, second.id, primary);
+    expect(granted.state).toBe('granted');
+    await primary.query('UPDATE overseer_staging_requests SET expires_at=$1 WHERE id=$2', [
+      '2020-01-01T00:00:00.000Z',
+      granted.id,
+    ]);
+    await expect(
+      startStagingTurn(
+        secondOwner,
+        {
+          ...receipt,
+          request_id: granted.id,
+          fence: granted.fence!,
+          operation_id: 'expired-job',
+        },
+        secondary
+      )
+    ).rejects.toThrow('staging_turn_stale');
+    expect((await readStagingRequest(secondOwner, second.id, secondary)).start_count).toBe(0);
+  });
+
   test('real PostgreSQL has seven exact tables and rejects forbidden mutation', async () => {
     const version = await primary.query<{ server_version: string }>('SHOW server_version');
     expect(version.rows[0]?.server_version.startsWith('17.')).toBe(true);
