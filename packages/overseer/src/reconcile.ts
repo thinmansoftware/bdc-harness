@@ -1752,7 +1752,7 @@ export function createDefaultReconcileDeps(): ReconcileDeps {
           const request = trackerWrite
             ? transport.serviceGitHubFetchWithPermissionFallback
             : transport.serviceGitHubFetch;
-          return request({ service: 'overseer', url, init });
+          return request({ service: 'overseer', url, init, conditionalGet: method === 'GET' });
         };
         return new module.Octokit({ request: { fetch: requestFetch } }) as unknown as OctokitLike;
       }

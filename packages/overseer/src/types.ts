@@ -233,6 +233,8 @@ export interface GitHubPullRequestSearchInput {
    */
   prNumber?: number;
   includeChangedFiles?: boolean;
+  /** Merge lookups can defer expensive evidence when fresh PR metadata shows a hold. */
+  skipHeldMergeEvidence?: boolean;
 }
 
 export interface GitHubPullRequestMergeInput extends PullRequestRef {

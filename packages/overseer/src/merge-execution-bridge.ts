@@ -123,6 +123,8 @@ export interface MergeExecutionBridgeOptions {
   };
   readPolicy?: () => OverseerActionPolicy;
   now?: () => Date;
+  /** Per-scheduler delay after a confirmed hold, keyed by verdict ID. */
+  heldPollAfter?: Map<string, number>;
   maxMergesPerHour?: number;
   retryBaseMinutes?: number;
   retryMaxDelayMinutes?: number;
@@ -494,6 +496,7 @@ async function resolveRunlessTarget(
       repo: ref.repo,
       prNumber: ref.prNumber,
       includeChangedFiles: true,
+      skipHeldMergeEvidence: true,
     });
   } catch (error) {
     log.warn(
@@ -586,6 +589,7 @@ async function resolveMergeTarget(
     headBranch: run.headBranch,
     woId: run.woId,
     includeChangedFiles: true,
+    skipHeldMergeEvidence: true,
   });
   return {
     pr,
@@ -1185,6 +1189,26 @@ async function mergeClaimedVerdict(
     await skip('pr_not_open', pr.htmlUrl);
     return undefined;
   }
+  // A hold releases the same verdict without an outcome or retry attempt.
+  // When it is due again the bridge starts from fresh exact-head evidence.
+  const holdReason = mergeHoldReason({ labels: pr.labels, draft: pr.draft, title: pr.prTitle });
+  if (holdReason) {
+    const released = await options.store.releaseVerdictClaim(verdict.id, holdReason);
+    if (released) {
+      const now = (options.now?.() ?? new Date()).getTime();
+      options.heldPollAfter?.set(verdict.id, now + 120_000);
+    }
+    log.info(
+      {
+        verdictId: verdict.id,
+        runId: verdict.run_id,
+        woId: verdict.wo_id,
+        prUrl: pr.htmlUrl,
+      },
+      `merge-coordinator.${holdReason}`
+    );
+    return undefined;
+  }
   // Known required contexts are the only checks that can block. Unknown and
   // exhausted lookups keep the aggregate summary, and an authoritative empty
   // set does too, without the fallback log.
@@ -1306,31 +1330,6 @@ async function mergeClaimedVerdict(
       );
       return undefined;
     }
-  }
-
-  // Holds release the claim and return. They are not skip() or deferVerdictClaim:
-  // an extended hold must not set actioned_at, increment attempts, or exhaust
-  // the transient retry cap. The next tick re-evaluates after the claim is free.
-  //
-  // ONE rule shared with the merge manager and the merge function (WO-HARNESS-MERGE-GATES-01,
-  // merge-holds.ts): merge-hold, run:blocked (a PR opened from a non-PROCEED run is not lane-verified;
-  // removing the label is a human decision), owner:reworking (set and cleared only by the owner; it is
-  // NOT HOLD, John's), a DRAFT and a FALLBACK: title. A draft is released here BEFORE any approve or
-  // merge call: a merge tried while the PR was a draft got GitHub's 405 and was recorded as a FINAL
-  // outcome, so marking the PR ready later did nothing (bdc-xo #6036, 2026-11-13).
-  const holdReason = mergeHoldReason({ labels: pr.labels, draft: pr.draft, title: pr.prTitle });
-  if (holdReason) {
-    await options.store.releaseVerdictClaim(verdict.id, holdReason);
-    log.info(
-      {
-        verdictId: verdict.id,
-        runId: verdict.run_id,
-        woId: verdict.wo_id,
-        prUrl: pr.htmlUrl,
-      },
-      `merge-coordinator.${holdReason}`
-    );
-    return undefined;
   }
 
   if (options.readWoSpec && typeof verdict.wo_id === 'string' && verdict.wo_id.startsWith('WO-')) {
@@ -1733,11 +1732,18 @@ export async function runMergeExecutionBridgeOnce(
 ): Promise<void> {
   const repoPolicy = configuredPolicy(options.repoConfig);
   const verdicts = await options.store.listUnactionedVerdicts();
+  const now = (options.now?.() ?? new Date()).getTime();
+  if (options.heldPollAfter) {
+    for (const [id, due] of options.heldPollAfter) {
+      if (due <= now) options.heldPollAfter.delete(id);
+    }
+  }
   let queuePosition = 0;
   let noteOnly = false;
   let notesThisSweep = 0;
   for (const verdict of verdicts) {
     if (verdict.proposed_action !== FLAG_MERGE_READY) continue;
+    if (options.heldPollAfter?.has(verdict.id)) continue;
     queuePosition += 1;
     if (noteOnly) {
       if (notesThisSweep >= QUEUE_NOTE_MAX_PER_SWEEP) break;

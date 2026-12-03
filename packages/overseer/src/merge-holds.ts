@@ -10,9 +10,10 @@
  * Pure: no I/O. The three hold labels are matched case-insensitively after trimming, because GitHub label
  * names are case-insensitive and a spelling difference must never release a hold.
  */
-import { OWNER_REWORKING_LABEL, RUN_BLOCKED_LABEL } from './merge-candidate-discovery';
-
 export const MERGE_HOLD_LABEL = 'merge-hold' as const;
+export const RUN_BLOCKED_LABEL = 'run:blocked' as const;
+/** Set and cleared by the owner while reworking the design. */
+export const OWNER_REWORKING_LABEL = 'owner:reworking' as const;
 
 export type MergeHoldReason =
   | 'merge_hold_label'

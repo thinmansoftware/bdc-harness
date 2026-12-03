@@ -1,6 +1,7 @@
 import { createLogger } from '@archon/paths';
 import { getDatabase } from '../db/connection';
 import type { IDatabase } from '../db/adapters/types';
+import { GITHUB_NETWORK_STATUS_HEADER } from './conditional-get';
 import type { GitHubService } from './service-identity';
 
 const log = createLogger('github/metering');
@@ -35,12 +36,22 @@ interface UsageAggregate {
   permissionFallbacks: number;
 }
 
-interface SiteAggregate {
+interface SiteCounts {
+  calls: number;
+  notModified: number;
+  rateLimited: number;
+}
+
+interface SiteAggregate extends SiteCounts {
   service: GitHubService;
   poolId: string;
   endpoint: string;
-  calls: number;
-  rateLimited: number;
+}
+
+interface CoreQuotaState {
+  remaining: number | null;
+  limit: number | null;
+  resetAt: number;
 }
 
 const UNLABELLED = 'unlabelled';
@@ -51,6 +62,7 @@ const usage = new Map<string, UsageAggregate>();
 const sites = new Map<string, SiteAggregate>();
 let sitesIntervalStartedAt = Date.now();
 const poolState = new Map<string, GitHubApiObservation>();
+const latestCore = new Map<string, CoreQuotaState>();
 const backoff = new Map<string, number>();
 let lastFlushAt = 0;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -60,6 +72,22 @@ function finiteHeader(value: string | null): number | undefined {
   if (value === null || value.trim() === '') return undefined;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function combineCoreSamples(
+  previous: CoreQuotaState | undefined,
+  current: CoreQuotaState
+): CoreQuotaState {
+  if (previous?.resetAt !== current.resetAt) return current;
+  const remaining = current.remaining ?? previous.remaining;
+  return {
+    resetAt: current.resetAt,
+    limit: current.limit ?? previous.limit,
+    remaining:
+      remaining !== null && previous.remaining !== null
+        ? Math.min(remaining, previous.remaining)
+        : remaining,
+  };
 }
 
 /**
@@ -88,13 +116,12 @@ export interface GitHubCallSiteSummary {
   intervalMs: number;
   total: number;
   byService: Record<string, number>;
-  top: {
+  byPool: Record<string, SiteCounts>;
+  top: (SiteCounts & {
     service: string;
     pool: string;
     endpoint: string;
-    calls: number;
-    rateLimited: number;
-  }[];
+  })[];
 }
 
 /**
@@ -115,20 +142,27 @@ export function takeGitHubCallSiteSummary(top = CALL_SITE_TOP): GitHubCallSiteSu
   const now = Date.now();
   const rows = [...sites.values()].sort((a, b) => b.calls - a.calls);
   const byService: Record<string, number> = {};
+  const byPool: Record<string, SiteCounts> = Object.create(null);
   let total = 0;
   for (const row of rows) {
     total += row.calls;
     byService[row.service] = (byService[row.service] ?? 0) + row.calls;
+    const pool = (byPool[row.poolId] ??= { calls: 0, notModified: 0, rateLimited: 0 });
+    pool.calls += row.calls;
+    pool.notModified += row.notModified;
+    pool.rateLimited += row.rateLimited;
   }
   const summary: GitHubCallSiteSummary = {
     intervalMs: now - sitesIntervalStartedAt,
     total,
     byService,
+    byPool,
     top: rows.slice(0, top).map(row => ({
       service: row.service,
       pool: row.poolId,
       endpoint: row.endpoint,
       calls: row.calls,
+      notModified: row.notModified,
       rateLimited: row.rateLimited,
     })),
   };
@@ -148,6 +182,10 @@ export function observationFromResponse(
   const retryAfter = response.headers.get('retry-after');
   const retrySeconds = finiteHeader(retryAfter);
   const retryDate = retryAfter ? Date.parse(retryAfter) : NaN;
+  const status =
+    response.status === 200 && response.headers.get(GITHUB_NETWORK_STATUS_HEADER) === '304'
+      ? 304
+      : response.status;
   const rateLimited =
     response.status === 429 ||
     (response.status === 403 && (remaining === 0 || response.headers.has('retry-after')));
@@ -155,7 +193,7 @@ export function observationFromResponse(
     service,
     poolId,
     resource: response.headers.get('x-ratelimit-resource') || 'core',
-    status: response.status,
+    status,
     limit: finiteHeader(response.headers.get('x-ratelimit-limit')),
     remaining,
     reset,
@@ -200,18 +238,42 @@ export function recordGitHubApiCall(observation: GitHubApiObservation): void {
     poolId: observation.poolId,
     endpoint,
     calls: 0,
+    notModified: 0,
     rateLimited: 0,
   };
   site.calls += 1;
+  site.notModified += observation.status === 304 ? 1 : 0;
   site.rateLimited += observation.rateLimited ? 1 : 0;
   sites.set(siteKey, site);
+  if (observation.resource === 'core' && observation.reset !== undefined) {
+    const resetAt = observation.reset * 1000;
+    const previous = latestCore.get(observation.poolId);
+    if (!previous || resetAt >= previous.resetAt) {
+      latestCore.set(
+        observation.poolId,
+        combineCoreSamples(previous, {
+          remaining: observation.remaining ?? null,
+          limit: observation.limit ?? null,
+          resetAt,
+        })
+      );
+    }
+  }
   if (
     observation.limit !== undefined ||
     observation.remaining !== undefined ||
     observation.reset !== undefined
   ) {
+    const core = observation.resource === 'core' ? latestCore.get(observation.poolId) : undefined;
     poolState.set(`${observation.poolId}|${observation.resource}`, {
       ...observation,
+      ...(core
+        ? {
+            remaining: core.remaining ?? undefined,
+            limit: core.limit ?? undefined,
+            reset: core.resetAt / 1000,
+          }
+        : {}),
       observedAt,
     });
   }
@@ -243,23 +305,56 @@ export function assertGitHubPoolAvailable(
   if (until > now) throw new Error(`github_pool_backoff:${poolId}/${resource}:${until}`);
 }
 
+export class GitHubCoreQuotaReservedError extends Error {
+  constructor(poolId: string, resetAt: number) {
+    super(`github_core_quota_reserved:${poolId}/core:${resetAt}`);
+    this.name = 'GitHubCoreQuotaReservedError';
+  }
+}
+
+function assertCoreReserve(poolId: string, state: CoreQuotaState, now: number): void {
+  if (
+    state.resetAt > now &&
+    state.remaining !== null &&
+    state.limit !== null &&
+    state.remaining >= 0 &&
+    state.limit > 0 &&
+    state.remaining * 10 < state.limit
+  ) {
+    throw new GitHubCoreQuotaReservedError(poolId, state.resetAt);
+  }
+}
+
 /** Read shared state afresh: command drivers do not share the server's Map. */
 export async function assertPersistedGitHubPoolAvailable(
   poolId: string,
   resources: readonly string[],
   db: IDatabase = getDatabase(),
-  now = Date.now()
+  now = Date.now(),
+  reserveCore = false
 ): Promise<void> {
   for (const resource of resources) {
     assertGitHubPoolAvailable(poolId, resource, now);
-    const result = await db.query<{ remaining: number | null; reset_at: string | null }>(
-      'SELECT remaining, reset_at FROM github_api_pool_state WHERE pool_id = $1 AND (resource = $2 OR resource = $3)',
+    const throttled = reserveCore && resource === 'core';
+    const live = throttled ? latestCore.get(poolId) : undefined;
+    if (live) assertCoreReserve(poolId, live, now);
+    const result = await db.query<{
+      resource: string;
+      limit: number | null;
+      remaining: number | null;
+      reset_at: string | null;
+    }>(
+      'SELECT resource, "limit", remaining, reset_at FROM github_api_pool_state WHERE pool_id = $1 AND (resource = $2 OR resource = $3)',
       [poolId, resource, `backoff:${resource}`]
     );
     for (const state of result.rows) {
       const until = state.reset_at ? Date.parse(state.reset_at) : 0;
       if (state.remaining === 0 && until > now) {
         throw new Error(`github_pool_backoff:${poolId}/${resource}:${until}`);
+      }
+      if (throttled && state.resource === 'core') {
+        const persisted = { remaining: state.remaining, limit: state.limit, resetAt: until };
+        assertCoreReserve(poolId, combineCoreSamples(live, persisted), now);
       }
     }
   }
@@ -323,9 +418,29 @@ async function flushBatch(db: IDatabase): Promise<void> {
           `INSERT INTO github_api_pool_state (pool_id, resource, "limit", remaining, reset_at, observed_at)
            VALUES ($1, $2, $3, $4, $5, $6)
            ON CONFLICT (pool_id, resource) DO UPDATE SET
-             "limit" = excluded."limit", remaining = excluded.remaining,
-             reset_at = excluded.reset_at, observed_at = excluded.observed_at
-           WHERE github_api_pool_state.observed_at <= excluded.observed_at`,
+             "limit" = CASE
+               WHEN excluded.resource = 'core' AND excluded.reset_at = github_api_pool_state.reset_at
+               THEN COALESCE(excluded."limit", github_api_pool_state."limit")
+               ELSE excluded."limit"
+             END,
+             remaining = CASE
+               WHEN excluded.resource = 'core' AND excluded.reset_at = github_api_pool_state.reset_at
+                 AND github_api_pool_state.remaining IS NOT NULL
+                 AND (excluded.remaining IS NULL OR github_api_pool_state.remaining < excluded.remaining)
+               THEN github_api_pool_state.remaining
+               ELSE excluded.remaining
+             END,
+             reset_at = excluded.reset_at,
+             observed_at = CASE
+               WHEN excluded.resource = 'core' AND excluded.reset_at = github_api_pool_state.reset_at
+                 AND github_api_pool_state.observed_at > excluded.observed_at
+               THEN github_api_pool_state.observed_at
+               ELSE excluded.observed_at
+             END
+           WHERE
+             ((excluded.resource <> 'core' OR github_api_pool_state.reset_at IS NULL)
+               AND github_api_pool_state.observed_at <= excluded.observed_at)
+             OR (excluded.resource = 'core' AND excluded.reset_at >= github_api_pool_state.reset_at)`,
           [
             row.poolId,
             row.resource,
@@ -362,6 +477,7 @@ export function resetGitHubApiMeterForTests(): void {
   sitesIntervalStartedAt = Date.now();
   callSiteLogEnabled = false;
   poolState.clear();
+  latestCore.clear();
   backoff.clear();
   if (flushTimer) clearTimeout(flushTimer);
   flushTimer = null;
