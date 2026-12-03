@@ -201,19 +201,18 @@ it.each([
     } as const;
     const complete = { ...sample, remaining: 1500, limit: 15000 };
     const partial = { ...sample, remaining: 1498 };
+    const guard = () => assertPersistedGitHubPoolAvailable('shared-app', ['core'], db, now, true);
     try {
-      for (const observation of partialFirst ? [partial, complete] : [complete, partial]) {
-        recordGitHubApiCall(observation);
-        if (independentWriters) {
-          await flushGitHubApiMeter(db);
-          resetGitHubApiMeterForTests();
-        }
+      recordGitHubApiCall(partialFirst ? partial : complete);
+      if (independentWriters) {
+        await flushGitHubApiMeter(db);
+        resetGitHubApiMeterForTests();
       }
+      recordGitHubApiCall(partialFirst ? complete : partial);
+      await expect(guard()).rejects.toThrow('github_core_quota_reserved');
       await flushGitHubApiMeter(db);
       resetGitHubApiMeterForTests();
-      await expect(
-        assertPersistedGitHubPoolAvailable('shared-app', ['core'], db, now, true)
-      ).rejects.toThrow('github_core_quota_reserved');
+      await expect(guard()).rejects.toThrow('github_core_quota_reserved');
       expect((await db.query('SELECT remaining, "limit" FROM github_api_pool_state')).rows).toEqual(
         [{ remaining: 1498, limit: 15000 }]
       );

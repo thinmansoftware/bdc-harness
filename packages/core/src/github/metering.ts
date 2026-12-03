@@ -48,6 +48,12 @@ interface SiteAggregate extends SiteCounts {
   endpoint: string;
 }
 
+interface CoreQuotaState {
+  remaining: number | null;
+  limit: number | null;
+  resetAt: number;
+}
+
 const UNLABELLED = 'unlabelled';
 let callSiteLogEnabled = false;
 const CALL_SITE_TOP = 25;
@@ -56,10 +62,7 @@ const usage = new Map<string, UsageAggregate>();
 const sites = new Map<string, SiteAggregate>();
 let sitesIntervalStartedAt = Date.now();
 const poolState = new Map<string, GitHubApiObservation>();
-const latestCore = new Map<
-  string,
-  { remaining: number | null; limit: number | null; resetAt: number }
->();
+const latestCore = new Map<string, CoreQuotaState>();
 const backoff = new Map<string, number>();
 let lastFlushAt = 0;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -69,6 +72,22 @@ function finiteHeader(value: string | null): number | undefined {
   if (value === null || value.trim() === '') return undefined;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function combineCoreSamples(
+  previous: CoreQuotaState | undefined,
+  current: CoreQuotaState
+): CoreQuotaState {
+  if (previous?.resetAt !== current.resetAt) return current;
+  const remaining = current.remaining ?? previous.remaining;
+  return {
+    resetAt: current.resetAt,
+    limit: current.limit ?? previous.limit,
+    remaining:
+      remaining !== null && previous.remaining !== null
+        ? Math.min(remaining, previous.remaining)
+        : remaining,
+  };
 }
 
 /**
@@ -230,17 +249,14 @@ export function recordGitHubApiCall(observation: GitHubApiObservation): void {
     const resetAt = observation.reset * 1000;
     const previous = latestCore.get(observation.poolId);
     if (!previous || resetAt >= previous.resetAt) {
-      const sameWindow = previous?.resetAt === resetAt ? previous : undefined;
-      const priorRemaining = sameWindow?.remaining ?? null;
-      const remaining = observation.remaining ?? priorRemaining;
-      latestCore.set(observation.poolId, {
-        remaining:
-          remaining !== null && priorRemaining !== null
-            ? Math.min(remaining, priorRemaining)
-            : remaining,
-        limit: observation.limit ?? sameWindow?.limit ?? null,
-        resetAt,
-      });
+      latestCore.set(
+        observation.poolId,
+        combineCoreSamples(previous, {
+          remaining: observation.remaining ?? null,
+          limit: observation.limit ?? null,
+          resetAt,
+        })
+      );
     }
   }
   if (
@@ -296,11 +312,7 @@ export class GitHubCoreQuotaReservedError extends Error {
   }
 }
 
-function assertCoreReserve(
-  poolId: string,
-  state: { remaining: number | null; limit: number | null; resetAt: number },
-  now: number
-): void {
+function assertCoreReserve(poolId: string, state: CoreQuotaState, now: number): void {
   if (
     state.resetAt > now &&
     state.remaining !== null &&
@@ -341,11 +353,8 @@ export async function assertPersistedGitHubPoolAvailable(
         throw new Error(`github_pool_backoff:${poolId}/${resource}:${until}`);
       }
       if (throttled && state.resource === 'core') {
-        assertCoreReserve(
-          poolId,
-          { remaining: state.remaining, limit: state.limit, resetAt: until },
-          now
-        );
+        const persisted = { remaining: state.remaining, limit: state.limit, resetAt: until };
+        assertCoreReserve(poolId, combineCoreSamples(live, persisted), now);
       }
     }
   }
