@@ -116,6 +116,11 @@ it('refuses a background GET with the larger same-window limit in either writer 
       expect(serviceGitHubFetch(request)).rejects.toThrow('github_core_quota_reserved');
 
     record(first);
+    record(second);
+    await assertRefused();
+    resetGitHubApiMeterForTests();
+
+    record(first);
     await flushGitHubApiMeter();
     resetGitHubApiMeterForTests();
     record(second);
