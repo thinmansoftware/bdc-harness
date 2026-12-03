@@ -56,7 +56,10 @@ const usage = new Map<string, UsageAggregate>();
 const sites = new Map<string, SiteAggregate>();
 let sitesIntervalStartedAt = Date.now();
 const poolState = new Map<string, GitHubApiObservation>();
-const latestCore = new Map<string, { remaining: number; limit: number; resetAt: number }>();
+const latestCore = new Map<
+  string,
+  { remaining: number | null; limit: number | null; resetAt: number }
+>();
 const backoff = new Map<string, number>();
 let lastFlushAt = 0;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -223,22 +226,19 @@ export function recordGitHubApiCall(observation: GitHubApiObservation): void {
   site.notModified += observation.status === 304 ? 1 : 0;
   site.rateLimited += observation.rateLimited ? 1 : 0;
   sites.set(siteKey, site);
-  if (
-    observation.resource === 'core' &&
-    observation.remaining !== undefined &&
-    observation.limit !== undefined &&
-    observation.reset !== undefined
-  ) {
+  if (observation.resource === 'core' && observation.reset !== undefined) {
     const resetAt = observation.reset * 1000;
     const previous = latestCore.get(observation.poolId);
-    if (
-      !previous ||
-      resetAt > previous.resetAt ||
-      (resetAt === previous.resetAt && observation.remaining <= previous.remaining)
-    ) {
+    if (!previous || resetAt >= previous.resetAt) {
+      const sameWindow = previous?.resetAt === resetAt ? previous : undefined;
+      const priorRemaining = sameWindow?.remaining ?? null;
+      const remaining = observation.remaining ?? priorRemaining;
       latestCore.set(observation.poolId, {
-        remaining: observation.remaining,
-        limit: observation.limit,
+        remaining:
+          remaining !== null && priorRemaining !== null
+            ? Math.min(remaining, priorRemaining)
+            : remaining,
+        limit: observation.limit ?? sameWindow?.limit ?? null,
         resetAt,
       });
     }
@@ -251,7 +251,13 @@ export function recordGitHubApiCall(observation: GitHubApiObservation): void {
     const core = observation.resource === 'core' ? latestCore.get(observation.poolId) : undefined;
     poolState.set(`${observation.poolId}|${observation.resource}`, {
       ...observation,
-      ...(core ? { remaining: core.remaining, limit: core.limit, reset: core.resetAt / 1000 } : {}),
+      ...(core
+        ? {
+            remaining: core.remaining ?? undefined,
+            limit: core.limit ?? undefined,
+            reset: core.resetAt / 1000,
+          }
+        : {}),
       observedAt,
     });
   }
@@ -403,19 +409,29 @@ async function flushBatch(db: IDatabase): Promise<void> {
           `INSERT INTO github_api_pool_state (pool_id, resource, "limit", remaining, reset_at, observed_at)
            VALUES ($1, $2, $3, $4, $5, $6)
            ON CONFLICT (pool_id, resource) DO UPDATE SET
-             "limit" = excluded."limit", remaining = excluded.remaining,
-             reset_at = excluded.reset_at, observed_at = excluded.observed_at
+             "limit" = CASE
+               WHEN excluded.resource = 'core' AND excluded.reset_at = github_api_pool_state.reset_at
+               THEN COALESCE(excluded."limit", github_api_pool_state."limit")
+               ELSE excluded."limit"
+             END,
+             remaining = CASE
+               WHEN excluded.resource = 'core' AND excluded.reset_at = github_api_pool_state.reset_at
+                 AND github_api_pool_state.remaining IS NOT NULL
+                 AND (excluded.remaining IS NULL OR github_api_pool_state.remaining < excluded.remaining)
+               THEN github_api_pool_state.remaining
+               ELSE excluded.remaining
+             END,
+             reset_at = excluded.reset_at,
+             observed_at = CASE
+               WHEN excluded.resource = 'core' AND excluded.reset_at = github_api_pool_state.reset_at
+                 AND github_api_pool_state.observed_at > excluded.observed_at
+               THEN github_api_pool_state.observed_at
+               ELSE excluded.observed_at
+             END
            WHERE
              ((excluded.resource <> 'core' OR github_api_pool_state.reset_at IS NULL)
                AND github_api_pool_state.observed_at <= excluded.observed_at)
-             OR (excluded.resource = 'core' AND (
-               excluded.reset_at > github_api_pool_state.reset_at
-               OR (excluded.reset_at = github_api_pool_state.reset_at AND excluded.remaining IS NOT NULL
-                 AND (github_api_pool_state.remaining IS NULL
-                   OR excluded.remaining < github_api_pool_state.remaining
-                   OR (excluded.remaining = github_api_pool_state.remaining
-                     AND github_api_pool_state.observed_at <= excluded.observed_at)))
-             ))`,
+             OR (excluded.resource = 'core' AND excluded.reset_at >= github_api_pool_state.reset_at)`,
           [
             row.poolId,
             row.resource,

@@ -181,6 +181,48 @@ it('keeps the core reserve across out-of-order samples and independent writers',
   }
 });
 
+it.each([
+  [false, false],
+  [false, true],
+  [true, false],
+  [true, true],
+])(
+  'keeps the reserve with a partial core sample (partial first: %p, independent writers: %p)',
+  async (partialFirst, independentWriters) => {
+    const db = new SqliteAdapter(':memory:');
+    const now = Date.now();
+    const reset = Math.floor(now / 1000) + 60;
+    const sample = {
+      service: 'overseer',
+      poolId: 'shared-app',
+      resource: 'core',
+      status: 200,
+      reset,
+    } as const;
+    const complete = { ...sample, remaining: 1500, limit: 15000 };
+    const partial = { ...sample, remaining: 1498 };
+    try {
+      for (const observation of partialFirst ? [partial, complete] : [complete, partial]) {
+        recordGitHubApiCall(observation);
+        if (independentWriters) {
+          await flushGitHubApiMeter(db);
+          resetGitHubApiMeterForTests();
+        }
+      }
+      await flushGitHubApiMeter(db);
+      resetGitHubApiMeterForTests();
+      await expect(
+        assertPersistedGitHubPoolAvailable('shared-app', ['core'], db, now, true)
+      ).rejects.toThrow('github_core_quota_reserved');
+      expect((await db.query('SELECT remaining, "limit" FROM github_api_pool_state')).rows).toEqual(
+        [{ remaining: 1498, limit: 15000 }]
+      );
+    } finally {
+      await db.close();
+    }
+  }
+);
+
 describe('call-site attribution (bdc-xo#5449)', () => {
   it('normalizes expanded urls, route templates and shas (Test 1)', () => {
     expect(
