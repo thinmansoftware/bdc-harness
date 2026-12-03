@@ -62,6 +62,7 @@ import {
   type RequiredContextsResolution,
 } from './adapters/required-contexts';
 import { partitionBlockingRequiredContexts } from './required-context-gate';
+import { mergeHoldReason, OWNER_REWORKING_LABEL, RUN_BLOCKED_LABEL } from './merge-holds';
 import type {
   DiscoveredPullRequest,
   MergeCandidateDiscoveryDeps,
@@ -93,14 +94,7 @@ export const DEFAULT_DISCOVERY_MAX_PRS_PER_TICK = 100;
  * anything", never "this PR is not mergeable".
  */
 /** Label the lane patch-pr-body node puts on a PR opened from a non-PROCEED run. */
-export const RUN_BLOCKED_LABEL = 'run:blocked';
-
-/**
- * Label the work's owner sets while reworking the design
- * (WO-HARNESS-MERGE-OWNER-REWORKING-GUARD-01). Set and cleared only by the owner.
- * Not merge-hold: HOLD stays John's.
- */
-export const OWNER_REWORKING_LABEL = 'owner:reworking';
+export { RUN_BLOCKED_LABEL, OWNER_REWORKING_LABEL } from './merge-holds';
 
 export type MergeCandidateExclusionReason =
   | 'draft'
@@ -118,7 +112,9 @@ export type MergeCandidateExclusionReason =
   | 'evidence_mismatch'
   | 'already_a_run_candidate'
   | 'run_blocked'
-  | 'owner_reworking_label';
+  | 'owner_reworking_label'
+  | 'merge_hold_label'
+  | 'fallback_pr_title';
 
 export interface MergeCandidateExclusion {
   readonly owner: string;
@@ -456,8 +452,15 @@ export function classifyDiscoveredPullRequest(
   }
   const resolvedBases = watchedBases ?? resolveWatchedBaseBranchesForRepo(ownerRepo, policy);
   if (!resolvedBases.includes(pr.baseRef.trim().toLowerCase())) return 'base_branch_not_watched';
-  if (pr.labels?.includes(RUN_BLOCKED_LABEL)) return 'run_blocked';
-  if (pr.labels?.includes(OWNER_REWORKING_LABEL)) return 'owner_reworking_label';
+  const hold = mergeHoldReason(pr);
+  if (hold === 'run_blocked_label') return 'run_blocked';
+  if (
+    hold === 'owner_reworking_label' ||
+    hold === 'merge_hold_label' ||
+    hold === 'fallback_pr_title'
+  ) {
+    return hold;
+  }
   if (pr.reviewDecision !== 'APPROVED') return 'review_not_approved';
   return null;
 }
@@ -627,6 +630,10 @@ function detailFor(reason: MergeCandidateExclusionReason, pr: DiscoveredPullRequ
       return `pull request carries the ${RUN_BLOCKED_LABEL} label: its run ended BLOCKED and is not lane-verified`;
     case 'owner_reworking_label':
       return `pull request carries the ${OWNER_REWORKING_LABEL} label: its owner is reworking the design and has not cleared it`;
+    case 'merge_hold_label':
+      return 'pull request carries the merge-hold label';
+    case 'fallback_pr_title':
+      return 'pull request title carries the FALLBACK hold';
     default:
       return reason;
   }

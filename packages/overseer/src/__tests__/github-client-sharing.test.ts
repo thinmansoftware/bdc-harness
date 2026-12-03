@@ -5,6 +5,7 @@
  */
 import { generateKeyPairSync } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { takeGitHubCallSiteSummary } from '@archon/core/github/metering';
 import {
   createRealMergeOctokitClient,
   createRealOctokitClient,
@@ -88,6 +89,32 @@ afterEach(() => {
 });
 
 describe('shared GitHub clients', () => {
+  test('an unchanged PR is revalidated by ETag and a moved head replaces it', async () => {
+    takeGitHubCallSiteSummary();
+    const tags: (string | null)[] = [];
+    const probe = countingFetch();
+    const fakeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).includes('/access_tokens')) return probe.fetch(url, init);
+      tags.push(new Headers(init?.headers).get('if-none-match'));
+      if (tags.length === 2) return new Response(null, { status: 304 });
+      const head = tags.length === 1 ? 'first' : 'second';
+      return Response.json({ number: 12, head: { sha: head } }, { headers: { ETag: `"${head}"` } });
+    }) as typeof fetch;
+    const client = createRealOctokitClient('overseer', { fetch: fakeFetch });
+    const pull = { owner: 'thinmansoftware', repo: 'bdc-xo', pull_number: 12 };
+    expect((await client.pulls.get(pull)).data.head.sha).toBe('first');
+    expect((await client.pulls.get(pull)).data.head.sha).toBe('first');
+    expect((await client.pulls.get(pull)).data.head.sha).toBe('second');
+    expect(tags).toEqual([null, '"first"', '"first"']);
+    expect(takeGitHubCallSiteSummary().top).toContainEqual(
+      expect.objectContaining({
+        endpoint: 'GET /repos/{owner}/{repo}/pulls/{pull_number}',
+        calls: 3,
+        notModified: 1,
+      })
+    );
+  });
+
   test('2: twenty factory calls, one client, exactly one installation-token mint', async () => {
     const probe = countingFetch();
     const clients = Array.from({ length: 20 }, () =>

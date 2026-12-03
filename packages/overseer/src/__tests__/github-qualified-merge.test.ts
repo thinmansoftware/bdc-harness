@@ -115,6 +115,49 @@ function createOctokitMock(overrides: Partial<RealGitHubOctokitLike> = {}): Real
 }
 
 describe('real GitHub deps', () => {
+  test('held merge lookups defer evidence and fetch it after release', async () => {
+    let held = true;
+    const original = createOctokitMock();
+    const get = mock(async () => {
+      const { data } = await original.pulls.get({
+        owner: 'thinmansoftware',
+        repo: 'bdc-harness',
+        pull_number: 42,
+      });
+      return {
+        data: {
+          ...data,
+          labels: held ? [{ name: 'merge-hold' }] : [],
+          mergeable: held ? null : true,
+        },
+      };
+    });
+    const listFiles = mock(async () => ({ data: [{ filename: 'src/example.ts' }] }));
+    const listForRef = mock(async () => ({ data: { check_runs: [] } }));
+    const octokit = createOctokitMock({
+      pulls: { ...original.pulls, get, listFiles },
+      checks: { listForRef },
+    });
+    const find = createRealFindPullRequest(octokit);
+    const input = {
+      owner: 'thinmansoftware',
+      repo: 'bdc-harness',
+      prNumber: 42,
+      includeChangedFiles: true,
+      skipHeldMergeEvidence: true,
+    };
+
+    expect(await find(input)).toMatchObject({ headSha: 'a'.repeat(40), labels: ['merge-hold'] });
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(listForRef).not.toHaveBeenCalled();
+    expect(listFiles).not.toHaveBeenCalled();
+
+    held = false;
+    expect(await find(input)).toMatchObject({ labels: [], changedFilePaths: ['src/example.ts'] });
+    expect(listForRef).toHaveBeenCalledTimes(1);
+    expect(listFiles).toHaveBeenCalledTimes(1);
+  }, 15_000);
+
   test('finds a pull request by head branch and summarizes check runs', async () => {
     const list = mock(async () => ({
       data: [

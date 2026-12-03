@@ -145,6 +145,83 @@ it('a fresh process sees secondary backoff without corrupting measured quota or 
   }
 });
 
+it('keeps the core reserve across out-of-order samples and independent writers', async () => {
+  const db = new SqliteAdapter(':memory:');
+  const now = Date.now();
+  const reset = Math.floor(now / 1000) + 60;
+  const sample = (remaining: number, resetTime = reset): void =>
+    recordGitHubApiCall({
+      service: 'overseer',
+      poolId: 'shared-app',
+      resource: 'core',
+      status: 200,
+      remaining,
+      limit: 15000,
+      reset: resetTime,
+    });
+  const guard = () => assertPersistedGitHubPoolAvailable('shared-app', ['core'], db, now, true);
+  try {
+    sample(1499);
+    sample(1500);
+    await flushGitHubApiMeter(db);
+    resetGitHubApiMeterForTests();
+    await expect(guard()).rejects.toThrow('github_core_quota_reserved');
+
+    sample(1500);
+    await flushGitHubApiMeter(db);
+    resetGitHubApiMeterForTests();
+    await expect(guard()).rejects.toThrow('github_core_quota_reserved');
+
+    sample(15000, reset + 3600);
+    await flushGitHubApiMeter(db);
+    resetGitHubApiMeterForTests();
+    await expect(guard()).resolves.toBeUndefined();
+  } finally {
+    await db.close();
+  }
+});
+
+it.each([
+  [false, false],
+  [false, true],
+  [true, false],
+  [true, true],
+])(
+  'keeps the reserve with a partial core sample (partial first: %p, independent writers: %p)',
+  async (partialFirst, independentWriters) => {
+    const db = new SqliteAdapter(':memory:');
+    const now = Date.now();
+    const reset = Math.floor(now / 1000) + 60;
+    const sample = {
+      service: 'overseer',
+      poolId: 'shared-app',
+      resource: 'core',
+      status: 200,
+      reset,
+    } as const;
+    const complete = { ...sample, remaining: 1500, limit: 15000 };
+    const partial = { ...sample, remaining: 1498 };
+    const guard = () => assertPersistedGitHubPoolAvailable('shared-app', ['core'], db, now, true);
+    try {
+      recordGitHubApiCall(partialFirst ? partial : complete);
+      if (independentWriters) {
+        await flushGitHubApiMeter(db);
+        resetGitHubApiMeterForTests();
+      }
+      recordGitHubApiCall(partialFirst ? complete : partial);
+      await expect(guard()).rejects.toThrow('github_core_quota_reserved');
+      await flushGitHubApiMeter(db);
+      resetGitHubApiMeterForTests();
+      await expect(guard()).rejects.toThrow('github_core_quota_reserved');
+      expect((await db.query('SELECT remaining, "limit" FROM github_api_pool_state')).rows).toEqual(
+        [{ remaining: 1498, limit: 15000 }]
+      );
+    } finally {
+      await db.close();
+    }
+  }
+);
+
 describe('call-site attribution (bdc-xo#5449)', () => {
   it('normalizes expanded urls, route templates and shas (Test 1)', () => {
     expect(

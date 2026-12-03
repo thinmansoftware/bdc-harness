@@ -20,6 +20,7 @@ import {
   resolveServiceGitHubAuth,
 } from '@archon/core/github/service-identity';
 import { serviceGitHubFetchWithPermissionFallback } from '@archon/core/github/request';
+import { GitHubCoreQuotaReservedError } from '@archon/core/github/metering';
 import { judgeDutyOfficerItem, type DutyOfficerJudgeVerdict } from './duty-officer-judge';
 import {
   mintAppInstallationToken,
@@ -221,6 +222,8 @@ async function githubJson<T>(
   const response = await serviceGitHubFetchWithPermissionFallback({
     service: 'duty_officer',
     url: `https://api.github.com${path}`,
+    conditionalGet: true,
+    reserveCore: true,
     init: {
       method: options?.method,
       headers,
@@ -678,7 +681,11 @@ export async function tickDutyOfficerClock(
         await deps.postIssueComment(issue, nudgeBody());
       }
     } catch (error) {
-      log.error({ err: error }, 'duty_officer_github_nudge_failed');
+      if (error instanceof GitHubCoreQuotaReservedError) {
+        log.info('duty_officer_github_nudge_deferred_for_core_quota');
+      } else {
+        log.error({ err: error }, 'duty_officer_github_nudge_failed');
+      }
     }
   } catch (error) {
     log.error({ err: error }, 'duty_officer_clock_tick_failed');
