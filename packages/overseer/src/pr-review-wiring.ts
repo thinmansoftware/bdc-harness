@@ -22,7 +22,11 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as dispatch from '@archon/core/db/dispatch';
 import { PR_REVIEW_LOG_RECIPIENT } from '@archon/core/db/dispatch-routing';
-import { claimOverseerVerdict, finalizeOverseerVerdict } from '@archon/core/db/overseer';
+import {
+  claimOverseerVerdict,
+  finalizeOverseerVerdict,
+  recordMergeHoldRelease,
+} from '@archon/core/db/overseer';
 import { createLogger } from '@archon/paths';
 import {
   createRealFetchExactHeadPullRequestEvidence,
@@ -923,6 +927,7 @@ export function createRealIngestDeps(config: ReviewRouteConfig): IngestDeps {
   return {
     webhookSecret: config.webhookSecret,
     reviewerIdentity: config.reviewerIdentity,
+    recordHoldRelease: input => recordMergeHoldRelease({ ...input, source: 'webhook' }),
 
     // JUDGE LADDER BREAKER (#847). Records live in judge-ladder-health.ts
     // (process memory). The hourly notice rides Dispatch as an agent_message

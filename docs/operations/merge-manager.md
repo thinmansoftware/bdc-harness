@@ -18,7 +18,11 @@ A work order spec on `thinmansoftware/bdc-xo` `main` at `docs/work-orders/<WO-ID
 
 A missing spec (HTTP 404) is not a hold. Any other spec-read failure, including network errors, HTTP 5xx, authorization failures, rate limits, and decode failures, releases the claim with `merge_hold_unverified` and does not merge.
 
-A pull request label named exactly `merge-hold` (case-sensitive) holds any pull request, including ones that are not tied to a work order. The bridge records `merge_hold_label` and does not read a spec. Removing the label lets the next tick merge through the existing guards.
+A pull request label named exactly `merge-hold` (case-sensitive) holds any pull request, including ones that are not tied to a work order. The bridge records `merge_hold_label` and does not read a spec.
+
+A signature-verified removal records a wake-up in Dispatch for that repository, PR and head. The existing bridge can claim it on its next pass even while an earlier transient retry or held-PR cooldown is pending. The bridge still re-reads the current PR and applies every merge gate, including a re-added hold, before attempting the expected-head merge. The retry count, merge slot and quota rules continue to apply.
+
+The existing rotating discovery sweep can recover a missing delivery for an already-deferred, pending exact-head verdict. It uses the same metered PR timeline read for eligible candidates within the existing sweep. Delivery and discovery dedupe on the PR, head and GitHub event second. The verdict claim adopts a matching wake-up once. Dispatch retains the row and its dedupe key for audit, including when the verdict ceases to be pending and the wake-up can no longer act. A confirmed merge keeps the normal PR and success mailbox receipts.
 
 ## Worktree provenance holds
 

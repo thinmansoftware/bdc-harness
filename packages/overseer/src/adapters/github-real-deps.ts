@@ -44,7 +44,8 @@ import type {
 } from './required-contexts.ts';
 import { createDurableAttemptCounterStore } from './required-contexts-store';
 import { classifyRateLimitError } from '../github-rate-limit';
-import { mergeHoldReason } from '../merge-holds';
+import { MERGE_HOLD_LABEL, mergeHoldReason } from '../merge-holds';
+import type { MergeHoldTimelineReader } from '../merge-candidate-discovery';
 import {
   attachWorkflowAttempts,
   blockingFindingsAreCheckScoped,
@@ -85,6 +86,12 @@ interface FindPullRequestLogger {
 export interface FindPullRequestOptions {
   logger?: FindPullRequestLogger;
   now?: () => number;
+}
+
+interface PullRequestTimelineEvent {
+  event?: string | null;
+  created_at?: string | null;
+  label?: { name?: string | null } | null;
 }
 
 function isGitHubRateLimitError(error: unknown): boolean {
@@ -313,7 +320,7 @@ export interface RealGitHubOctokitLike {
       issue_number: number;
       per_page: number;
       page: number;
-    }): Promise<{ data: { event?: string | null; created_at?: string | null }[] }>;
+    }): Promise<{ data: PullRequestTimelineEvent[] }>;
     createComment(input: {
       owner: string;
       repo: string;
@@ -1811,6 +1818,28 @@ const DRAFT_EVIDENCE_PAGE_SIZE = 100;
  * Before the first event the PR was in the OPPOSITE state of that event; with no events it was never a
  * draft. Tie rule: an approval whose submitted_at EQUALS an event's time counts as given while a draft.
  */
+async function readCompletePullRequestTimeline(
+  octokit: RealGitHubOctokitLike,
+  input: { owner: string; repo: string; prNumber: number }
+): Promise<PullRequestTimelineEvent[] | null> {
+  const issues = octokit.issues;
+  if (!issues?.listEventsForTimeline) return null;
+  const events: PullRequestTimelineEvent[] = [];
+  for (let page = 1; page <= DRAFT_EVIDENCE_MAX_PAGES; page += 1) {
+    const batch = await issues.listEventsForTimeline({
+      owner: input.owner,
+      repo: input.repo,
+      issue_number: input.prNumber,
+      per_page: DRAFT_EVIDENCE_PAGE_SIZE,
+      page,
+    });
+    const data = batch.data ?? [];
+    events.push(...data);
+    if (data.length < DRAFT_EVIDENCE_PAGE_SIZE) return events;
+  }
+  return null;
+}
+
 export async function approvalGivenWhileDraft(
   octokit: RealGitHubOctokitLike,
   input: {
@@ -1822,40 +1851,21 @@ export async function approvalGivenWhileDraft(
   }
 ): Promise<'approval_given_while_draft' | 'pr_approval_state_unknown' | null> {
   // Called through their objects (never detached) so a real client method keeps its receiver.
-  const issues = octokit.issues;
-  if (!issues?.listEventsForTimeline || !octokit.pulls.listReviews) {
+  if (!octokit.pulls.listReviews) return 'pr_approval_state_unknown';
+  const transitions: { atMs: number; toDraft: boolean }[] = [];
+  let timeline: PullRequestTimelineEvent[] | null;
+  try {
+    timeline = await readCompletePullRequestTimeline(octokit, input);
+  } catch {
     return 'pr_approval_state_unknown';
   }
-
-  const transitions: { atMs: number; toDraft: boolean }[] = [];
-  let eventsComplete = false;
-  for (let page = 1; page <= DRAFT_EVIDENCE_MAX_PAGES; page += 1) {
-    let data: { event?: string | null; created_at?: string | null }[];
-    try {
-      const batch = await issues.listEventsForTimeline?.({
-        owner: input.owner,
-        repo: input.repo,
-        issue_number: input.prNumber,
-        per_page: DRAFT_EVIDENCE_PAGE_SIZE,
-        page,
-      });
-      if (!batch) return 'pr_approval_state_unknown';
-      data = batch.data ?? [];
-    } catch {
-      return 'pr_approval_state_unknown';
-    }
-    for (const event of data) {
-      if (event.event !== 'convert_to_draft' && event.event !== 'ready_for_review') continue;
-      const atMs = Date.parse(event.created_at ?? '');
-      if (!Number.isFinite(atMs)) return 'pr_approval_state_unknown';
-      transitions.push({ atMs, toDraft: event.event === 'convert_to_draft' });
-    }
-    if (data.length < DRAFT_EVIDENCE_PAGE_SIZE) {
-      eventsComplete = true;
-      break;
-    }
+  if (timeline === null) return 'pr_approval_state_unknown';
+  for (const event of timeline) {
+    if (event.event !== 'convert_to_draft' && event.event !== 'ready_for_review') continue;
+    const atMs = Date.parse(event.created_at ?? '');
+    if (!Number.isFinite(atMs)) return 'pr_approval_state_unknown';
+    transitions.push({ atMs, toDraft: event.event === 'convert_to_draft' });
   }
-  if (!eventsComplete) return 'pr_approval_state_unknown';
 
   const gateLogin = (input.reviewGateLogin ?? resolveReviewGateLogin()).toLowerCase();
   let latestApprovalMs: number | null = null;
@@ -3065,7 +3075,7 @@ function sanitizeLookupError(text: string): string {
  */
 export function createRealGitHubClientDeps(
   octokit: RealGitHubOctokitLike = createRealOctokitClient()
-): GitHubClientDeps {
+): GitHubClientDeps & MergeHoldTimelineReader {
   const commentAuthorLogin = resolveReviewGateLogin();
   // Call-time PAT client, copied from createRealFetchExactHeadPullRequestEvidence.
   // Used only as the second identity for the required-contexts lookup.
@@ -3268,6 +3278,23 @@ export function createRealGitHubClientDeps(
     },
     approvePullRequest: createRealApprovePullRequest(octokit),
     listOpenPullRequests: createRealListOpenPullRequests(octokit),
+    async readMergeHoldRemoval(input): Promise<string | null> {
+      const timeline = await readCompletePullRequestTimeline(octokit, input);
+      let latest: { at: number; removed: boolean } | null = null;
+      for (const event of timeline ?? []) {
+        if (
+          event.label?.name !== MERGE_HOLD_LABEL ||
+          (event.event !== 'labeled' && event.event !== 'unlabeled')
+        )
+          continue;
+        const at = Date.parse(event.created_at ?? '');
+        if (!Number.isFinite(at)) return null;
+        if (latest === null || at >= latest.at) {
+          latest = { at, removed: event.event === 'unlabeled' };
+        }
+      }
+      return latest?.removed ? new Date(latest.at).toISOString() : null;
+    },
     // Sibling check of the merge gate (WO-HARNESS-SIBLING-WO-PR-HOLD-AFTER-MERGE-01): two reads per
     // merge candidate (the PR itself and the 30 most recently updated closed PRs of its repository).
     readSiblingMergeContext: async (input): Promise<SiblingMergeContextData> => {

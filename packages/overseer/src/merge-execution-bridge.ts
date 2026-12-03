@@ -88,7 +88,7 @@ export type MergeExecutionRepoConfig = Readonly<Record<string, { readonly baseBr
 
 export interface MergeExecutionBridgeStore {
   listUnactionedVerdicts(): Promise<OverseerVerdictRow[]>;
-  claimVerdict(verdictId: string): Promise<boolean>;
+  claimVerdict(verdictId: string, holdReleaseId?: string): Promise<boolean>;
   releaseVerdictClaim(verdictId: string, reason: string): Promise<boolean>;
   deferVerdictClaim?(verdictId: string, reason: string, notBefore: string): Promise<boolean>;
   getRunById(runId: string): Promise<OverseerWatchRun | null>;
@@ -1743,14 +1743,21 @@ export async function runMergeExecutionBridgeOnce(
   let notesThisSweep = 0;
   for (const verdict of verdicts) {
     if (verdict.proposed_action !== FLAG_MERGE_READY) continue;
-    if (options.heldPollAfter?.has(verdict.id)) continue;
+    const releaseId = verdict.merge_hold_release_id;
+    if (options.heldPollAfter?.has(verdict.id) && !releaseId) continue;
     queuePosition += 1;
     if (noteOnly) {
       if (notesThisSweep >= QUEUE_NOTE_MAX_PER_SWEEP) break;
       if (await noteQueuedVerdict(options, verdict, repoPolicy, queuePosition)) notesThisSweep += 1;
       continue;
     }
-    if (!(await options.store.claimVerdict(verdict.id))) continue;
+    const claimed = releaseId
+      ? await options.store.claimVerdict(verdict.id, releaseId)
+      : await options.store.claimVerdict(verdict.id);
+    if (!claimed) continue;
+    if (releaseId) {
+      log.info({ verdictId: verdict.id, releaseId }, 'merge-coordinator.hold_release_recheck');
+    }
     try {
       const outcome = await mergeClaimedVerdict(options, verdict, repoPolicy, queuePosition);
       if (outcome === 'stop') break;
