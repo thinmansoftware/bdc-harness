@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'crypto';
 import { createLogger } from '@archon/paths';
 import { getDatabase } from './connection';
+import { createAuthenticatedMessage, normalizeDispatchSubjectKey } from './dispatch';
+import { PR_REVIEW_LOG_RECIPIENT } from './dispatch-routing';
 
 const log = createLogger('db/overseer');
 
@@ -566,18 +568,126 @@ export interface OverseerVerdictRow {
   merge_attempts: number;
   merge_not_before: string | null;
   merge_last_transient_reason: string | null;
+  merge_hold_release_id?: string | null;
 }
+
+const HOLD_RELEASE_PREFIX = 'overseer:merge-hold-release:';
+
+export interface MergeHoldReleaseSubject {
+  owner: string;
+  repo: string;
+  prNumber: number;
+  headSha: string;
+}
+
+// GitHub exposes one-second timestamps in both the delivery and the timeline.
+// The common key dedupes those two sources; the end of that second is the
+// latest possible event time when comparing with a millisecond DB timestamp.
+export async function recordMergeHoldRelease(
+  input: MergeHoldReleaseSubject & { removedAt: string; source: 'webhook' | 'discovery' }
+): Promise<string | null> {
+  const observed = Date.parse(input.removedAt);
+  if (
+    !Number.isSafeInteger(input.prNumber) ||
+    input.prNumber < 1 ||
+    !/^[a-f0-9]{40}$/i.test(input.headSha) ||
+    !Number.isFinite(observed) ||
+    observed > Date.now()
+  )
+    return null;
+  let subjectKey: string;
+  try {
+    subjectKey = normalizeDispatchSubjectKey(`gh:${input.owner}/${input.repo}#${input.prNumber}`);
+  } catch {
+    return null;
+  }
+  const second = Math.floor(observed / 1000) * 1000;
+  const removedAt = new Date(second).toISOString();
+  const subject = HOLD_RELEASE_PREFIX + subjectKey.slice(3) + '@' + input.headSha.toLowerCase();
+  const message = await createAuthenticatedMessage(
+    { kind: 'system', sender: 'overseer' },
+    {
+      subject_key: subjectKey,
+      repeat_reason: 'merge_hold_removed',
+      correlation_id: subject,
+      idempotency_key: subject + ':' + removedAt,
+      task_type: 'agent_message',
+      recipient: PR_REVIEW_LOG_RECIPIENT,
+      not_before: new Date(second + 999).toISOString(),
+      body: JSON.stringify({ kind: 'merge_hold_release', ...input, removedAt }),
+    }
+  );
+  return message.id;
+}
+
+// Prefer the durable PR URL; older discovery rows carry the same identity in
+// their run ID. A verdict with neither identity uses its ordinary due path.
+function verdictPrKey(alias: 'v' | 'newer'): string {
+  return `CASE
+  WHEN LOWER(${alias}.pr_url) LIKE 'https://github.com/%/pull/%'
+    THEN REPLACE(SUBSTR(LOWER(${alias}.pr_url), 20), '/pull/', '#')
+  WHEN CAST(${alias}.run_id AS TEXT) LIKE 'pr-discovery:%'
+    THEN SUBSTR(LOWER(CAST(${alias}.run_id AS TEXT)), 14)
+  WHEN LOWER(${alias}.wo_id) LIKE 'gh:%#%'
+    THEN SUBSTR(LOWER(${alias}.wo_id), 4)
+  ELSE NULL END`;
+}
+const VERDICT_PR_KEY = verdictPrKey('v');
+// Do not let an older pending row wake the same exact head after a newer
+// verdict has recorded a final or ambiguous outcome.
+const LATEST_EXACT_HEAD_VERDICT = `NOT EXISTS (
+  SELECT 1 FROM overseer_verdicts newer
+  WHERE LOWER(newer.head_sha) = LOWER(v.head_sha)
+    AND (${verdictPrKey('newer')}) = (${VERDICT_PR_KEY})
+    AND (newer.created_at > v.created_at OR (newer.created_at = v.created_at AND newer.id > v.id))
+)`;
+const ELIGIBLE_HOLD_RELEASE = `d.status = 'queued'
+  AND d.sender_principal_id = 'system:overseer'
+  AND d.recipient = '${PR_REVIEW_LOG_RECIPIENT}'
+  AND d.task_type = 'agent_message'
+  AND d.subject_key = 'gh:' || (${VERDICT_PR_KEY})
+  AND d.correlation_id = '${HOLD_RELEASE_PREFIX}' || (${VERDICT_PR_KEY}) || '@' || LOWER(v.head_sha)
+  AND d.not_before >= v.updated_at
+  AND ${LATEST_EXACT_HEAD_VERDICT}`;
 
 export async function listUnactionedFlagMergeReadyVerdicts(): Promise<OverseerVerdictRow[]> {
   const now = new Date().toISOString();
   const result = await getDatabase().query<OverseerVerdictRow>(
-    `SELECT * FROM overseer_verdicts
-     WHERE proposed_action = 'flag_merge_ready' AND actioned_at IS NULL
-       AND (merge_not_before IS NULL OR merge_not_before <= $1)
+    `WITH pending AS (
+       SELECT v.*, (
+         SELECT d.id FROM agent_dispatch_messages d WHERE ${ELIGIBLE_HOLD_RELEASE}
+         ORDER BY d.not_before DESC, d.id DESC LIMIT 1
+       ) AS merge_hold_release_id
+       FROM overseer_verdicts v
+       WHERE v.proposed_action = 'flag_merge_ready' AND v.actioned_at IS NULL
+     )
+     SELECT * FROM pending
+     WHERE merge_not_before IS NULL OR merge_not_before <= $1 OR merge_hold_release_id IS NOT NULL
      ORDER BY created_at ASC`,
     [now]
   );
   return [...result.rows];
+}
+
+/** Only an already-deferred, pending verdict can spend a recovery timeline read. */
+export async function findMergeHoldRecoveryBoundary(
+  input: MergeHoldReleaseSubject
+): Promise<string | Date | null> {
+  const result = await getDatabase().query<{ updated_at: string | Date }>(
+    `SELECT v.updated_at FROM overseer_verdicts v
+     WHERE v.proposed_action = 'flag_merge_ready' AND v.actioned_at IS NULL
+       AND v.merge_not_before > $1 AND LOWER(v.head_sha) = $2
+       AND (${VERDICT_PR_KEY}) = $3
+       AND ${LATEST_EXACT_HEAD_VERDICT}
+       AND NOT EXISTS (SELECT 1 FROM agent_dispatch_messages d WHERE ${ELIGIBLE_HOLD_RELEASE})
+     ORDER BY v.updated_at DESC LIMIT 1`,
+    [
+      new Date().toISOString(),
+      input.headSha.toLowerCase(),
+      `${input.owner}/${input.repo}#${input.prNumber}`.toLowerCase(),
+    ]
+  );
+  return result.rows[0]?.updated_at ?? null;
 }
 
 export async function deferVerdictClaimForMergeExecution(
@@ -707,9 +817,40 @@ export async function releaseOverseerMergeSlot(verdictId: string): Promise<void>
   );
 }
 
-export async function claimVerdictForMergeExecution(verdictId: string): Promise<boolean> {
+export async function claimVerdictForMergeExecution(
+  verdictId: string,
+  holdReleaseId?: string
+): Promise<boolean> {
   const now = new Date().toISOString();
-  const result = await getDatabase().query(
+  const db = getDatabase();
+  if (holdReleaseId) {
+    // Taking the existing verdict claim and adopting the hint must be atomic.
+    // A second worker cannot use a stale list result after the first defers.
+    return db.withTransaction(
+      async query => {
+        const claim = await query(
+          `UPDATE overseer_verdicts AS v
+         SET actioned_at = $2, mutation_sent = false, action_reason = 'processing', updated_at = $2
+         WHERE v.id = $1 AND v.actioned_at IS NULL AND v.proposed_action = 'flag_merge_ready'
+           AND EXISTS (SELECT 1 FROM agent_dispatch_messages d
+                       WHERE d.id = $3 AND ${ELIGIBLE_HOLD_RELEASE})`,
+          [verdictId, now, holdReleaseId]
+        );
+        if (claim.rowCount !== 1) return false;
+        const adopted = await query(
+          `UPDATE agent_dispatch_messages
+         SET status = 'done', completed_at = $2,
+             result_body = $3
+         WHERE id = $1 AND status = 'queued'`,
+          [holdReleaseId, now, JSON.stringify({ verdictId, disposition: 'merge_recheck_claimed' })]
+        );
+        if (adopted.rowCount !== 1) throw new Error('merge_hold_release_claim_lost');
+        return true;
+      },
+      { immediate: true }
+    );
+  }
+  const result = await db.query(
     `UPDATE overseer_verdicts
      SET actioned_at = $2, mutation_sent = false, action_reason = 'processing', updated_at = $2
      WHERE id = $1 AND actioned_at IS NULL`,

@@ -28,6 +28,7 @@
  * the route, submitting a live review, and merging remain separately gated.
  */
 import { checkGitHubWebhookSignature } from '@archon/adapters/forge/github/webhook-signature';
+import type { MergeHoldReleaseSubject } from '@archon/core/db/overseer';
 import { createLogger } from '@archon/paths';
 import type { JudgeLadderBreaker } from './judge-ladder-health';
 
@@ -70,11 +71,13 @@ export interface IngestResult {
 /** Minimal shape of the inbound pull_request webhook payload. */
 export interface PullRequestWebhookPayload {
   action?: string;
+  label?: { name?: string };
   number?: number;
   pull_request?: {
     number?: number;
     draft?: boolean;
     state?: string;
+    updated_at?: string;
     head?: { sha?: string; ref?: string };
     base?: { ref?: string; sha?: string };
     user?: { login?: string; type?: string };
@@ -406,6 +409,9 @@ export interface IngestDeps {
    * against this; a match is refused before any reviewer invocation.
    */
   reviewerIdentity: string;
+  recordHoldRelease?(
+    input: MergeHoldReleaseSubject & { removedAt: string }
+  ): Promise<string | null>;
   /** Prior review work for (owner, repo, prNumber), newest first. */
   listPriorReviewWork(input: {
     owner: string;
@@ -629,6 +635,50 @@ export async function ingestPullRequestEvent(
 
   if (request.eventType !== 'pull_request') {
     return finishIgnored(deps, deliveryId, 'ignored_event', 'event_type_not_pull_request');
+  }
+  if (
+    payload.action === 'unlabeled' &&
+    payload.label?.name === 'merge-hold' &&
+    deps.recordHoldRelease
+  ) {
+    const pr = payload.pull_request;
+    const owner = payload.repository?.owner?.login;
+    const repo = payload.repository?.name;
+    const fullName = payload.repository?.full_name;
+    const headSha = pr?.head?.sha;
+    if (
+      typeof owner !== 'string' ||
+      typeof repo !== 'string' ||
+      typeof fullName !== 'string' ||
+      fullName.toLowerCase() !== `${owner}/${repo}`.toLowerCase() ||
+      pr?.state !== 'open' ||
+      pr.draft ||
+      typeof pr.number !== 'number' ||
+      (payload.number !== undefined && payload.number !== pr.number) ||
+      typeof headSha !== 'string' ||
+      typeof pr.updated_at !== 'string'
+    ) {
+      return finishIgnored(deps, deliveryId, 'ignored_event', 'invalid_hold_release_context');
+    }
+    const messageId = await deps.recordHoldRelease({
+      owner,
+      repo,
+      headSha,
+      prNumber: pr.number,
+      removedAt: pr.updated_at,
+    });
+    if (!messageId) {
+      return finishIgnored(deps, deliveryId, 'ignored_event', 'invalid_hold_release_identity');
+    }
+    // A recorded wake-up is the receipt for this delivery. Neither review
+    // work nor a GitHub read is needed at ingress.
+    return {
+      disposition: 'queued',
+      status: 200,
+      reason: 'merge_hold_release_recorded',
+      messageId,
+      headSha,
+    };
   }
   if (!isReviewableAction(payload.action)) {
     return finishIgnored(deps, deliveryId, 'ignored_event', 'action_not_reviewable');

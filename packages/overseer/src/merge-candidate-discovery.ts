@@ -49,6 +49,11 @@
  */
 import { createLogger } from '@archon/paths';
 import {
+  findMergeHoldRecoveryBoundary,
+  recordMergeHoldRelease,
+  type MergeHoldReleaseSubject,
+} from '@archon/core/db/overseer';
+import {
   hasRepoPolicyEntry,
   LEGACY_ALLOWED_BASES_ENV,
   MERGE_MANAGER_REPO_POLICY_ENV,
@@ -71,6 +76,10 @@ import type {
 } from './types.ts';
 
 const log = createLogger('overseer/merge-candidate-discovery');
+
+export interface MergeHoldTimelineReader {
+  readMergeHoldRemoval?(input: MergeHoldReleaseSubject): Promise<string | null>;
+}
 
 /** Base branches evaluated when none are configured. Mirrors MERGE_MANAGER_ALLOWED_BASES. */
 export const DEFAULT_WATCHED_BASE_BRANCHES = ['dev', 'staging'] as const;
@@ -917,7 +926,7 @@ function unavailable(
  * outage must never look like "there is nothing to merge".
  */
 export async function discoverMergeCandidates(
-  deps: MergeCandidateDiscoveryDeps,
+  deps: MergeCandidateDiscoveryDeps & MergeHoldTimelineReader,
   options: DiscoverMergeCandidatesOptions = {}
 ): Promise<MergeCandidateDiscoveryResult> {
   const logger = options.logger ?? log;
@@ -1143,6 +1152,31 @@ export async function discoverMergeCandidates(
         continue;
       }
 
+      if (deps.readMergeHoldRemoval && evidence.labels && !evidence.labels.includes('merge-hold')) {
+        const subject = {
+          owner: pr.owner,
+          repo: pr.repo,
+          prNumber: pr.prNumber,
+          headSha: pr.headSha,
+        };
+        try {
+          const boundary = await findMergeHoldRecoveryBoundary(subject);
+          if (boundary !== null) {
+            const removedAt = await deps.readMergeHoldRemoval(subject);
+            const from = boundary instanceof Date ? boundary.getTime() : Date.parse(boundary);
+            if (removedAt !== null && Date.parse(removedAt) + 999 >= from) {
+              await recordMergeHoldRelease({ ...subject, removedAt, source: 'discovery' });
+            }
+          }
+        } catch (error) {
+          // A missing timeline or DB read leaves the ordinary due path intact.
+          warnVia(
+            logger,
+            { ...subject, err: errorMessage(error) },
+            'merge-coordinator.hold_release_discovery_failed'
+          );
+        }
+      }
       candidates.push(buildDiscoveredCandidateRecord(pr, evidence));
     }
   }

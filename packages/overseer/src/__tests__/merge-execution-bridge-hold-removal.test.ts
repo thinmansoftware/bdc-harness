@@ -194,6 +194,7 @@ function fixture() {
   let deletionId = randomUUID();
   let timeline: TimelineEvent[] = [];
   let githubRequests = 0;
+  const heldPollAfter = new Map<string, number>();
   const comments: { body: string; authorLogin: string }[] = [];
   const state: PullRequestEvidence = {
     exists: true,
@@ -314,6 +315,7 @@ function fixture() {
   const bridge = (maxMergesPerHour?: number) =>
     runMergeExecutionBridgeOnce({
       github,
+      heldPollAfter,
       readRunEvents: listRunEventsForOverseer,
       findOriginatingRun: input =>
         findOriginatingRunForPullRequest(input, listOriginatingRunCandidates),
@@ -338,7 +340,7 @@ function fixture() {
   function removeHold({ usableTimeline = true, next = false } = {}): void {
     if (next) {
       deletionId = randomUUID();
-      removedAt = new Date(Date.parse(removedAt) + 30_000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+      removedAt = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
     }
     state.labels = [];
     if (usableTimeline)
@@ -373,8 +375,7 @@ function fixture() {
 }
 
 async function operatorRows() {
-  const rows = await listMessages({ recipient: 'operator', limit: 50 });
-  return rows.filter(row => row.sender === 'overseer');
+  return listMessages({ recipient: 'operator', limit: 50 });
 }
 
 async function expectOneMerge(f: ReturnType<typeof fixture>): Promise<void> {
@@ -454,9 +455,9 @@ bunTest(
       await seedVerdict();
       const f = fixture();
       f.removeHold();
-      await f.send();
-      await f.send();
       await f.sweep();
+      await f.send();
+      await f.send();
       await restart(async () => {
         await Promise.all([f.bridge(), f.bridge()]);
         await f.send();
@@ -464,6 +465,11 @@ bunTest(
         await f.bridge();
         expect((await verdict()).merge_attempts).toBe(1);
         await expectOneMerge(f);
+        expect(
+          await getDatabase().query(
+            "SELECT status FROM agent_dispatch_messages WHERE correlation_id LIKE 'overseer:merge-hold-release:%'"
+          )
+        ).toMatchObject({ rows: [{ status: 'done' }] });
       });
     });
     await withStore(async () => {
@@ -524,9 +530,10 @@ bunTest(
         if (gate === 'slot') {
           const from = new Date(Date.now() - 60_000).toISOString();
           await getDatabase().query(
-            "INSERT INTO overseer_verdicts (id, run_id, wo_id, head_sha, actioned_at, mutation_sent, action_reason) VALUES ('occupied', $1, $2, $3, $4, true, 'merge_executed')",
-            [RUN, WO, 'e'.repeat(40), from]
+            "INSERT INTO overseer_verdicts (id, run_id, wo_id, head_sha) VALUES ('occupied', $1, $2, $3)",
+            [RUN, WO, 'e'.repeat(40)]
           );
+          expect(await reserveOverseerMergeSlot('occupied', from, 1)).toBe(true);
         }
         await f.bridge(gate === 'slot' ? 1 : undefined);
         expect(f.mergePullRequest).toHaveBeenCalledTimes(0);
@@ -637,14 +644,16 @@ bunTest(
         }
         expect(bridgeRequests).toBeLessThanOrEqual(normalRequests);
         expect(f.findPullRequest.mock.calls.length).toBeLessThanOrEqual(normalChecks);
+        expect(f.findPullRequest).toHaveBeenCalledTimes(1);
         const beforeSweep = f.readTimeline.mock.calls.length;
         await f.sweep();
         expect(f.readTimeline.mock.calls.length - beforeSweep).toBe(0);
         const beforeReplay = f.requests();
+        const checksBeforeReplay = f.findPullRequest.mock.calls.length;
         await f.send();
         await f.bridge();
         expect(f.requests() - beforeReplay).toBe(0);
-        expect(f.findPullRequest.mock.calls.length).toBe(1);
+        expect(f.findPullRequest).toHaveBeenCalledTimes(checksBeforeReplay);
         expect(await verdict()).toMatchObject({
           merge_attempts: 2,
           merge_last_transient_reason: 'pr_context_fetch_failed',
@@ -671,9 +680,18 @@ bunTest('Test 8: recorded terminal, confirmed or ambiguous outcomes stay final',
         prUrl: PR_URL,
       });
       const before = await verdict();
+      const db = getDatabase();
+      const past = new Date(Date.now() - 180_000).toISOString();
+      await db.query(
+        "INSERT INTO remote_agent_workflow_runs (id, conversation_id, workflow_name, user_message, status) VALUES ('pr-discovery:older', 'fixture-conversation', 'pr-discovery', '', 'completed')"
+      );
+      await db.query(
+        "INSERT INTO overseer_verdicts (id, run_id, wo_id, head_sha, proposed_action, pr_url, merge_not_before, created_at, updated_at) VALUES ('older', 'pr-discovery:older', $1, $2, 'flag_merge_ready', $3, $4, $5, $5)",
+        [`gh:${OWNER}/${REPO}#${NUMBER}`, HEAD, PR_URL, (await verdict()).merge_not_before, past]
+      );
       const existingNotices = await operatorRows();
       const f = fixture();
-      f.removeHold();
+      f.removeHold({ next: true });
       await f.send();
       await f.sweep();
       const beforeBridge = f.findPullRequest.mock.calls.length;
@@ -681,6 +699,9 @@ bunTest('Test 8: recorded terminal, confirmed or ambiguous outcomes stay final',
       expect(f.findPullRequest.mock.calls.length).toBe(beforeBridge);
       expect(f.mergePullRequest).toHaveBeenCalledTimes(0);
       expect(await verdict()).toEqual(before);
+      expect(
+        await db.query("SELECT actioned_at, updated_at FROM overseer_verdicts WHERE id = 'older'")
+      ).toMatchObject({ rows: [{ actioned_at: null, updated_at: past }] });
       expect(await operatorRows()).toEqual(existingNotices);
     });
   }
