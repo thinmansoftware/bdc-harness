@@ -6,6 +6,7 @@ import type { QueryResult } from './adapters/types';
 import { withOverseerControlPlaneImmediateTransaction } from './overseer-control-plane-sqlite';
 import {
   DispatchNonSystemCapability,
+  DispatchPrincipalAuthError,
   resolveDispatchSenderCapability,
   type DispatchCreationAuthority,
 } from './dispatch-sender-authority';
@@ -440,10 +441,9 @@ export interface CreateAuthenticatedMessageData {
   collapse_repeats?: boolean;
 }
 
-function bindSenderContext(context: DispatchSenderContext): {
-  sender: string;
-  sender_principal_id: string | null;
-} {
+function bindSenderContext(
+  context: DispatchSenderContext
+): ReturnType<typeof resolveDispatchSenderCapability> {
   if ('kind' in context && context.kind === 'system') {
     const sender = context.sender;
     // Runtime mirror of FixedDispatchSystemSender (dispatch-sender-authority.ts):
@@ -1089,10 +1089,37 @@ function newestFirstOrder(): string {
     : 'ORDER BY COALESCE(seq, rowid) DESC';
 }
 
+function assertDispatchRecipientAllowed(
+  sendTo: readonly string[] | undefined,
+  recipient: string
+): void {
+  if (sendTo !== undefined && !sendTo.includes(canonicalizePrincipal(recipient))) {
+    throw new DispatchPrincipalAuthError('dispatch_recipient_selector_forbidden', 403);
+  }
+}
+
+async function authorizeDispatchRecipient(
+  query: DispatchQueryExecutor,
+  sendTo: readonly string[] | undefined,
+  recipient: string
+): Promise<void> {
+  if (sendTo === undefined) return;
+  for (const principalId of sendTo) {
+    if (!(await getDispatchPrincipal(query, principalId))) {
+      throw new DispatchPrincipalAuthError(
+        'dispatch_principal_config_invalid',
+        500,
+        'dispatch_principal_config_unknown_send_to'
+      );
+    }
+  }
+  assertDispatchRecipientAllowed(sendTo, recipient);
+}
+
 async function createAuthenticatedMessageWithQuery(
   query: DispatchQueryExecutor,
   input: {
-    bound: { sender: string; sender_principal_id: string | null };
+    bound: ReturnType<typeof bindSenderContext>;
     data: CreateAuthenticatedMessageData;
   },
   supersedesId: string | null = null
@@ -1102,9 +1129,13 @@ async function createAuthenticatedMessageWithQuery(
   const senderPrincipalId = bound.sender_principal_id;
   const sender = bound.sender;
 
+  await authorizeDispatchRecipient(query, bound.send_to, data.recipient);
   const existing = await findIdempotentMessage(query, data.idempotency_key, bound);
   const existingRow = existing.rows[0];
-  if (existingRow) return normalizeMessage(existingRow);
+  if (existingRow) {
+    assertDispatchRecipientAllowed(bound.send_to, existingRow.recipient);
+    return normalizeMessage(existingRow);
+  }
 
   const subjectKey =
     data.subject_key == null ? null : normalizeDispatchSubjectKey(data.subject_key);
@@ -1173,6 +1204,7 @@ async function createAuthenticatedMessageWithQuery(
   const conflict = await findIdempotentMessage(query, data.idempotency_key, bound);
   const conflictRow = conflict.rows[0];
   if (!conflictRow) throw new Error('dispatch_idempotency_namespace_conflict');
+  assertDispatchRecipientAllowed(bound.send_to, conflictRow.recipient);
   return normalizeMessage(conflictRow);
 }
 
@@ -2555,8 +2587,12 @@ export async function supersedeMessage(data: {
       'SELECT * FROM agent_dispatch_messages WHERE supersedes_id = $1',
       [data.id]
     );
-    if (existingReplacement.rows[0])
-      return { ok: true, message: normalizeMessage(existingReplacement.rows[0]) };
+    const storedReplacement = existingReplacement.rows[0];
+    if (storedReplacement) {
+      await authorizeDispatchRecipient(query, bound.send_to, data.replacement.recipient);
+      assertDispatchRecipientAllowed(bound.send_to, storedReplacement.recipient);
+      return { ok: true, message: normalizeMessage(storedReplacement) };
+    }
     const replacement = await createAuthenticatedMessageWithQuery(
       query,
       {
