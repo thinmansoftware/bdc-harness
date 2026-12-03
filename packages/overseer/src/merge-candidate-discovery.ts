@@ -1152,7 +1152,7 @@ export async function discoverMergeCandidates(
         continue;
       }
 
-      if (deps.readMergeHoldRemoval && evidence.labels && !evidence.labels.includes('merge-hold')) {
+      if (deps.readMergeHoldRemoval && evidence.labels && !mergeHoldReason(evidence)) {
         const subject = {
           owner: pr.owner,
           repo: pr.repo,

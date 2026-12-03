@@ -44,7 +44,7 @@ import type {
 } from './required-contexts.ts';
 import { createDurableAttemptCounterStore } from './required-contexts-store';
 import { classifyRateLimitError } from '../github-rate-limit';
-import { mergeHoldReason } from '../merge-holds';
+import { MERGE_HOLD_LABEL, mergeHoldReason } from '../merge-holds';
 import type { MergeHoldTimelineReader } from '../merge-candidate-discovery';
 import {
   attachWorkflowAttempts,
@@ -3283,7 +3283,7 @@ export function createRealGitHubClientDeps(
       let latest: { at: number; removed: boolean } | null = null;
       for (const event of timeline ?? []) {
         if (
-          event.label?.name !== 'merge-hold' ||
+          event.label?.name !== MERGE_HOLD_LABEL ||
           (event.event !== 'labeled' && event.event !== 'unlabeled')
         )
           continue;

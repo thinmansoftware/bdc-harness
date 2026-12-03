@@ -31,6 +31,7 @@ import { checkGitHubWebhookSignature } from '@archon/adapters/forge/github/webho
 import type { MergeHoldReleaseSubject } from '@archon/core/db/overseer';
 import { createLogger } from '@archon/paths';
 import type { JudgeLadderBreaker } from './judge-ladder-health';
+import { MERGE_HOLD_LABEL } from './merge-holds';
 
 const log = createLogger('overseer/pr-review-ingest');
 
@@ -638,7 +639,7 @@ export async function ingestPullRequestEvent(
   }
   if (
     payload.action === 'unlabeled' &&
-    payload.label?.name === 'merge-hold' &&
+    payload.label?.name === MERGE_HOLD_LABEL &&
     deps.recordHoldRelease
   ) {
     const pr = payload.pull_request;
