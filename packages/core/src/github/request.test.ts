@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'bun:test';
 import { generateKeyPairSync } from 'node:crypto';
+import { getDatabase } from '../db/connection';
 import { serviceGitHubFetch, serviceGitHubFetchWithPermissionFallback } from './request';
 import {
   assertGitHubPoolAvailable,
@@ -64,6 +65,77 @@ it('reserves a low core pool for critical reads until its reset', async () => {
     assertPersistedGitHubPoolAvailable('user-pat', ['core'], undefined, reset * 1000, true)
   ).resolves.toBeUndefined();
   expect(calls).toBe(4);
+});
+
+it('refuses a background GET with the larger same-window limit in either writer order', async () => {
+  const reset = Math.floor(Date.now() / 1000) + 1200;
+  const larger = { limit: 15000, remaining: 1400 };
+  const smaller = { limit: 5000, remaining: 4000 };
+  const { privateKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    privateKeyEncoding: { format: 'pem', type: 'pkcs8' },
+    publicKeyEncoding: { format: 'pem', type: 'spki' },
+  });
+  let calls = 0;
+  const fetchImpl = (async () => {
+    calls += 1;
+    throw new Error('background request reached transport');
+  }) as typeof fetch;
+
+  for (const [installationId, first, second] of [
+    ['7001', larger, smaller],
+    ['7002', smaller, larger],
+  ] as const) {
+    const poolId = `app-7000-${installationId}`;
+    const record = (quota: typeof larger): void =>
+      recordGitHubApiCall({
+        service: 'overseer',
+        poolId,
+        resource: 'core',
+        status: 200,
+        reset,
+        ...quota,
+      });
+    const request = {
+      service: 'duty_officer',
+      url: 'https://api.github.com/repos/thinmansoftware/bdc-xo/issues/123',
+      init: { method: 'GET' },
+      fetch: fetchImpl,
+      reserveCore: true,
+      identity: {
+        kind: 'app',
+        service: 'duty_officer',
+        appId: '7000',
+        installationId,
+        privateKey,
+        poolId,
+        distinct: true,
+      },
+    } as const;
+    const assertRefused = () =>
+      expect(serviceGitHubFetch(request)).rejects.toThrow('github_core_quota_reserved');
+
+    record(first);
+    record(second);
+    await assertRefused();
+    resetGitHubApiMeterForTests();
+
+    record(first);
+    await flushGitHubApiMeter();
+    resetGitHubApiMeterForTests();
+    record(second);
+    await assertRefused();
+
+    await flushGitHubApiMeter();
+    resetGitHubApiMeterForTests();
+    await assertRefused();
+    const persisted = await getDatabase().query(
+      'SELECT remaining, "limit" FROM github_api_pool_state WHERE pool_id = $1',
+      [poolId]
+    );
+    expect(persisted.rows).toEqual([{ remaining: 1400, limit: 15000 }]);
+  }
+  expect(calls).toBe(0);
 });
 
 it('retains an ETag for a full PR listing page', async () => {

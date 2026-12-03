@@ -80,9 +80,10 @@ function combineCoreSamples(
 ): CoreQuotaState {
   if (previous?.resetAt !== current.resetAt) return current;
   const remaining = current.remaining ?? previous.remaining;
+  const limit = current.limit ?? previous.limit;
   return {
     resetAt: current.resetAt,
-    limit: current.limit ?? previous.limit,
+    limit: limit !== null && previous.limit !== null ? Math.max(limit, previous.limit) : limit,
     remaining:
       remaining !== null && previous.remaining !== null
         ? Math.min(remaining, previous.remaining)
@@ -392,6 +393,7 @@ async function flushBatch(db: IDatabase): Promise<void> {
   // One line per flush: which endpoints spent the calls since the last flush (bdc-xo#5449).
   const callSites = takeGitHubCallSiteSummary();
   if (callSiteLogEnabled && callSites.total > 0) log.info(callSites, 'github_call_sites');
+  const maxLimit = db.dialect === 'postgres' ? 'GREATEST' : 'MAX';
   try {
     await db.withTransaction(async query => {
       for (const row of usageRows) {
@@ -420,7 +422,10 @@ async function flushBatch(db: IDatabase): Promise<void> {
            ON CONFLICT (pool_id, resource) DO UPDATE SET
              "limit" = CASE
                WHEN excluded.resource = 'core' AND excluded.reset_at = github_api_pool_state.reset_at
-               THEN COALESCE(excluded."limit", github_api_pool_state."limit")
+               THEN COALESCE(
+                 ${maxLimit}(excluded."limit", github_api_pool_state."limit"),
+                 excluded."limit", github_api_pool_state."limit"
+               )
                ELSE excluded."limit"
              END,
              remaining = CASE
