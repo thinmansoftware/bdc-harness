@@ -222,6 +222,53 @@ it.each([
   }
 );
 
+it('keeps the larger same-window core limit in either arrival order across writers', async () => {
+  const db = new SqliteAdapter(':memory:');
+  const now = Date.now();
+  const reset = Math.floor(now / 1000) + 60;
+  const sample = {
+    service: 'overseer',
+    resource: 'core',
+    status: 200,
+    reset,
+  } as const;
+  const larger = { limit: 15000, remaining: 1400 };
+  const smaller = { limit: 5000, remaining: 4000 };
+  try {
+    for (const [poolId, first, second] of [
+      ['large-first', larger, smaller],
+      ['small-first', smaller, larger],
+    ] as const) {
+      const assertReserved = () =>
+        expect(assertPersistedGitHubPoolAvailable(poolId, ['core'], db, now, true)).rejects.toThrow(
+          'github_core_quota_reserved'
+        );
+      recordGitHubApiCall({ ...sample, poolId, ...first });
+      await flushGitHubApiMeter(db);
+      resetGitHubApiMeterForTests();
+
+      recordGitHubApiCall({ ...sample, poolId, ...second });
+      await assertReserved();
+      await flushGitHubApiMeter(db);
+      resetGitHubApiMeterForTests();
+      await assertReserved();
+      await expect(
+        assertPersistedGitHubPoolAvailable(poolId, ['core'], db, now)
+      ).resolves.toBeUndefined();
+      expect(
+        (
+          await db.query(
+            'SELECT remaining, "limit" FROM github_api_pool_state WHERE pool_id = $1',
+            [poolId]
+          )
+        ).rows
+      ).toEqual([{ remaining: 1400, limit: 15000 }]);
+    }
+  } finally {
+    await db.close();
+  }
+});
+
 describe('call-site attribution (bdc-xo#5449)', () => {
   it('normalizes expanded urls, route templates and shas (Test 1)', () => {
     expect(
