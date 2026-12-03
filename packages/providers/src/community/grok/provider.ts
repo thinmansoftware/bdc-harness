@@ -19,7 +19,11 @@ import type {
   SendQueryOptions,
   TokenUsage,
 } from '../../types';
-import { getOpenRouterXaiRefusal } from '../../openrouter-guard';
+import {
+  getOpenRouterMinimaxRefusal,
+  getOpenRouterXaiRefusal,
+  OPENROUTER_PROVIDER_IGNORE,
+} from '../../openrouter-guard';
 import { isNoPrivateEndpointError } from '../../openrouter-review-fence';
 import { GROK_AGENT_CAPABILITIES } from './capabilities';
 import { parseGrokAgentConfig } from './config';
@@ -58,13 +62,15 @@ export class GrokAgentProvider implements IAgentProvider {
     _resumeSessionId?: string,
     options?: SendQueryOptions
   ): AsyncGenerator<MessageChunk> {
-    const resolvedModel = (options?.model ?? this.model ?? '').trim();
+    const model = options?.model ?? this.model ?? '';
+    const resolvedModel = model.trim();
     if (!resolvedModel) {
       throw new Error(
         'openrouter_model_required: provider openrouter needs an explicit vendor/model id'
       );
     }
-    const refusal = getOpenRouterXaiRefusal('openrouter', resolvedModel);
+    const refusal =
+      getOpenRouterXaiRefusal('openrouter', resolvedModel) ?? getOpenRouterMinimaxRefusal(model);
     if (refusal) {
       throw new Error(refusal);
     }
@@ -123,15 +129,21 @@ export class GrokAgentProvider implements IAgentProvider {
       // params type does not model, so it is attached via a cast; the SDK
       // serializes unknown body fields verbatim.
       const createBody: OpenAI.Chat.ChatCompletionCreateParamsNonStreaming & {
-        provider?: { data_collection: 'deny'; zdr: true };
+        provider: {
+          ignore: typeof OPENROUTER_PROVIDER_IGNORE;
+          data_collection?: 'deny';
+          zdr?: true;
+        };
       } = {
         model: resolvedModel,
         messages,
         tools: GROK_AGENT_TOOLS,
         tool_choice: 'auto',
+        provider: { ignore: OPENROUTER_PROVIDER_IGNORE },
       };
       if (options?.openrouterPrivacyPin) {
-        createBody.provider = { data_collection: 'deny', zdr: true };
+        createBody.provider.data_collection = 'deny';
+        createBody.provider.zdr = true;
       }
 
       let completion: OpenAI.Chat.Completions.ChatCompletion;

@@ -130,7 +130,7 @@ Format:
 <optional: 1-2 things the PR did particularly well — patterns, tests, docs. Keep brief and genuine.>
 
 ---
-*Reviewed via maintainer-review-pr workflow (Pi/Minimax). Aspects run: <list>.*
+*Reviewed via maintainer-review-pr workflow (Claude Sonnet). Aspects run: <list>.*
 ```
 
 Tone for the PR comment:

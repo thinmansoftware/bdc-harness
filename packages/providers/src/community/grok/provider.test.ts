@@ -130,6 +130,23 @@ describe('GrokAgentProvider', () => {
     expect(mockCreate).not.toHaveBeenCalled();
   });
 
+  test.each(['openrouter', 'grok'])('%s refuses MiniMax before client creation', async id => {
+    process.env.GLM_API_KEY = 'test-key';
+    mockCreate.mockClear();
+    mockOpenAI.mockClear();
+    registerGrokAgentProvider();
+
+    const provider = getAgentProvider(id);
+    for (const model of ['minimax/MiniMax-M2.7', ' MiNiMaX/MiniMax-M2:free ', 'openrouter/auto']) {
+      const query = provider.sendQuery('hi', '/tmp', undefined, { model });
+      await expect(query.next()).rejects.toThrow(
+        `openrouter_minimax_refused: Model "${model}" is denied by harness security policy.`
+      );
+    }
+    expect(mockOpenAI).not.toHaveBeenCalled();
+    expect(mockCreate).not.toHaveBeenCalled();
+  });
+
   test('requires an explicit model', async () => {
     process.env.GLM_API_KEY = 'test-key';
     mockCreate.mockClear();
@@ -141,67 +158,83 @@ describe('GrokAgentProvider', () => {
     expect(mockCreate).not.toHaveBeenCalled();
   });
 
-  test('yields tool chunks and forwards abortSignal', async () => {
-    process.env.GLM_API_KEY = 'test-key';
-    mockCreate.mockReset();
-    let calls = 0;
-    mockCreate.mockImplementation(async () => {
-      calls += 1;
-      if (calls === 1) {
+  test.each([false, true])(
+    'yields tool chunks and excludes providers on both turns (privacy pin %s)',
+    async pinned => {
+      process.env.GLM_API_KEY = 'test-key';
+      mockCreate.mockReset();
+      let calls = 0;
+      mockCreate.mockImplementation(async () => {
+        calls += 1;
+        if (calls === 1) {
+          return {
+            model: 'deepseek/deepseek-v4.1-flash',
+            choices: [
+              {
+                message: {
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'call_read',
+                      type: 'function',
+                      function: {
+                        name: 'read_file',
+                        arguments: JSON.stringify({ path: 'missing.txt' }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          };
+        }
         return {
           model: 'deepseek/deepseek-v4.1-flash',
-          choices: [
-            {
-              message: {
-                content: null,
-                tool_calls: [
-                  {
-                    id: 'call_read',
-                    type: 'function',
-                    function: {
-                      name: 'read_file',
-                      arguments: JSON.stringify({ path: 'missing.txt' }),
-                    },
-                  },
-                ],
-              },
-            },
-          ],
+          choices: [{ message: { content: 'done', tool_calls: [] } }],
         };
-      }
-      return {
-        model: 'deepseek/deepseek-v4.1-flash',
-        choices: [{ message: { content: 'done', tool_calls: [] } }],
-      };
-    });
+      });
 
-    const cwd = mkdtempSync(join(tmpdir(), 'grok-abort-'));
-    const signal = new AbortController().signal;
-    try {
-      const provider = new GrokAgentProvider();
-      const chunks: Array<{ type: string; toolName?: string; content?: string }> = [];
-      for await (const chunk of provider.sendQuery('read a file', cwd, undefined, {
-        abortSignal: signal,
-        model: 'deepseek/deepseek-v4.1-flash',
-      })) {
-        chunks.push(chunk);
-      }
+      const cwd = mkdtempSync(join(tmpdir(), 'grok-abort-'));
+      const signal = new AbortController().signal;
+      try {
+        const provider = new GrokAgentProvider();
+        const chunks: Array<{ type: string; toolName?: string; content?: string }> = [];
+        for await (const chunk of provider.sendQuery('read a file', cwd, undefined, {
+          abortSignal: signal,
+          openrouterPrivacyPin: pinned,
+          model: 'deepseek/deepseek-v4.1-flash',
+        })) {
+          chunks.push(chunk);
+        }
 
-      expect(chunks.some(chunk => chunk.type === 'tool' && chunk.toolName === 'read_file')).toBe(
-        true
-      );
-      expect(
-        chunks.some(
-          chunk =>
-            typeof chunk.content === 'string' && chunk.content.startsWith('[grok-agent tool]')
-        )
-      ).toBe(false);
-      const firstOptions = mockCreate.mock.calls[0]?.[1] as { signal?: AbortSignal } | undefined;
-      expect(firstOptions?.signal).toBe(signal);
-    } finally {
-      rmSync(cwd, { recursive: true, force: true });
+        expect(chunks.some(chunk => chunk.type === 'tool' && chunk.toolName === 'read_file')).toBe(
+          true
+        );
+        expect(
+          chunks.some(
+            chunk =>
+              typeof chunk.content === 'string' && chunk.content.startsWith('[grok-agent tool]')
+          )
+        ).toBe(false);
+        const firstOptions = mockCreate.mock.calls[0]?.[1] as { signal?: AbortSignal } | undefined;
+        expect(firstOptions?.signal).toBe(signal);
+        expect(mockCreate).toHaveBeenCalledTimes(2);
+        for (const [body] of mockCreate.mock.calls) {
+          expect((body as { provider: unknown }).provider).toEqual(
+            pinned
+              ? {
+                  ignore: ['minimax', 'novita', 'streamlake', 'atlas-cloud'],
+                  data_collection: 'deny',
+                  zdr: true,
+                }
+              : { ignore: ['minimax', 'novita', 'streamlake', 'atlas-cloud'] }
+          );
+        }
+      } finally {
+        rmSync(cwd, { recursive: true, force: true });
+      }
     }
-  });
+  );
 
   test('getType and capabilities', () => {
     const p = new GrokAgentProvider();
