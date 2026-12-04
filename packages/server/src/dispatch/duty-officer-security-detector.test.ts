@@ -927,3 +927,185 @@ describe('token mint stall', () => {
     }
   });
 });
+
+// WO-HARNESS-SECURITY-DETECTOR-ALARM-LOOKUP-01: label-scoped paged issue lookups.
+describe('security detector issue lookup paging', () => {
+  type FakeIssue = {
+    number: number;
+    title: string;
+    labels: string[];
+    state: 'open' | 'closed';
+    body: string;
+    created_at: string;
+    updated_at: string;
+  };
+  interface Call {
+    method: string;
+    href: string;
+    body?: string;
+  }
+
+  const ALARM_MARKER = '<!-- security-detector-issue -->';
+
+  function issue(number: number, extra: Partial<FakeIssue> = {}): FakeIssue {
+    return {
+      number,
+      title: `issue ${number}`,
+      labels: [],
+      state: 'open',
+      body: 'body',
+      created_at: '2026-09-20T00:00:00.000Z',
+      updated_at: '2026-09-20T00:00:00.000Z',
+      ...extra,
+    };
+  }
+
+  function alarm(number: number): FakeIssue {
+    return issue(number, {
+      title: 'DETECTOR: security scan -- previous_reason',
+      labels: ['security-detector', 'prio:P1'],
+      body: `${ALARM_MARKER}\n\nold`,
+    });
+  }
+
+  // Serves /issues the way GitHub does: label and state filters, newest first,
+  // per_page and page. A label listed in fullPages answers every page with 100 rows.
+  function githubFake(all: FakeIssue[], fullPages: string[] = []) {
+    const calls: Call[] = [];
+    const fetchImpl = mock(async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      const method = init?.method ?? 'GET';
+      calls.push({ method, href, body: typeof init?.body === 'string' ? init.body : undefined });
+      if (method !== 'GET') {
+        return Response.json({
+          number: 999,
+          id: 9,
+          title: 'created',
+          state: 'open',
+          body: 'created',
+          created_at: '2026-09-30T12:00:00.000Z',
+          updated_at: '2026-09-30T12:00:00.000Z',
+        });
+      }
+      if (href.includes('/runs?')) {
+        return Response.json({
+          workflow_runs: [{ created_at: '2026-09-29T00:00:00.000Z', conclusion: 'success' }],
+        });
+      }
+      if (href.includes('/comments')) return Response.json([]);
+      const query = new URL(href).searchParams;
+      const label = query.get('labels') ?? '';
+      const state = query.get('state') ?? 'open';
+      const perPage = Number(query.get('per_page') ?? '30');
+      const page = Number(query.get('page') ?? '1');
+      if (fullPages.includes(label)) {
+        return Response.json(
+          Array.from({ length: perPage }, (_, i) =>
+            issue(100_000 - (page - 1) * perPage - i, { labels: [label] })
+          )
+        );
+      }
+      const rows = all
+        .filter(row => !label || row.labels.includes(label))
+        .filter(row => state === 'all' || row.state === state)
+        .sort((a, b) => b.number - a.number);
+      return Response.json(rows.slice((page - 1) * perPage, page * perPage));
+    });
+    return { calls, fetchImpl };
+  }
+
+  function armedDeps(fetchImpl: ReturnType<typeof githubFake>['fetchImpl']): SecurityDetectorDeps {
+    process.env.DUTY_OFFICER_SECURITY_DETECTOR_ARMED_AT = '2026-09-01';
+    process.env.DUTY_OFFICER_SECURITY_SCAN_REPOS = 'owner/scan';
+    process.env.DUTY_OFFICER_GH_REPO = 'owner/write';
+    const d = deps(fetchImpl as unknown as typeof fetch);
+    d.readToken = async () => 'read-token';
+    d.writeTokenProvider = async () => 'write-token';
+    return d;
+  }
+
+  const newer = (count: number, from: number): FakeIssue[] =>
+    Array.from({ length: count }, (_, i) => issue(from + i));
+
+  const issueWrites = (calls: Call[]) =>
+    calls.filter(
+      call =>
+        call.method !== 'GET' &&
+        /\/repos\/owner\/write\/issues(\/\d+)?$/.test(new URL(call.href).pathname)
+    );
+
+  test('open_alarm_older_than_100_issues_is_patched_not_duplicated', async () => {
+    const fake = githubFake([alarm(10), ...newer(150, 11)]);
+    const result = await runSecurityDetector(armedDeps(fake.fetchImpl));
+    expect(result?.verdict).toBe('alarm');
+    const writes = issueWrites(fake.calls);
+    expect(
+      writes.filter(call => call.method === 'PATCH').map(call => new URL(call.href).pathname)
+    ).toEqual(['/repos/owner/write/issues/10']);
+    expect(writes.filter(call => call.method === 'POST')).toEqual([]);
+    expect(result?.wrote).toContain('issue_updated');
+    expect(result?.wrote).not.toContain('issue_opened');
+  });
+
+  test('weekly_report_older_than_100_issues_is_found', async () => {
+    const report = issue(10, {
+      title: `Security Scan -- ${isoWeekUtc(now)}`,
+      labels: ['security-scan'],
+      body: 'weekly',
+      updated_at: '2026-09-29T00:00:00.000Z',
+    });
+    const fake = githubFake([report, ...newer(150, 11)]);
+    const result = await runSecurityDetector(armedDeps(fake.fetchImpl));
+    expect(result?.reasons.map(reason => reason.code)).not.toContain('report_missing');
+  });
+
+  test('alarm_lookup_reads_a_second_page', async () => {
+    const decoys = Array.from({ length: 100 }, (_, i) =>
+      issue(1000 + i, { labels: ['security-detector'], body: 'no marker' })
+    );
+    const fake = githubFake([alarm(500), ...decoys]);
+    const result = await runSecurityDetector(armedDeps(fake.fetchImpl));
+    expect(result?.verdict).toBe('alarm');
+    expect(
+      fake.calls.some(
+        call =>
+          call.method === 'GET' &&
+          call.href.includes('labels=security-detector') &&
+          call.href.includes('page=2')
+      )
+    ).toBe(true);
+    const writes = issueWrites(fake.calls);
+    expect(
+      writes.filter(call => call.method === 'PATCH').map(call => new URL(call.href).pathname)
+    ).toEqual(['/repos/owner/write/issues/500']);
+    expect(writes.filter(call => call.method === 'POST')).toEqual([]);
+  });
+
+  test('truncated_detector_lookup_is_observation_error_without_writes', async () => {
+    const fake = githubFake([], ['security-detector', 'security-scan']);
+    const result = await runSecurityDetector(armedDeps(fake.fetchImpl));
+    expect(result?.verdict).toBe('observation_error');
+    expect(result?.last_error).toBe('duty_officer_issue_list_truncated');
+    const gets = fake.calls.filter(call => call.method === 'GET');
+    expect(gets.filter(call => call.href.includes('labels=security-detector')).length).toBe(10);
+    expect(gets.filter(call => call.href.includes('labels=security-scan')).length).toBe(0);
+    expect(fake.calls.filter(call => call.method !== 'GET')).toEqual([]);
+  });
+
+  test('truncated_report_lookup_keeps_the_existing_marker_write', async () => {
+    const fake = githubFake([alarm(42)], ['security-scan']);
+    const result = await runSecurityDetector(armedDeps(fake.fetchImpl));
+    expect(result?.verdict).toBe('observation_error');
+    expect(result?.last_error).toBe('duty_officer_issue_list_truncated');
+    expect(issueWrites(fake.calls)).toEqual([]);
+    const markerWrites = fake.calls.filter(call => call.method !== 'GET');
+    expect(markerWrites.length).toBe(1);
+    expect(markerWrites[0]?.method).toBe('POST');
+    expect(new URL(markerWrites[0]!.href).pathname).toBe('/repos/owner/write/issues/42/comments');
+    const body = JSON.parse(markerWrites[0]?.body ?? '{}') as { body?: string };
+    expect(body.body).toBe(
+      '<!-- security-detector -->\nlast_run: 2026-09-30T12:00:00.000Z\nbuild_sha: abc1234\narmed_at: 2026-09-01\nverdict: observation_error\nreasons: none'
+    );
+    expect(result?.wrote).toEqual(['marker_patched']);
+  });
+});
