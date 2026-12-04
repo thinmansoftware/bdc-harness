@@ -96,6 +96,31 @@ function assertWriteRepo(repo: string): void {
   }
 }
 
+const ISSUE_PAGE_SIZE = 100;
+const ISSUE_PAGE_LIMIT = 10;
+
+// Reads every page of one label-scoped issue query. More than ISSUE_PAGE_LIMIT full
+// pages is an observation error rather than a silently partial list.
+async function listIssuesPaged(
+  deps: SecurityDetectorDeps,
+  repo: string,
+  token: string,
+  query: string
+): Promise<Issue[]> {
+  const all: Issue[] = [];
+  for (let page = 1; page <= ISSUE_PAGE_LIMIT; page += 1) {
+    const rows = await request<Issue[]>(
+      deps,
+      repo,
+      `/repos/${repo}/issues?${query}&per_page=${ISSUE_PAGE_SIZE}&page=${page}`,
+      token
+    );
+    all.push(...rows);
+    if (rows.length < ISSUE_PAGE_SIZE) return all;
+  }
+  throw new Error('duty_officer_issue_list_truncated');
+}
+
 async function request<T>(
   deps: SecurityDetectorDeps,
   repo: string,
@@ -349,7 +374,6 @@ export async function runSecurityDetector(
     return result;
   }
 
-  let issues: Issue[] = [];
   let detector: Issue | undefined;
   let reports: Issue[] = [];
   const comments = new Map<number, Comment[]>();
@@ -385,22 +409,25 @@ export async function runSecurityDetector(
         }
       }
     }
-    issues = await request<Issue[]>(
+    // Detector lookup first, report lookup second: a truncated report lookup still
+    // leaves the open alarm as the marker home (WO-HARNESS-SECURITY-DETECTOR-ALARM-LOOKUP-01).
+    const detectorIssues = await listIssuesPaged(
       deps,
       repo,
-      `/repos/${repo}/issues?state=all&per_page=100`,
-      token
+      token,
+      'labels=security-detector&state=open'
     );
-    reports = issues
-      .filter(issue => REPORT_TITLE.test(issue.title) && !issue.body?.includes(DETECTOR_MARKER))
-      .filter(issue => issueLabels(issue).includes('security-scan'))
-      .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
-    detector = issues.find(
+    detector = detectorIssues.find(
       issue =>
         issue.state !== 'closed' &&
         issueLabels(issue).includes('security-detector') &&
         issue.body?.includes(DETECTOR_MARKER)
     );
+    const reportIssues = await listIssuesPaged(deps, repo, token, 'labels=security-scan&state=all');
+    reports = reportIssues
+      .filter(issue => REPORT_TITLE.test(issue.title) && !issue.body?.includes(DETECTOR_MARKER))
+      .filter(issue => issueLabels(issue).includes('security-scan'))
+      .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
     const currentWeek = isoWeekUtc(now);
     if (now >= mondaySixUtc(now) && !reports.some(issue => issue.title.endsWith(currentWeek))) {
       result.reasons.push({ code: 'report_missing', detail: currentWeek });
