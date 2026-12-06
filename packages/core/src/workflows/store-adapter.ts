@@ -14,7 +14,13 @@ import { getAgentProvider } from '@archon/providers';
 import { loadConfig as loadMergedConfig } from '../config/config-loader';
 import { createLogger } from '@archon/paths';
 import { freezeWorkOrderSource } from './work-order-source';
-import { assertFrozenSpecAllowedForCode } from './cauldron-for-code';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import {
+  assertFrozenSpecAllowedForCode,
+  assertPinnedSpecAllowedForCode,
+  isCauldronForCodeOn,
+} from './cauldron-for-code';
 
 // Compile-time assertion: MergedConfig must remain a structural subtype of WorkflowConfig.
 // If MergedConfig drifts from WorkflowConfig, this line becomes a type error.
@@ -120,6 +126,15 @@ export function createWorkflowDeps(): WorkflowDeps {
       const frozen = await freezeWorkOrderSource(policy, userMessage);
       assertFrozenSpecAllowedForCode(frozen);
       return frozen;
+    },
+    // bdc-xo#7161: a resume keeps its stored authority and skips the freeze, so
+    // it gets the same check on the frozen spec bytes it is pinned to.
+    checkResumeAuthority: async ({ woId, specHash, artifactsDir }): Promise<void> => {
+      if (isCauldronForCodeOn()) return;
+      const specBytes = await readFile(join(artifactsDir, 'authority', 'work-order.md')).catch(
+        () => null
+      );
+      assertPinnedSpecAllowedForCode({ woId, specHash, specBytes });
     },
   };
 }

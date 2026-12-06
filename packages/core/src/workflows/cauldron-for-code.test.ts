@@ -8,13 +8,23 @@
  * clears it itself.
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   CauldronForCodeOffError,
   MALFORMED_WO_CLASS,
   assertFrozenSpecAllowedForCode,
+  assertPinnedSpecAllowedForCode,
   parseSpecWoClasses,
 } from './cauldron-for-code';
 import { createWorkflowDeps } from './store-adapter';
+
+const sha = (text: string): string =>
+  `sha256:${createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex')}`;
+const CODE_SPEC = 'Base branch: dev\nWO Class: CODE\n';
+const DOC_SPEC = 'Base branch: dev\nWO Class: DOCUMENTATION-ONLY\n';
 
 const frozen = (specText: string): { woId: string; specBytes: Buffer } => ({
   woId: 'WO-ABC-X',
@@ -113,6 +123,113 @@ describe('assertFrozenSpecAllowedForCode', () => {
     expect(() =>
       assertFrozenSpecAllowedForCode(frozen('WO Class: CODE\n'), { CAULDRON_FOR_CODE: 'on' })
     ).not.toThrow();
+  });
+});
+
+// A resume keeps the run's stored authority and does not freeze again, so the
+// check classifies the frozen bytes the run is pinned to (Overseer send-back 1).
+describe('assertPinnedSpecAllowedForCode (the resume check)', () => {
+  const pinned = (text: string | null, specHash: string) => ({
+    woId: 'WO-ABC-X',
+    specHash,
+    specBytes: text === null ? null : Buffer.from(text, 'utf8'),
+  });
+  const refusal = (fn: () => void): CauldronForCodeOffError | null => {
+    try {
+      fn();
+      return null;
+    } catch (error) {
+      return error as CauldronForCodeOffError;
+    }
+  };
+
+  test('switch off: pinned CODE bytes are refused with the class named', () => {
+    const caught = refusal(() =>
+      assertPinnedSpecAllowedForCode(pinned(CODE_SPEC, sha(CODE_SPEC)), {})
+    );
+    expect(caught).toBeInstanceOf(CauldronForCodeOffError);
+    expect(caught?.classSources).toEqual(['spec:code']);
+  });
+
+  test('switch off: pinned DOCUMENTATION-ONLY bytes pass', () => {
+    expect(() => assertPinnedSpecAllowedForCode(pinned(DOC_SPEC, sha(DOC_SPEC)), {})).not.toThrow();
+  });
+
+  test('switch off: bytes that do not hash to the pin are refused, even non-code bytes', () => {
+    const caught = refusal(() =>
+      assertPinnedSpecAllowedForCode(pinned(DOC_SPEC, sha(CODE_SPEC)), {})
+    );
+    expect(caught).toBeInstanceOf(CauldronForCodeOffError);
+    expect(caught?.classSources).toEqual(['spec:pinned-revision-unverified']);
+  });
+
+  test('switch off: missing bytes or a missing pin are refused', () => {
+    for (const input of [
+      pinned(null, sha(DOC_SPEC)),
+      pinned(DOC_SPEC, ''),
+      pinned(DOC_SPEC, 'x'),
+    ]) {
+      expect(refusal(() => assertPinnedSpecAllowedForCode(input, {}))?.classSources).toEqual([
+        'spec:pinned-revision-unverified',
+      ]);
+    }
+  });
+
+  test('switch on: anything passes unchanged', () => {
+    expect(() =>
+      assertPinnedSpecAllowedForCode(pinned(null, ''), { CAULDRON_FOR_CODE: 'on' })
+    ).not.toThrow();
+  });
+});
+
+describe('createWorkflowDeps checkResumeAuthority (the executor resume path)', () => {
+  const saved = process.env.CAULDRON_FOR_CODE;
+  let dir = '';
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'resume-authority-'));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+    if (saved === undefined) delete process.env.CAULDRON_FOR_CODE;
+    else process.env.CAULDRON_FOR_CODE = saved;
+  });
+  const writeFrozen = (text: string): void => {
+    mkdirSync(join(dir, 'authority'), { recursive: true });
+    writeFileSync(join(dir, 'authority', 'work-order.md'), text);
+  };
+
+  test('switch off: a resume pinned to CODE is refused from the stored frozen bytes', async () => {
+    delete process.env.CAULDRON_FOR_CODE;
+    writeFrozen(CODE_SPEC);
+    const check = createWorkflowDeps().checkResumeAuthority!;
+    await expect(
+      check({ woId: 'WO-ABC-X', specHash: sha(CODE_SPEC), artifactsDir: dir })
+    ).rejects.toBeInstanceOf(CauldronForCodeOffError);
+  });
+
+  test('switch off: a resume pinned to DOCUMENTATION-ONLY proceeds', async () => {
+    delete process.env.CAULDRON_FOR_CODE;
+    writeFrozen(DOC_SPEC);
+    const check = createWorkflowDeps().checkResumeAuthority!;
+    await expect(
+      check({ woId: 'WO-ABC-X', specHash: sha(DOC_SPEC), artifactsDir: dir })
+    ).resolves.toBeUndefined();
+  });
+
+  test('switch off: a resume with no stored frozen spec is refused', async () => {
+    delete process.env.CAULDRON_FOR_CODE;
+    const check = createWorkflowDeps().checkResumeAuthority!;
+    await expect(
+      check({ woId: 'WO-ABC-X', specHash: sha(DOC_SPEC), artifactsDir: dir })
+    ).rejects.toBeInstanceOf(CauldronForCodeOffError);
+  });
+
+  test('switch on: a resume pinned to CODE proceeds unchanged', async () => {
+    process.env.CAULDRON_FOR_CODE = 'on';
+    const check = createWorkflowDeps().checkResumeAuthority!;
+    await expect(
+      check({ woId: 'WO-ABC-X', specHash: '', artifactsDir: dir })
+    ).resolves.toBeUndefined();
   });
 });
 

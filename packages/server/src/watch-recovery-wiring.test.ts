@@ -37,7 +37,11 @@ import { removeTempDirWithRetry } from '@archon/core/test/temp-dir';
 import { hashWorkflowDefinition } from '@archon/workflows/reliability/runtime-revisions';
 import { discoverWorkflowsWithConfig } from '@archon/workflows/workflow-discovery';
 import { composeOverseerRecovery } from './overseer-runtime';
-import type { OverseerRecoveryTransport, RecoveryGitHubReads } from './overseer-recovery';
+import {
+  recoveryRefusedByCauldronForCode,
+  type OverseerRecoveryTransport,
+  type RecoveryGitHubReads,
+} from './overseer-recovery';
 import { dispatchGuardedWoRun } from './routes/wo-fire-guard';
 import { handleRecord } from '@archon/overseer/service';
 import { watchOnce } from '@archon/overseer/watch';
@@ -48,6 +52,8 @@ const REMOTE = `https://github.com/${REPO}.git`;
 const WORKFLOW = 'bdc-feature-development';
 const SPEC = 'Base branch: dev\n';
 const SPEC_HASH = `sha256:${createHash('sha256').update(SPEC).digest('hex')}`;
+const DOC_SPEC = 'Base branch: dev\nWO Class: DOCUMENTATION-ONLY\n';
+const DOC_SPEC_HASH = `sha256:${createHash('sha256').update(DOC_SPEC).digest('hex')}`;
 const OLD = '2020-01-01T00:00:00.000Z';
 const MISSING_PR: PullRequestEvidence = {
   exists: false,
@@ -177,7 +183,8 @@ async function seed(
   status = 'failed',
   resumable = true,
   workingPath = path,
-  previousWo?: string
+  previousWo?: string,
+  spec = SPEC
 ): Promise<string> {
   const wo = previousWo ?? `WO-RECOVERY-${id.toUpperCase()}-01`;
   const conversation = await getOrCreateConversation('web', `test-${id}`);
@@ -203,7 +210,7 @@ async function seed(
     woId: wo,
     specSource: 'fixture/spec',
     specRevision: 'a'.repeat(40),
-    specHash: SPEC_HASH,
+    specHash: `sha256:${createHash('sha256').update(spec).digest('hex')}`,
     workflowName: WORKFLOW,
     codebaseId: 'codebase',
     canonicalRemote: REMOTE,
@@ -225,7 +232,7 @@ async function seed(
       'authority'
     );
     mkdirSync(artifactDir, { recursive: true });
-    writeFileSync(join(artifactDir, 'work-order.md'), SPEC);
+    writeFileSync(join(artifactDir, 'work-order.md'), spec);
     writeFileSync(join(artifactDir, 'run-authority.json'), JSON.stringify(authority));
   }
   if (resumable)
@@ -785,6 +792,112 @@ test('bdc-xo#7161: switch off, a code WO recovery hands off and never fires or r
     if (savedSwitch === undefined) delete process.env.CAULDRON_FOR_CODE;
     else process.env.CAULDRON_FOR_CODE = savedSwitch;
   }
+});
+
+async function withSwitch<T>(value: string | undefined, body: () => Promise<T>): Promise<T> {
+  const savedSwitch = process.env.CAULDRON_FOR_CODE;
+  if (value === undefined) delete process.env.CAULDRON_FOR_CODE;
+  else process.env.CAULDRON_FOR_CODE = value;
+  try {
+    return await body();
+  } finally {
+    if (savedSwitch === undefined) delete process.env.CAULDRON_FOR_CODE;
+    else process.env.CAULDRON_FOR_CODE = savedSwitch;
+  }
+}
+
+async function expectSwitchHandoff(id: string): Promise<void> {
+  expect(fireCalls).toBe(0);
+  expect(resumeCalls).toBe(0);
+  const held = await stored(id);
+  expect(held.stages.recovery_handoff).toBeDefined();
+  const [handoffMessage] = await listMessagesByCorrelationId({
+    correlationId: held.recovery!.id,
+  });
+  expect(JSON.parse(handoffMessage!.body).blocker).toBe('cauldron_for_code_off');
+}
+
+test('bdc-xo#7161: switch off, a stored code pin is refused even though main now declares DOCUMENTATION-ONLY', async () => {
+  await withSwitch(undefined, async () => {
+    // The run is pinned to SPEC (no class: code); main has since moved to DOC_SPEC.
+    await seed('pin-moved');
+    const reads = { ...github, readWoSpec: async () => DOC_SPEC };
+    await tick(reads);
+    await tick(reads);
+    await expectSwitchHandoff('pin-moved');
+  });
+});
+
+test('bdc-xo#7161: switch off, a stored code pin that main still matches is classified from those bytes and refused', async () => {
+  await withSwitch(undefined, async () => {
+    await seed('pin-code');
+    const reads = { ...github, readWoSpec: async () => SPEC };
+    await tick(reads);
+    await tick(reads);
+    await expectSwitchHandoff('pin-code');
+  });
+});
+
+test('bdc-xo#7161: switch off, a stored DOCUMENTATION-ONLY pin that main still matches recovers', async () => {
+  await withSwitch(undefined, async () => {
+    await seed('pin-doc', 'failed', true, path, undefined, DOC_SPEC);
+    const reads = { ...github, readWoSpec: async () => DOC_SPEC };
+    await tick(reads);
+    await tick(reads);
+    expect(resumeCalls).toBe(1);
+    expect(fireCalls).toBe(0);
+  });
+});
+
+test('bdc-xo#7161: switch on, a stored pin that main no longer matches recovers as before', async () => {
+  await withSwitch('on', async () => {
+    await seed('pin-on');
+    let reads = 0;
+    const github2 = {
+      ...github,
+      readWoSpec: async () => {
+        reads++;
+        return DOC_SPEC;
+      },
+    };
+    await tick(github2);
+    await tick(github2);
+    expect(resumeCalls).toBe(1);
+    expect(reads).toBe(0);
+  });
+});
+
+test('bdc-xo#7161: a stored run with no usable spec pin is refused while the switch is off', async () => {
+  const readDoc = async (): Promise<string | null> => DOC_SPEC;
+  for (const specHash of [
+    '',
+    'sha256:',
+    'not-a-hash',
+    `sha256:${'A'.repeat(64)}`,
+    undefined as unknown as string,
+    null as unknown as string,
+  ]) {
+    expect(await recoveryRefusedByCauldronForCode('WO-PIN-01', { specHash }, readDoc, {})).toBe(
+      true
+    );
+  }
+  expect(
+    await recoveryRefusedByCauldronForCode('WO-PIN-01', { specHash: DOC_SPEC_HASH }, readDoc, {})
+  ).toBe(false);
+  expect(
+    await recoveryRefusedByCauldronForCode('WO-PIN-01', { specHash: SPEC_HASH }, readDoc, {})
+  ).toBe(true);
+  let reads = 0;
+  const counted = async (): Promise<string | null> => {
+    reads++;
+    return null;
+  };
+  expect(
+    await recoveryRefusedByCauldronForCode('WO-PIN-01', { specHash: '' }, counted, {
+      CAULDRON_FOR_CODE: 'on',
+    })
+  ).toBe(false);
+  expect(reads).toBe(0);
 });
 
 test('WATCH_RECOVERY_03 healthy waits and fresh progress stay out of recovery', async () => {

@@ -21,6 +21,8 @@
  * smart-cauldron re-exports it and adds the spec read for its early doors.
  */
 
+import { createHash } from 'node:crypto';
+
 export const CAULDRON_FOR_CODE_ENV = 'CAULDRON_FOR_CODE';
 export const CAULDRON_FOR_CODE_OFF_REASON = 'cauldron-for-code-off' as const;
 
@@ -225,4 +227,28 @@ export function assertFrozenSpecAllowedForCode(
   if (classification.kind === 'code') {
     throw new CauldronForCodeOffError(frozen.woId, classification.sources);
   }
+}
+
+/**
+ * The resume check: a resumed run keeps its stored authority and does not
+ * freeze again, so classify the frozen spec bytes it is pinned to. Switch on:
+ * no-op. Switch off: throws unless the bytes are present, hash to the stored
+ * specHash, and declare one non-code class.
+ */
+export function assertPinnedSpecAllowedForCode(
+  pinned: {
+    readonly woId: string;
+    readonly specHash: string;
+    readonly specBytes: Uint8Array | null;
+  },
+  env: Record<string, string | undefined> = process.env
+): void {
+  if (isCauldronForCodeOn(env)) return;
+  if (
+    !pinned.specBytes ||
+    `sha256:${createHash('sha256').update(pinned.specBytes).digest('hex')}` !== pinned.specHash
+  ) {
+    throw new CauldronForCodeOffError(pinned.woId, ['spec:pinned-revision-unverified']);
+  }
+  assertFrozenSpecAllowedForCode({ woId: pinned.woId, specBytes: pinned.specBytes }, env);
 }
