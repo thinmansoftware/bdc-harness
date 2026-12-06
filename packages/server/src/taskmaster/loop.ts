@@ -19,6 +19,10 @@ import { createLogger } from '@archon/paths';
 import { serviceGitHubFetchWithPermissionFallback } from '@archon/core/github/request';
 import { getDatabase } from '@archon/core';
 import { readCascadeRecord, runCascade } from '@archon/smart-cauldron/cascade';
+import {
+  CAULDRON_FOR_CODE_ENV,
+  isCauldronForCodeOn,
+} from '@archon/smart-cauldron/cauldron-for-code';
 import { bindingUsedPercent, resolveEntryThreshold } from '@archon/smart-cauldron/headroom';
 import {
   assessDispatchRecipient,
@@ -2173,6 +2177,15 @@ async function runTick(state: TaskmasterState, deps: TaskmasterDeps): Promise<Ti
   recordTickAttempt(state.deadman, nowMs);
   let tickFailures = 0;
 
+  // bdc-xo#7161: one line per tick while the Cauldron-for-code switch is off, so
+  // the XO can see the state. smart-cauldron itself refuses every code WO.
+  if (!isCauldronForCodeOn()) {
+    log.info(
+      { switch: CAULDRON_FOR_CODE_ENV, state: 'off', tickIndex: state.tickIndex },
+      'taskmaster.cauldron_for_code_off'
+    );
+  }
+
   try {
     if (!deps.db) await checkApprovalStalls(new Date(nowMs));
   } catch (error) {
@@ -3237,6 +3250,8 @@ async function runTick(state: TaskmasterState, deps: TaskmasterDeps): Promise<Ti
               ...custody.proposal,
               cascadeId: custody.identity.cascadeId,
               noFireReason: admitted.status,
+              // Names the refusing guard, e.g. the Cauldron-for-code switch (bdc-xo#7161).
+              ...(admitted.refusalReason ? { refusalReason: admitted.refusalReason } : {}),
             });
             if (
               await dal.transitionPendingFireAction?.(
