@@ -28,6 +28,15 @@
  * - Expiry goes only through transitionPendingFireAction (compare-and-set on
  *   id, pending and the exact proposal_json read). A row that changed since
  *   the read is reported and left alone, never retried.
+ * - With --confirm, each row's evidence reads, the compare-and-set and the audit
+ *   insert run in ONE SQLite BEGIN IMMEDIATE transaction on the script's own
+ *   connection. SQLite's file write lock serializes it against the loop's fire
+ *   admission (reserveAutomaticFire / authorizeAutomaticFire, also BEGIN
+ *   IMMEDIATE) and against run-row inserts: they committed before (and are seen)
+ *   or wait until it commits. If the transaction fails, everything for that row
+ *   rolls back ('failed'). NOT closed here: fire admission does not check that
+ *   the journal row is still pending, so a loop tick that read the row before
+ *   this commit can still reserve and launch afterwards (bdc-xo 7161 ruling).
  * - One audit journal row per expiry, idempotency key tm:operator-expiry:<id>.
  *   The audit row is action_type 'digest', outcome 'expired' (the
  *   expire-xo-deadletter pattern), so it is not counted as a sent digest action.
@@ -39,7 +48,8 @@
  * - On SQLite the dry run reads through a read-only connection, so it cannot
  *   create, migrate or change the database file.
  * - Exit 0 when every selected id was expired or already handled; exit 1 when
- *   any id was refused, changed under us, not found, or its audit failed;
+ *   any id was refused, changed under us, not found, its audit failed, or its
+ *   write transaction failed;
  *   exit 2 on usage error, when the SQLite database file does not exist, or
  *   on --confirm against PostgreSQL.
  */
@@ -95,6 +105,8 @@ export interface ExpireDeps {
   /** Taskmaster fire admissions for this journal id or any of its cascade ids. */
   listFireAdmissions: (journalId: string, cascadeIds: string[]) => Promise<FireAdmission[]>;
   countPendingFire: () => Promise<number>;
+  /** Runs fn inside one SQLite BEGIN IMMEDIATE transaction (write lock held throughout). */
+  withWriteLock: <T>(fn: () => Promise<T>) => Promise<T>;
   transition: typeof transitionPendingFireAction;
   recordAudit: typeof recordAction;
   now: () => string;
@@ -108,7 +120,8 @@ export type RowResult =
   | 'changed'
   | 'skipped'
   | 'not_found'
-  | 'audit_failed';
+  | 'audit_failed'
+  | 'failed';
 
 export interface ExpireSummary {
   selected: number;
@@ -118,6 +131,7 @@ export interface ExpireSummary {
   changed: number;
   notFound: number;
   auditFailed: number;
+  failed: number;
   pendingFireBefore: number;
   /** null when the after-count could not be read. */
   pendingFireAfter: number | null;
@@ -272,6 +286,8 @@ export function defaultDeps(query: QueryFn = appQuery): ExpireDeps {
       );
       return Number(result.rows[0]?.cnt ?? 0);
     },
+    withWriteLock: <T>(fn: () => Promise<T>): Promise<T> =>
+      getDatabase().withTransaction(() => fn(), { immediate: true }),
     transition: transitionPendingFireAction,
     recordAudit: recordAction,
     now: () => new Date().toISOString(),
@@ -455,62 +471,84 @@ export async function expireStaleFireCustody(
       );
       continue;
     }
-    let blockers: LiveRun[];
-    let admission: string | null;
-    try {
-      ({ runs: blockers, admission } = await findBlockingRuns(
-        row,
-        proposal.woId,
-        proposal.cascadeId,
-        deps
-      ));
-    } catch (error) {
-      record('refused', `cannot read run evidence (${errorText(error)}); fail closed`);
-      continue;
-    }
-    if (admission !== null) {
-      record('refused', `${admission} for ${proposal.woId}; a launch may be in flight`);
-      continue;
-    }
-    if (blockers.length > 0) {
-      record(
-        'refused',
-        `live run(s) for ${proposal.woId}: ` +
-          blockers.map(run => `${run.id} status=${run.status}`).join(', ')
-      );
-      continue;
-    }
-    if (!options.confirm) {
-      record('would_expire', `no live run for ${proposal.woId}; --confirm would expire it`);
-      continue;
-    }
-    const expiredAt = deps.now();
-    const next = {
-      ...proposal.object,
-      operatorExpiry: {
-        actor: options.actor,
-        reason: options.reason,
-        expiredAt,
-        source: SOURCE,
-      },
-    };
-    const moved = await deps.transition(id, row.proposal_json, 'expired', JSON.stringify(next));
-    if (!moved) {
-      record('changed', 'row changed since it was read (compare-and-set false); left alone');
-      continue;
-    }
-    try {
+    const woId = proposal.woId;
+    const proposalObject = proposal.object;
+    // The evidence reads and the write for one row. With --confirm this runs inside one
+    // SQLite BEGIN IMMEDIATE transaction (deps.withWriteLock), so a fire admission or a
+    // run insert by the live loop either committed before it (and is seen here) or waits
+    // until it commits.
+    const decide = async (): Promise<{ result: RowResult; detail: string }> => {
+      let blockers: LiveRun[];
+      let admission: string | null;
+      try {
+        ({ runs: blockers, admission } = await findBlockingRuns(
+          row,
+          woId,
+          proposal.cascadeId,
+          deps
+        ));
+      } catch (error) {
+        return {
+          result: 'refused',
+          detail: `cannot read run evidence (${errorText(error)}); fail closed`,
+        };
+      }
+      if (admission !== null)
+        return {
+          result: 'refused',
+          detail: `${admission} for ${woId}; a launch may be in flight`,
+        };
+      if (blockers.length > 0)
+        return {
+          result: 'refused',
+          detail:
+            `live run(s) for ${woId}: ` +
+            blockers.map(run => `${run.id} status=${run.status}`).join(', '),
+        };
+      if (!options.confirm)
+        return {
+          result: 'would_expire',
+          detail: `no live run for ${woId}; --confirm would expire it`,
+        };
+      const expiredAt = deps.now();
+      const next = {
+        ...proposalObject,
+        operatorExpiry: {
+          actor: options.actor,
+          reason: options.reason,
+          expiredAt,
+          source: SOURCE,
+        },
+      };
+      const moved = await deps.transition(id, row.proposal_json, 'expired', JSON.stringify(next));
+      if (!moved)
+        return {
+          result: 'changed',
+          detail: 'row changed since it was read (compare-and-set false); left alone',
+        };
+      // Same transaction: if the audit insert throws, the expiry rolls back with it.
       await deps.recordAudit(
         auditRow(id, row, { actor: options.actor, reason: options.reason, at: expiredAt }, 'expiry')
       );
-    } catch (error) {
-      record(
-        'audit_failed',
-        `expired, but the audit row failed (${errorText(error)}); re-run --confirm to repair`
-      );
+      return {
+        result: 'expired',
+        detail: `expired through transitionPendingFireAction; audit ${auditKey(id)}`,
+      };
+    };
+    if (!options.confirm) {
+      const planned = await decide();
+      record(planned.result, planned.detail);
       continue;
     }
-    record('expired', `expired through transitionPendingFireAction; audit ${auditKey(id)}`);
+    try {
+      const done = await deps.withWriteLock(decide);
+      record(done.result, done.detail);
+    } catch (error) {
+      record(
+        'failed',
+        `write transaction failed and rolled back (${errorText(error)}); row unchanged`
+      );
+    }
   }
 
   readErrors.clear();
@@ -535,13 +573,19 @@ export async function expireStaleFireCustody(
     changed: count('changed'),
     notFound: count('not_found'),
     auditFailed: count('audit_failed'),
+    failed: count('failed'),
     pendingFireBefore,
     pendingFireAfter,
     selectedPendingBefore,
     selectedPendingAfter,
     results,
     exitCode:
-      count('refused') + count('changed') + count('not_found') + count('audit_failed') > 0 ||
+      count('refused') +
+        count('changed') +
+        count('not_found') +
+        count('audit_failed') +
+        count('failed') >
+        0 ||
       selectedPendingAfter === null ||
       pendingFireAfter === null
         ? 1
@@ -553,7 +597,7 @@ export async function expireStaleFireCustody(
   deps.print(
     `EXPIRE_CUSTODY mode=${mode} selected=${summary.selected} expired=${summary.expired} ` +
       `would_expire=${count('would_expire')} refused=${summary.refused} skipped=${summary.skipped} ` +
-      `changed=${summary.changed} not_found=${summary.notFound} audit_failed=${summary.auditFailed} ` +
+      `changed=${summary.changed} not_found=${summary.notFound} audit_failed=${summary.auditFailed} failed=${summary.failed} ` +
       `pending_fire_before=${pendingFireBefore} pending_fire_after=${pendingFireAfter ?? 'unknown'}`
   );
   return summary;

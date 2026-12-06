@@ -24,7 +24,10 @@ import {
   type ExpireDeps,
   type ExpireOptions,
 } from './expire-stale-fire-custody';
-import { transitionPendingFireAction } from '../../packages/core/src/db/taskmaster';
+import {
+  reserveAutomaticFire,
+  transitionPendingFireAction,
+} from '../../packages/core/src/db/taskmaster';
 
 const SCRIPT = join(import.meta.dir, 'expire-stale-fire-custody.ts');
 
@@ -586,7 +589,7 @@ describe('expire-stale-fire-custody', () => {
     expect(await snapshot()).toBe(afterFirst);
   });
 
-  test('(g) a failed audit is repaired on re-run with the original attribution', async () => {
+  test('(g) a failing audit insert rolls the expiry back: row stays pending, no audit', async () => {
     await seedJournal(db, { id: 'row-r' });
     const first = await expireStaleFireCustody(
       opts(['row-r'], true),
@@ -596,22 +599,152 @@ describe('expire-stale-fire-custody', () => {
         },
       })
     );
-    expect(first.auditFailed).toBe(1);
+    expect(first.failed).toBe(1);
+    expect(first.expired).toBe(0);
     expect(first.exitCode).toBe(1);
-    expect((await journal('row-r')).outcome).toBe('expired');
+    expect((await journal('row-r')).outcome).toBe('pending');
     expect((await auditRows('row-r')).length).toBe(0);
-    const second = await expireStaleFireCustody(
-      { ids: ['row-r'], confirm: true, actor: 'someone-else', reason: 'different reason' },
+    const second = await expireStaleFireCustody(opts(['row-r'], true), deps());
+    expect(second.expired).toBe(1);
+    expect((await auditRows('row-r')).length).toBe(1);
+  });
+
+  test('(g) audit repair for an expired row missing its audit keeps the marker attribution', async () => {
+    const proposal = JSON.parse(fireProposal('WO-HARNESS-STALE-01')) as Record<string, unknown>;
+    proposal.operatorExpiry = {
+      source: SOURCE,
+      actor: 'xo',
+      reason: 'XO ruling bdc-xo 7161',
+      expiredAt: '2026-12-06T22:00:00.000Z',
+    };
+    await seedJournal(db, {
+      id: 'row-r2',
+      outcome: 'expired',
+      proposal_json: JSON.stringify(proposal),
+    });
+    const summary = await expireStaleFireCustody(
+      { ids: ['row-r2'], confirm: true, actor: 'someone-else', reason: 'different reason' },
       deps({ now: () => '2026-12-07T09:00:00.000Z' })
     );
-    expect(second.exitCode).toBe(0);
-    const audits = await auditRows('row-r');
+    expect(summary.exitCode).toBe(0);
+    const audits = await auditRows('row-r2');
     expect(audits.length).toBe(1);
     const audit = JSON.parse(audits[0]?.proposal_json ?? '{}') as Record<string, unknown>;
     expect(audit.actor).toBe('xo');
     expect(audit.reason).toBe('XO ruling bdc-xo 7161');
     expect(audit.at).toBe('2026-12-06T22:00:00.000Z');
     expect(audit.kind).toBe('audit-repair');
+  });
+
+  // Overseer send-back 1 (F2). A second connection plays the live loop: it tries to
+  // write a fire admission (or a run row) after this script has inspected the evidence
+  // and before its compare-and-set. busy_timeout = 0, so a held write lock shows as
+  // SQLITE_BUSY instead of a wait.
+  for (const kind of ['admission', 'run'] as const) {
+    test(`(i) a ${kind} insert from the live loop cannot land between evidence inspection and expiry`, async () => {
+      await seedJournal(db, { id: 'row-i' });
+      await seedRun(db, { id: 'run-seed', status: 'completed' }); // conversation row for the FK
+      const loop = new Database(currentDbPath);
+      loop.run('PRAGMA busy_timeout = 0');
+      let insertDuringCheck = 'not-attempted' as 'landed' | 'blocked' | 'not-attempted';
+      const realLiveRuns = defaultDeps().listLiveRuns;
+      try {
+        const summary = await expireStaleFireCustody(
+          opts(['row-i'], true),
+          deps({
+            // Runs after listFireAdmissions and the cascade reads, before the compare-and-set.
+            listLiveRuns: async () => {
+              const runs = await realLiveRuns();
+              try {
+                if (kind === 'admission') {
+                  loop.run(
+                    `INSERT INTO tm_fire_admissions (action_key, journal_id, source_thread_ref,
+                       owner_token, cascade_id, utc_day, state, reserved_at, updated_at)
+                     VALUES ('loop-action', 'row-i', 'thinmansoftware/bdc-xo#4021', 'loop',
+                       'cascade-WO-HARNESS-STALE-01', '2026-12-06', 'reserved',
+                       '2026-12-06T21:59:00.000Z', '2026-12-06T21:59:00.000Z')`
+                  );
+                } else {
+                  loop.run(
+                    `INSERT INTO remote_agent_workflow_runs (id, conversation_id, workflow_name,
+                       user_message, status, metadata)
+                     VALUES ('run-loop', 'conv-1', 'bdc-feature-development',
+                       'Build WO-HARNESS-STALE-01', 'running', '{}')`
+                  );
+                }
+                insertDuringCheck = 'landed';
+              } catch (error) {
+                if (!String(error).includes('locked')) throw error;
+                insertDuringCheck = 'blocked';
+              }
+              return runs;
+            },
+          })
+        );
+        // The loop's write must not land inside the check-then-write window.
+        expect(insertDuringCheck).toBe('blocked');
+        expect(summary.expired).toBe(1);
+        // Never both: custody expired AND a launch write that committed before the expiry.
+        const landed =
+          kind === 'admission'
+            ? await db.query('SELECT 1 FROM tm_fire_admissions WHERE action_key = $1', [
+                'loop-action',
+              ])
+            : await db.query('SELECT 1 FROM remote_agent_workflow_runs WHERE id = $1', [
+                'run-loop',
+              ]);
+        expect(landed.rows.length).toBe(0);
+      } finally {
+        loop.close();
+      }
+    });
+  }
+
+  test('(i) a launch write committed before the transaction is seen and refuses the row', async () => {
+    await seedJournal(db, { id: 'row-i2' });
+    const loop = new Database(currentDbPath);
+    try {
+      loop.run(
+        `INSERT INTO tm_fire_admissions (action_key, journal_id, source_thread_ref, owner_token,
+           cascade_id, utc_day, state, reserved_at, updated_at)
+         VALUES ('loop-action-2', 'row-i2', 'thinmansoftware/bdc-xo#4021', 'loop',
+           'cascade-WO-HARNESS-STALE-01', '2026-12-06', 'reserved',
+           '2026-12-06T21:59:00.000Z', '2026-12-06T21:59:00.000Z')`
+      );
+    } finally {
+      loop.close();
+    }
+    const summary = await expireStaleFireCustody(opts(['row-i2'], true), deps());
+    expect(summary.refused).toBe(1);
+    expect((await journal('row-i2')).outcome).toBe('pending');
+  });
+
+  // OPEN GAP, kept visible on purpose (bdc-xo 7161): fire admission does not check that the
+  // journal row is still pending. This asserts today's behaviour; when admission learns to
+  // refuse an expired row, flip it to expect allowed === false.
+  test('(gap) reserveAutomaticFire still reserves for a journal row this script expired', async () => {
+    await seedJournal(db, { id: 'row-gap' });
+    await db.query(
+      `INSERT OR REPLACE INTO tm_control (id, pause_state, epoch, updated_at)
+       VALUES (1, 'RUNNING', 0, '2026-12-06T00:00:00.000Z')`
+    );
+    const summary = await expireStaleFireCustody(opts(['row-gap'], true), deps());
+    expect(summary.expired).toBe(1);
+    const decision = await reserveAutomaticFire(
+      {
+        actionKey: 'key-row-gap',
+        journalId: 'row-gap',
+        sourceThreadRef: 'thinmansoftware/bdc-xo#4021',
+        ownerToken: 'loop',
+        cascadeId: 'key-row-gap',
+        epoch: 0,
+        limit: 5,
+        now: '2026-12-06T23:00:00.000Z',
+      },
+      db
+    );
+    expect((await journal('row-gap')).outcome).toBe('expired');
+    expect(decision.allowed).toBe(true);
   });
 
   test('(b) CLI refuses to open a missing sqlite database and does not create it', async () => {
