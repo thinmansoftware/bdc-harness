@@ -94,6 +94,8 @@ interface Harness {
   acquireCount: number;
   releaseCount: number;
   cascadeCalls: number;
+  /** Labels the tick passed to runCascade on its last call. */
+  cascadeLabels?: readonly string[];
   /** Issue labels the listed thread carries (bdc-xo#7161 label source). */
   labels: string[];
   fireCount: number;
@@ -284,6 +286,7 @@ function buildHarness(B: number): Harness {
   const stubs = externalStubs(current, fireGate);
   const wrap = async (options: RunCascadeOptions): Promise<CascadeRunRecord> => {
     current.cascadeCalls += 1;
+    current.cascadeLabels = options.labels;
     const loopAcquire = options.deps?.acquireWoLock;
     const loopRelease = options.deps?.releaseWoLock;
     if (!loopAcquire || !loopRelease) throw new Error('loop lock callbacks missing');
@@ -990,6 +993,20 @@ describe('taskmaster fire custody through the real tick', () => {
     expect(harness.fireCount).toBe(1);
     expect((await runs()).map(row => row.id)).toEqual(['run-custody-1']);
     expect((await journalByKey(harness.K))?.outcome).toBe('pending');
+  });
+
+  test('switch on: issue labels do not reach cascade routing (bdc-xo#7161 R3-1)', async () => {
+    process.env.CAULDRON_FOR_CODE = 'on';
+    harness.specText = '# WO-TEST-CUSTODY-01\n\nWO Class: CODE\n';
+    harness.labels = ['wo', 'prio:P1', 'area:auth'];
+    await seedCodebase();
+    await seedConversation();
+    harness.fireMode = 'gated';
+    harness.insertFiredRun = true;
+    harness.retryRecordWrites = true;
+    await tickAndSettle();
+    expect(harness.cascadeCalls).toBe(1);
+    expect(harness.cascadeLabels).toBeUndefined();
   });
 
   test('switch on: a code WO fires exactly as before', async () => {

@@ -3244,7 +3244,6 @@ async function runTick(state: TaskmasterState, deps: TaskmasterDeps): Promise<Ti
           });
           const cascadePromise = executeCascade({
             woId: custody.identity.woId,
-            labels: fireThread?.labels,
             expectedSpec: proposal.fireEvidence.expectedSpec,
             project: custody.identity.project,
             dispatchId: custody.identity.cascadeId,
