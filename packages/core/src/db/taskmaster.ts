@@ -193,6 +193,14 @@ export async function authorizeAutomaticFire(
       row.source_thread_ref !== input.sourceThreadRef
     )
       return { allowed: false, reason: 'daily_cap_not_owned_reservation' };
+    // Custody guard (bdc-xo 7161): a journal row that left 'pending' after it was
+    // reserved (for example an operator expiry) is never authorized. Refuse only;
+    // a missing journal row keeps the earlier behaviour.
+    const journal = await query<{ outcome: string }>('SELECT outcome FROM tm_journal WHERE id=$1', [
+      input.journalId,
+    ]);
+    if (journal.rows[0] && journal.rows[0].outcome !== 'pending')
+      return { allowed: false, reason: 'automatic_fire_journal_not_pending' };
     let stableDay = false;
     for (let attempt = 0; attempt < 3; attempt++) {
       const reason = await fireBudgetRefusal(query, input, true);

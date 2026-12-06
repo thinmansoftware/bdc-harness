@@ -25,6 +25,7 @@ import {
   type ExpireOptions,
 } from './expire-stale-fire-custody';
 import {
+  authorizeAutomaticFire,
   reserveAutomaticFire,
   transitionPendingFireAction,
 } from '../../packages/core/src/db/taskmaster';
@@ -719,10 +720,12 @@ describe('expire-stale-fire-custody', () => {
     expect((await journal('row-i2')).outcome).toBe('pending');
   });
 
-  // OPEN GAP, kept visible on purpose (bdc-xo 7161): fire admission does not check that the
-  // journal row is still pending. This asserts today's behaviour; when admission learns to
-  // refuse an expired row, flip it to expect allowed === false.
-  test('(gap) reserveAutomaticFire still reserves for a journal row this script expired', async () => {
+  // OPEN FOLLOWUP bdc-xo 7174, kept visible on purpose: reserveAutomaticFire does NOT check
+  // that the journal row is still pending (only authorizeAutomaticFire does). A reserve
+  // guard needs a loop change first, because loop.ts:3205 rewrites a refused reservation to
+  // 'deferred' without a pending check. This asserts today's reserve-side behaviour; when
+  // 7174 lands, flip it to expect allowed === false.
+  test('(gap, bdc-xo 7174) reserveAutomaticFire still reserves for a journal row this script expired', async () => {
     await seedJournal(db, { id: 'row-gap' });
     await db.query(
       `INSERT OR REPLACE INTO tm_control (id, pause_state, epoch, updated_at)
@@ -745,6 +748,117 @@ describe('expire-stale-fire-custody', () => {
     );
     expect((await journal('row-gap')).outcome).toBe('expired');
     expect(decision.allowed).toBe(true);
+  });
+
+  // Custody guard in authorizeAutomaticFire (bdc-xo 7161 ruling A, authorize only).
+  const AUTH_NOW = '2026-12-06T23:00:00.000Z';
+  function fireRequest(journalId: string, actionKey = `key-${journalId}`) {
+    return {
+      actionKey,
+      journalId,
+      sourceThreadRef: 'thinmansoftware/bdc-xo#4021',
+      ownerToken: 'loop',
+      cascadeId: actionKey,
+      epoch: 0,
+      limit: 5,
+      now: AUTH_NOW,
+    };
+  }
+  async function runningControl(): Promise<void> {
+    await db.query(
+      `INSERT OR REPLACE INTO tm_control (id, pause_state, epoch, updated_at)
+       VALUES (1, 'RUNNING', 0, '2026-12-06T00:00:00.000Z')`
+    );
+  }
+  async function admissionState(actionKey: string): Promise<string | undefined> {
+    const result = await db.query<{ state: string }>(
+      'SELECT state FROM tm_fire_admissions WHERE action_key = $1',
+      [actionKey]
+    );
+    return result.rows[0]?.state;
+  }
+
+  // The real race: the script cannot expire a row that already holds a reservation (it
+  // refuses that), so the window is a loop tick that read the row as pending BEFORE the
+  // expiry committed, then reserves (reserve is unguarded, bdc-xo 7174) and authorizes.
+  test('(guard) authorizeAutomaticFire refuses a row this script expired before the loop reserved it', async () => {
+    await seedJournal(db, { id: 'row-auth' });
+    await runningControl();
+    const request = fireRequest('row-auth');
+    const summary = await expireStaleFireCustody(opts(['row-auth'], true), deps());
+    expect(summary.expired).toBe(1);
+    expect(await reserveAutomaticFire(request, db)).toEqual({ allowed: true });
+    const decision = await authorizeAutomaticFire(request, db);
+    expect(decision).toEqual({ allowed: false, reason: 'automatic_fire_journal_not_pending' });
+    // Refuse only: the reservation is left as it was, for the loop to release.
+    expect(await admissionState(request.actionKey)).toBe('reserved');
+    const row = await journal('row-auth');
+    expect(row.outcome).toBe('expired');
+    expect(JSON.parse(row.proposal_json).operatorExpiry.source).toBe(SOURCE);
+  });
+
+  for (const outcome of ['deferred', 'sent', 'failed', 'expired'] as const) {
+    test(`(guard) authorizeAutomaticFire refuses a reserved row whose journal outcome is ${outcome}`, async () => {
+      await seedJournal(db, { id: `row-${outcome}` });
+      await runningControl();
+      const request = fireRequest(`row-${outcome}`);
+      expect((await reserveAutomaticFire(request, db)).allowed).toBe(true);
+      await db.query('UPDATE tm_journal SET outcome = $1 WHERE id = $2', [
+        outcome,
+        `row-${outcome}`,
+      ]);
+      expect(await authorizeAutomaticFire(request, db)).toEqual({
+        allowed: false,
+        reason: 'automatic_fire_journal_not_pending',
+      });
+      expect(await admissionState(request.actionKey)).toBe('reserved');
+    });
+  }
+
+  for (const kind of ['pending', 'missing'] as const) {
+    test(`(guard) a ${kind} journal row authorizes exactly as before (full result)`, async () => {
+      await seedJournal(db, { id: 'row-ok' });
+      await runningControl();
+      const request = fireRequest('row-ok');
+      expect(await reserveAutomaticFire(request, db)).toEqual({ allowed: true });
+      if (kind === 'missing') {
+        // SQLite's foreign key needs the row to reserve; remove it afterwards on a second
+        // connection with foreign keys off, so authorize sees no journal row at all.
+        const raw = new Database(currentDbPath);
+        try {
+          raw.run('PRAGMA foreign_keys = OFF');
+          raw.run("DELETE FROM tm_journal WHERE id = 'row-ok'");
+        } finally {
+          raw.close();
+        }
+        expect(
+          (await db.query('SELECT 1 FROM tm_journal WHERE id = $1', ['row-ok'])).rows
+        ).toHaveLength(0);
+      }
+      expect(await authorizeAutomaticFire(request, db)).toEqual({
+        allowed: true,
+        admission: {
+          source: 'taskmaster',
+          actionKey: request.actionKey,
+          journalId: request.journalId,
+          sourceThreadRef: request.sourceThreadRef,
+          cascadeId: request.cascadeId,
+          utcDay: '2026-12-06',
+          admittedAt: AUTH_NOW,
+        },
+      });
+      expect(await admissionState(request.actionKey)).toBe('unknown');
+    });
+  }
+
+  test('(guard) an unowned reservation keeps its earlier refusal reason ahead of the guard', async () => {
+    await seedJournal(db, { id: 'row-own', outcome: 'expired' });
+    await runningControl();
+    const request = fireRequest('row-own');
+    expect(await authorizeAutomaticFire(request, db)).toEqual({
+      allowed: false,
+      reason: 'daily_cap_not_owned_reservation',
+    });
   });
 
   test('(b) CLI refuses to open a missing sqlite database and does not create it', async () => {
