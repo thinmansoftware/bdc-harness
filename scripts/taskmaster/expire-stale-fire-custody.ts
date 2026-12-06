@@ -8,7 +8,7 @@
  * EXPIRE_UNSENT_PROPOSALS in packages/core/src/db/taskmaster.ts). This script
  * is the supported, evidence-checked operator path for those rows.
  *
- * Usage:
+ * Usage (run from /app, the image WORKDIR, so cascade records resolve as the loop's do):
  *   bun scripts/taskmaster/expire-stale-fire-custody.ts --ids <id>,<id>          # dry run
  *   bun scripts/taskmaster/expire-stale-fire-custody.ts --id <id> --id <id> \
  *     --confirm --reason "<why>" [--actor xo]                                    # mutate
@@ -16,27 +16,39 @@
  * Rules:
  * - Explicit row ids only. There is no "all" or age selector.
  * - Dry run by default; --confirm (with --reason) is required to write.
- * - A row whose WO (or cascade id) appears in any running, pending or paused
- *   workflow run is REFUSED. If the run table cannot be read, every row is
- *   refused (fail closed).
+ * - A row is REFUSED when a running, pending or paused workflow run is tied to
+ *   it: the run id is bound by its cascade record chain (attempt runIds,
+ *   following resumeCascadeId) or by remote_agent_run_authorities.wo_id, or the
+ *   run's user_message or metadata names the WO id or a cascade id. The
+ *   evidence is read per row just before the write. Any evidence read failure
+ *   refuses the row (fail closed).
  * - Expiry goes only through transitionPendingFireAction (compare-and-set on
  *   id, pending and the exact proposal_json read). A row that changed since
  *   the read is reported and left alone, never retried.
  * - One audit journal row per expiry, idempotency key tm:operator-expiry:<id>.
  *   The audit row is action_type 'digest', outcome 'expired' (the
  *   expire-xo-deadletter pattern), so it is not counted as a sent digest action.
+ *   A re-run repairs a missing audit row from the row's own operatorExpiry
+ *   marker (original actor, reason and time), never from the new invocation.
+ * - Run one invocation at a time; concurrent invocations are not serialized.
  * - Exit 0 when every selected id was expired or already handled; exit 1 when
- *   any id was refused, changed under us, or not found; exit 2 on usage error.
+ *   any id was refused, changed under us, not found, or its audit failed;
+ *   exit 2 on usage error or when the SQLite database file does not exist.
  */
+import { existsSync } from 'fs';
+import { join } from 'path';
+import { getArchonHome } from '../../packages/paths/src/archon-paths';
 import { closeDatabase, getDatabase } from '../../packages/core/src/db/connection';
 import {
   recordAction,
   transitionPendingFireAction,
   type TmJournalEntry,
 } from '../../packages/core/src/db/taskmaster';
+import { readCascadeRecordById } from '../../packages/smart-cauldron/src/frontier-approval';
 
 export const SOURCE = 'expire-stale-fire-custody';
 const LIVE_RUN_STATUSES = ['running', 'pending', 'paused'] as const;
+const MAX_CASCADE_CHAIN = 8;
 
 export interface ExpireOptions {
   ids: string[];
@@ -55,6 +67,10 @@ export interface LiveRun {
 export interface ExpireDeps {
   readRow: (id: string) => Promise<TmJournalEntry | null>;
   listLiveRuns: () => Promise<LiveRun[]>;
+  /** Run ids bound to the WO by remote_agent_run_authorities. */
+  listAuthorityRunIds: (woId: string) => Promise<string[]>;
+  /** Run ids bound by the cascade record chain; [] when no record exists; throws on bad records. */
+  readCascadeRunIds: (cascadeId: string) => Promise<string[]>;
   countPendingFire: () => Promise<number>;
   transition: typeof transitionPendingFireAction;
   recordAudit: typeof recordAction;
@@ -68,7 +84,8 @@ export type RowResult =
   | 'refused'
   | 'changed'
   | 'skipped'
-  | 'not_found';
+  | 'not_found'
+  | 'audit_failed';
 
 export interface ExpireSummary {
   selected: number;
@@ -77,6 +94,7 @@ export interface ExpireSummary {
   skipped: number;
   changed: number;
   notFound: number;
+  auditFailed: number;
   pendingFireBefore: number;
   pendingFireAfter: number;
   selectedPendingBefore: number;
@@ -125,6 +143,32 @@ export function parseArgs(
   return { ok: true, options: { ids: unique, confirm, actor, reason } };
 }
 
+function isoText(value: unknown): string {
+  return value instanceof Date ? value.toISOString() : String(value);
+}
+
+/** Follow the cascade record chain the way the loop's evidence reader does (bounded). */
+async function defaultReadCascadeRunIds(cascadeId: string): Promise<string[]> {
+  const runIds: string[] = [];
+  const visited = new Set<string>();
+  let current: string | null = cascadeId;
+  while (current !== null) {
+    if (visited.has(current) || visited.size >= MAX_CASCADE_CHAIN)
+      throw new Error('cascade_record_chain_invalid');
+    visited.add(current);
+    const record = await readCascadeRecordById(current);
+    if (record == null) break;
+    if (!Array.isArray(record.attempts)) throw new Error('cascade_record_invalid');
+    for (const attempt of record.attempts) {
+      const runId: unknown = attempt?.runId;
+      if (typeof runId === 'string' && runId.trim()) runIds.push(runId.trim());
+    }
+    const resume: unknown = record.frontierApproval?.resumeCascadeId;
+    current = typeof resume === 'string' && resume.trim() ? resume.trim() : null;
+  }
+  return runIds;
+}
+
 export function defaultDeps(): ExpireDeps {
   return {
     readRow: async (id): Promise<TmJournalEntry | null> => {
@@ -132,7 +176,9 @@ export function defaultDeps(): ExpireDeps {
         'SELECT * FROM tm_journal WHERE id = $1',
         [id]
       );
-      return result.rows[0] ?? null;
+      const row = result.rows[0];
+      // proposal_json stays exactly as read: it is the compare-and-set operand.
+      return row ? { ...row, created_at: isoText(row.created_at) } : null;
     },
     listLiveRuns: async (): Promise<LiveRun[]> => {
       const result = await getDatabase().query<LiveRun>(
@@ -142,6 +188,14 @@ export function defaultDeps(): ExpireDeps {
       );
       return [...result.rows];
     },
+    listAuthorityRunIds: async (woId): Promise<string[]> => {
+      const result = await getDatabase().query<{ run_id: string }>(
+        'SELECT run_id FROM remote_agent_run_authorities WHERE wo_id = $1',
+        [woId]
+      );
+      return result.rows.map(r => r.run_id);
+    },
+    readCascadeRunIds: defaultReadCascadeRunIds,
     countPendingFire: async (): Promise<number> => {
       const result = await getDatabase().query<{ cnt: number | string }>(
         "SELECT COUNT(*) AS cnt FROM tm_journal WHERE action_type = 'fire_cauldron' AND outcome = 'pending'"
@@ -184,10 +238,28 @@ function parseProposal(json: string): ParsedProposal {
   }
 }
 
-/** Conservative: any live run whose text names the WO or the cascade blocks the row. */
-function blockingRuns(runs: LiveRun[], keys: string[]): LiveRun[] {
-  const needles = keys.map(k => k.toLowerCase());
-  return runs.filter(run => {
+/**
+ * Live runs tied to this row, read fresh. Conservative: exact bound run ids
+ * (cascade chain, run authorities) plus a text match on the WO id and cascade
+ * ids. Throws on any evidence read failure; the caller refuses the row.
+ */
+async function findBlockingRuns(
+  row: TmJournalEntry,
+  woId: string,
+  proposalCascadeId: string | null,
+  deps: ExpireDeps
+): Promise<LiveRun[]> {
+  // The loop treats the journal idempotency key as the cascade id.
+  const cascadeIds = [
+    ...new Set([proposalCascadeId, row.idempotency_key].filter((v): v is string => !!v)),
+  ];
+  const bound = new Set<string>(await deps.listAuthorityRunIds(woId));
+  for (const cascadeId of cascadeIds) {
+    for (const runId of await deps.readCascadeRunIds(cascadeId)) bound.add(runId);
+  }
+  const needles = [woId, ...cascadeIds].map(k => k.toLowerCase());
+  return (await deps.listLiveRuns()).filter(run => {
+    if (bound.has(run.id)) return true;
     const hay = `${run.user_message ?? ''}\n${run.metadata ?? ''}`.toLowerCase();
     return needles.some(n => hay.includes(n));
   });
@@ -195,6 +267,10 @@ function blockingRuns(runs: LiveRun[], keys: string[]): LiveRun[] {
 
 function auditKey(id: string): string {
   return `tm:operator-expiry:${id}`;
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 export async function expireStaleFireCustody(
@@ -205,21 +281,24 @@ export async function expireStaleFireCustody(
   const results: ExpireSummary['results'] = [];
   const pendingFireBefore = await deps.countPendingFire();
 
-  const rows = new Map<string, TmJournalEntry | null>();
-  for (const id of options.ids) rows.set(id, await deps.readRow(id));
+  const readErrors = new Map<string, string>();
+  const readAll = async (): Promise<Map<string, TmJournalEntry | null>> => {
+    const map = new Map<string, TmJournalEntry | null>();
+    for (const id of options.ids) {
+      try {
+        map.set(id, await deps.readRow(id));
+      } catch (error) {
+        // A malformed id (for example not a UUID on PostgreSQL) is reported per id.
+        readErrors.set(id, errorText(error));
+        map.set(id, null);
+      }
+    }
+    return map;
+  };
+  const rows = await readAll();
   const isPendingFire = (row: TmJournalEntry | null): boolean =>
     row !== null && row.action_type === 'fire_cauldron' && row.outcome === 'pending';
   const selectedPendingBefore = [...rows.values()].filter(isPendingFire).length;
-
-  let liveRuns: LiveRun[] | null = null;
-  let runReadError: string | null = null;
-  if (selectedPendingBefore > 0) {
-    try {
-      liveRuns = await deps.listLiveRuns();
-    } catch (error) {
-      runReadError = error instanceof Error ? error.message : String(error);
-    }
-  }
 
   deps.print(`[${mode}] expire-stale-fire-custody: ${options.ids.length} id(s) selected`);
   for (const id of options.ids) {
@@ -229,7 +308,11 @@ export async function expireStaleFireCustody(
       deps.print(`  ${id} -> ${result}: ${detail}`);
     };
     if (row === null) {
-      record('not_found', 'no tm_journal row with this id');
+      const readError = readErrors.get(id);
+      record(
+        'not_found',
+        readError ? `row read failed (${readError})` : 'no tm_journal row with this id'
+      );
       continue;
     }
     const proposal = parseProposal(row.proposal_json);
@@ -242,21 +325,28 @@ export async function expireStaleFireCustody(
       continue;
     }
     if (row.outcome !== 'pending') {
-      const marker = proposal.object?.operatorExpiry as { source?: unknown } | undefined;
+      const marker = proposal.object?.operatorExpiry as Record<string, unknown> | undefined;
       if (options.confirm && row.outcome === 'expired' && marker?.source === SOURCE) {
-        // Re-run after a prior expiry: make sure its audit row exists (idempotent key).
-        await deps.recordAudit(auditRow(id, row, options, deps.now(), 'audit-repair'));
-        record('skipped', 'already expired by this script; audit row ensured, no second row');
+        // Re-run after a prior expiry: ensure its audit row exists (idempotent key), attributed
+        // to the original expiry recorded in the marker, never to this invocation.
+        if (typeof marker.actor !== 'string' || typeof marker.expiredAt !== 'string') {
+          record('skipped', 'already expired by this script; marker unreadable, no audit written');
+          continue;
+        }
+        const original = {
+          actor: marker.actor,
+          reason: typeof marker.reason === 'string' ? marker.reason : null,
+          at: marker.expiredAt,
+        };
+        try {
+          await deps.recordAudit(auditRow(id, row, original, 'audit-repair'));
+          record('skipped', 'already expired by this script; audit row ensured, no second row');
+        } catch (error) {
+          record('audit_failed', `already expired; audit repair failed (${errorText(error)})`);
+        }
       } else {
         record('skipped', `outcome is ${row.outcome}, not pending; untouched`);
       }
-      continue;
-    }
-    if (runReadError !== null || liveRuns === null) {
-      record(
-        'refused',
-        `cannot read remote_agent_workflow_runs (${runReadError ?? 'unknown'}); fail closed`
-      );
       continue;
     }
     if (proposal.object === null || proposal.woId === null) {
@@ -266,8 +356,13 @@ export async function expireStaleFireCustody(
       );
       continue;
     }
-    const keys = [proposal.woId, ...(proposal.cascadeId ? [proposal.cascadeId] : [])];
-    const blockers = blockingRuns(liveRuns, keys);
+    let blockers: LiveRun[];
+    try {
+      blockers = await findBlockingRuns(row, proposal.woId, proposal.cascadeId, deps);
+    } catch (error) {
+      record('refused', `cannot read run evidence (${errorText(error)}); fail closed`);
+      continue;
+    }
     if (blockers.length > 0) {
       record(
         'refused',
@@ -295,12 +390,21 @@ export async function expireStaleFireCustody(
       record('changed', 'row changed since it was read (compare-and-set false); left alone');
       continue;
     }
-    await deps.recordAudit(auditRow(id, row, options, expiredAt, 'expiry'));
+    try {
+      await deps.recordAudit(
+        auditRow(id, row, { actor: options.actor, reason: options.reason, at: expiredAt }, 'expiry')
+      );
+    } catch (error) {
+      record(
+        'audit_failed',
+        `expired, but the audit row failed (${errorText(error)}); re-run --confirm to repair`
+      );
+      continue;
+    }
     record('expired', `expired through transitionPendingFireAction; audit ${auditKey(id)}`);
   }
 
-  const after = new Map<string, TmJournalEntry | null>();
-  for (const id of options.ids) after.set(id, await deps.readRow(id));
+  const after = await readAll();
   const pendingFireAfter = await deps.countPendingFire();
   const selectedPendingAfter = [...after.values()].filter(isPendingFire).length;
   const count = (result: RowResult): number => results.filter(r => r.result === result).length;
@@ -311,12 +415,14 @@ export async function expireStaleFireCustody(
     skipped: count('skipped'),
     changed: count('changed'),
     notFound: count('not_found'),
+    auditFailed: count('audit_failed'),
     pendingFireBefore,
     pendingFireAfter,
     selectedPendingBefore,
     selectedPendingAfter,
     results,
-    exitCode: count('refused') + count('changed') + count('not_found') > 0 ? 1 : 0,
+    exitCode:
+      count('refused') + count('changed') + count('not_found') + count('audit_failed') > 0 ? 1 : 0,
   };
   deps.print(
     `selected pending fire_cauldron: before=${selectedPendingBefore} after=${selectedPendingAfter}`
@@ -324,7 +430,7 @@ export async function expireStaleFireCustody(
   deps.print(
     `EXPIRE_CUSTODY mode=${mode} selected=${summary.selected} expired=${summary.expired} ` +
       `would_expire=${count('would_expire')} refused=${summary.refused} skipped=${summary.skipped} ` +
-      `changed=${summary.changed} not_found=${summary.notFound} ` +
+      `changed=${summary.changed} not_found=${summary.notFound} audit_failed=${summary.auditFailed} ` +
       `pending_fire_before=${pendingFireBefore} pending_fire_after=${pendingFireAfter}`
   );
   return summary;
@@ -333,8 +439,7 @@ export async function expireStaleFireCustody(
 function auditRow(
   id: string,
   row: TmJournalEntry,
-  options: ExpireOptions,
-  at: string,
+  attribution: { actor: string; reason: string | null; at: string },
   kind: 'expiry' | 'audit-repair'
 ): Parameters<typeof recordAction>[0] {
   return {
@@ -346,11 +451,11 @@ function auditRow(
       audit_type: 'operator_fire_custody_expiry',
       source: SOURCE,
       kind,
-      actor: options.actor,
-      reason: options.reason,
+      actor: attribution.actor,
+      reason: attribution.reason,
       journal_id: id,
       expired_thread_ref: row.thread_ref,
-      at,
+      at: attribution.at,
     }),
   };
 }
@@ -361,6 +466,14 @@ async function main(): Promise<number> {
     console.error(`expire-stale-fire-custody: ${parsed.error}`);
     console.error(usage());
     return 2;
+  }
+  if (!process.env.DATABASE_URL) {
+    // Opening a missing SQLite file would create and migrate a fresh, empty database.
+    const dbPath = join(getArchonHome(), 'archon.db');
+    if (!existsSync(dbPath)) {
+      console.error(`expire-stale-fire-custody: no database at ${dbPath}; check ARCHON_HOME`);
+      return 2;
+    }
   }
   const summary = await expireStaleFireCustody(parsed.options);
   return summary.exitCode;

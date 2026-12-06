@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
-import { mkdtempSync, rmSync, unlinkSync } from 'fs';
+import { createHash } from 'crypto';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { SqliteAdapter } from '../../packages/core/src/db/adapters/sqlite';
@@ -82,6 +83,17 @@ async function seedRun(
   );
 }
 
+async function seedAuthority(target: SqliteAdapter, runId: string, woId: string): Promise<void> {
+  await target.query(
+    `INSERT INTO remote_agent_run_authorities (run_id, dispatch_id, wo_id, spec_source, spec_revision,
+       spec_hash, workflow_name, codebase_id, canonical_remote, base_branch, base_sha, run_scope_sha,
+       head_branch, worktree_path, workflow_revision, bundle_revision, engine_revision, created_at)
+     VALUES ($1, $2, $3, 's', 'r', 'h', 'bdc-feature-development', 'c', 'remote', 'dev', 'b', 'r', 'h',
+       '/w', 'w', 'b', 'e', '2026-12-06T00:00:00.000Z')`,
+    [runId, `dispatch-${runId}`, woId]
+  );
+}
+
 async function journal(id: string): Promise<JournalRow> {
   const result = await db.query<JournalRow>('SELECT * FROM tm_journal WHERE id = $1', [id]);
   const row = result.rows[0];
@@ -110,6 +122,8 @@ function opts(ids: string[], confirm = false): ExpireOptions {
 function deps(overrides: Partial<ExpireDeps> = {}): ExpireDeps {
   return {
     ...defaultDeps(),
+    // No cascade records unless a test supplies them (the default reads ./cascade-runs).
+    readCascadeRunIds: async () => [],
     now: () => '2026-12-06T22:00:00.000Z',
     print: () => {},
     ...overrides,
@@ -167,7 +181,10 @@ describe('expire-stale-fire-custody', () => {
       await fileDb.close();
       const env = { ...process.env, ARCHON_HOME: home } as Record<string, string>;
       delete env.DATABASE_URL;
-      const proc = Bun.spawnSync(['bun', SCRIPT, '--ids', 'row-cli'], { env });
+      const proc = Bun.spawnSync(['bun', '--no-env-file', SCRIPT, '--ids', 'row-cli'], {
+        env,
+        cwd: home,
+      });
       const out = proc.stdout.toString();
       expect(proc.exitCode).toBe(0);
       expect(out).toContain('row-cli -> would_expire');
@@ -192,7 +209,10 @@ describe('expire-stale-fire-custody', () => {
     try {
       const env = { ...process.env, ARCHON_HOME: home } as Record<string, string>;
       delete env.DATABASE_URL;
-      const proc = Bun.spawnSync(['bun', SCRIPT, '--confirm', '--reason', 'x'], { env });
+      const proc = Bun.spawnSync(['bun', '--no-env-file', SCRIPT, '--confirm', '--reason', 'x'], {
+        env,
+        cwd: home,
+      });
       expect(proc.exitCode).toBe(2);
       expect(proc.stderr.toString()).toContain('usage:');
     } finally {
@@ -231,6 +251,83 @@ describe('expire-stale-fire-custody', () => {
     const summary = await expireStaleFireCustody(opts(['row-c2'], true), deps());
     expect(summary.refused).toBe(1);
     expect((await journal('row-c2')).outcome).toBe('pending');
+  });
+
+  test('(c) a live run bound only by run authority wo_id is refused', async () => {
+    await seedJournal(db, { id: 'row-auth' });
+    await seedRun(db, { id: 'run-auth', status: 'running' });
+    await seedAuthority(db, 'run-auth', 'WO-HARNESS-STALE-01');
+    const summary = await expireStaleFireCustody(opts(['row-auth'], true), deps());
+    expect(summary.refused).toBe(1);
+    expect(summary.results[0]?.detail).toContain('run-auth status=running');
+    expect((await journal('row-auth')).outcome).toBe('pending');
+  });
+
+  test('(c) a live run bound only by its cascade record attempt is refused', async () => {
+    await seedJournal(db, { id: 'row-casc' });
+    await seedRun(db, { id: 'run-casc', status: 'paused' });
+    const asked: string[] = [];
+    const summary = await expireStaleFireCustody(
+      opts(['row-casc'], true),
+      deps({
+        readCascadeRunIds: async cascadeId => {
+          asked.push(cascadeId);
+          return cascadeId === 'cascade-WO-HARNESS-STALE-01' ? ['run-casc'] : [];
+        },
+      })
+    );
+    expect(summary.refused).toBe(1);
+    expect(asked).toContain('key-row-casc'); // the journal idempotency key is also a cascade id
+    expect((await journal('row-casc')).outcome).toBe('pending');
+  });
+
+  test('(c) the journal idempotency key is matched as a cascade id when proposal has none', async () => {
+    const proposal = JSON.parse(fireProposal('WO-HARNESS-STALE-01')) as Record<string, unknown>;
+    delete proposal.cascadeId;
+    await seedJournal(db, { id: 'row-key', proposal_json: JSON.stringify(proposal) });
+    await seedRun(db, { id: 'run-key', status: 'running', metadata: '{"cascade":"key-row-key"}' });
+    const summary = await expireStaleFireCustody(opts(['row-key'], true), deps());
+    expect(summary.refused).toBe(1);
+  });
+
+  test('(c) a cascade record read failure refuses (fail closed)', async () => {
+    await seedJournal(db, { id: 'row-cerr' });
+    const before = await snapshot();
+    const summary = await expireStaleFireCustody(
+      opts(['row-cerr'], true),
+      deps({
+        readCascadeRunIds: async () => {
+          throw new Error('cascade_record_io_error');
+        },
+      })
+    );
+    expect(summary.refused).toBe(1);
+    expect(await snapshot()).toBe(before);
+  });
+
+  test('(c) the default cascade reader follows resumeCascadeId through real record files', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'expire-custody-cascade-'));
+    const writeRecord = (cascadeId: string, record: unknown): void => {
+      const digest = createHash('sha256').update(cascadeId).digest('hex').slice(0, 24);
+      const recordDir = join(dir, 'cascade-runs', `dispatch-${digest}`);
+      mkdirSync(recordDir, { recursive: true });
+      writeFileSync(join(recordDir, 'cascade-record.json'), JSON.stringify(record));
+    };
+    writeRecord('cascade-a', {
+      attempts: [{ runId: 'run-1' }, { runId: null }],
+      frontierApproval: { resumeCascadeId: 'cascade-b' },
+    });
+    writeRecord('cascade-b', { attempts: [{ runId: 'run-2' }] });
+    const cwd = process.cwd();
+    try {
+      process.chdir(dir);
+      const read = defaultDeps().readCascadeRunIds;
+      expect(await read('cascade-a')).toEqual(['run-1', 'run-2']);
+      expect(await read('cascade-missing')).toEqual([]);
+    } finally {
+      process.chdir(cwd);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('(c) a completed run for the WO does not block expiry', async () => {
@@ -352,6 +449,51 @@ describe('expire-stale-fire-custody', () => {
     expect(second.exitCode).toBe(0);
     expect((await auditRows('row-g')).length).toBe(1);
     expect(await snapshot()).toBe(afterFirst);
+  });
+
+  test('(g) a failed audit is repaired on re-run with the original attribution', async () => {
+    await seedJournal(db, { id: 'row-r' });
+    const first = await expireStaleFireCustody(
+      opts(['row-r'], true),
+      deps({
+        recordAudit: async () => {
+          throw new Error('disk full');
+        },
+      })
+    );
+    expect(first.auditFailed).toBe(1);
+    expect(first.exitCode).toBe(1);
+    expect((await journal('row-r')).outcome).toBe('expired');
+    expect((await auditRows('row-r')).length).toBe(0);
+    const second = await expireStaleFireCustody(
+      { ids: ['row-r'], confirm: true, actor: 'someone-else', reason: 'different reason' },
+      deps({ now: () => '2026-12-07T09:00:00.000Z' })
+    );
+    expect(second.exitCode).toBe(0);
+    const audits = await auditRows('row-r');
+    expect(audits.length).toBe(1);
+    const audit = JSON.parse(audits[0]?.proposal_json ?? '{}') as Record<string, unknown>;
+    expect(audit.actor).toBe('xo');
+    expect(audit.reason).toBe('XO ruling bdc-xo 7161');
+    expect(audit.at).toBe('2026-12-06T22:00:00.000Z');
+    expect(audit.kind).toBe('audit-repair');
+  });
+
+  test('(b) CLI refuses to open a missing sqlite database and does not create it', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'expire-custody-home-'));
+    try {
+      const env = { ...process.env, ARCHON_HOME: home } as Record<string, string>;
+      delete env.DATABASE_URL;
+      const proc = Bun.spawnSync(['bun', '--no-env-file', SCRIPT, '--ids', 'x'], {
+        env,
+        cwd: home,
+      });
+      expect(proc.exitCode).toBe(2);
+      expect(proc.stderr.toString()).toContain('no database at');
+      expect(existsSync(join(home, 'archon.db'))).toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   test('(h) rows not named are never touched', async () => {

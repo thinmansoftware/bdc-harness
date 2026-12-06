@@ -36,9 +36,16 @@ ssh hetzner-prod "docker exec archon-app-1 bun run /app/scripts/taskmaster/expir
 
 What it does and refuses:
 
-- It selects rows only by explicit journal ids (`--id <id>`, which can be repeated, or `--ids a,b,c`). There is no "all" or age selector. With no ids it exits 2 and prints usage.
-- An id that is not a `fire_cauldron` row, or is not `pending`, is reported as `skipped` and left untouched. An unknown id is reported as `not_found`.
-- A row is `refused` and stays pending when any `remote_agent_workflow_runs` row with status `running`, `pending` or `paused` names its WO id (from `fireEvidence.woId`) or its cascade id in `user_message` or `metadata`. It is also refused when that table cannot be read, or when the row has no readable WO id. The output names each blocking run's id and status; tell the XO.
+- Run it with the image's default working directory (`/app`, as `docker exec` does). Cascade records are read from `./cascade-runs`, the same path the loop reads them from.
+- It selects rows only by explicit journal ids (`--id <id>`, which can be repeated, or `--ids a,b,c`). There is no "all" or age selector. With no ids it exits 2 and prints usage. On SQLite, if `$ARCHON_HOME/archon.db` does not exist it exits 2 instead of creating an empty database.
+- An id that is not a `fire_cauldron` row, or is not `pending`, is reported as `skipped` and left untouched. An unknown id, or an id whose read fails (for example, not a UUID on PostgreSQL), is reported as `not_found`.
+- A row is `refused` and stays pending when a `remote_agent_workflow_runs` row with status `running`, `pending` or `paused` is tied to it in any of these ways:
+  - its run id is bound by the row's cascade record chain (attempt `runId`s, following `frontierApproval.resumeCascadeId`); the cascade ids are the proposal's `cascadeId` and the row's idempotency key;
+  - its run id is bound to the WO by `remote_agent_run_authorities.wo_id`;
+  - its `user_message` or `metadata` names the WO id (`fireEvidence.woId`) or one of those cascade ids.
+  This evidence is read per row, just before the write. The row is also refused when any of the evidence cannot be read, or when the row has no readable WO id. The output names each blocking run's id and status; tell the XO.
 - Expiry goes only through `transitionPendingFireAction`, a compare-and-set on the id, `pending` and the exact proposal_json that was read. The new proposal_json keeps the old object and adds `operatorExpiry {actor, reason, expiredAt, source: 'expire-stale-fire-custody'}`. A row that changed after the read is reported as `changed` and left alone, not retried.
-- Each expiry writes one audit `tm_journal` row: thread_ref `taskmaster:operator-expiry`, action_type `digest`, outcome `expired`, idempotency key `tm:operator-expiry:<id>`. Running `--confirm` again on an id it already expired writes no second audit row.
-- The last line is `EXPIRE_CUSTODY mode=... selected=N expired=K would_expire=W refused=R skipped=S changed=C not_found=F pending_fire_before=A pending_fire_after=B`. The script exits 1 if any id was refused, changed or not found, and exits 0 otherwise.
+- Each expiry writes one audit `tm_journal` row: thread_ref `taskmaster:operator-expiry`, action_type `digest`, outcome `expired`, idempotency key `tm:operator-expiry:<id>`. It is not counted as a sent action. The one visible effect: if the audit rows are the only journal rows in the digest's 24-hour window, the digest's activity text reads `sent=0` instead of `no proposals today`.
+- If the audit insert fails after a row has expired, the row is reported as `audit_failed`. Running `--confirm` again writes the missing audit row, attributed to the original actor, reason and time stored in the row's `operatorExpiry` marker, not to the new invocation. Running `--confirm` again on an id whose audit row already exists writes nothing.
+- Run one invocation at a time. Concurrent invocations are not serialized against each other.
+- The last line is `EXPIRE_CUSTODY mode=... selected=N expired=K would_expire=W refused=R skipped=S changed=C not_found=F audit_failed=X pending_fire_before=A pending_fire_after=B`. The script exits 1 if any id was refused, changed, not found or had its audit fail, and exits 0 otherwise.
