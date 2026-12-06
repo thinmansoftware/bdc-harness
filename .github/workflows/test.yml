@@ -66,6 +66,9 @@ jobs:
       - name: Dispatch mailbox lifecycle script (WO-HARNESS-XO-MAILBOX-LIFECYCLE-01)
         run: bun test --timeout 30000 ./scripts/dispatch/mailbox-lifecycle.test.ts
 
+      - name: Taskmaster stale fire-custody expiry script (bdc-xo 7161)
+        run: bun test --timeout 30000 ./scripts/taskmaster/expire-stale-fire-custody.test.ts
+
       - name: Retire the Workroom drainer route script (WO-HARNESS-RETIRE-WORKROOM-DRAINER-ROUTE-01)
         run: bun test --timeout 30000 ./scripts/dispatch/retire-workroom-drainer-route.test.ts
 

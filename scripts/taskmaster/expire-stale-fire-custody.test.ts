@@ -1,0 +1,367 @@
+import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { mkdtempSync, rmSync, unlinkSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { SqliteAdapter } from '../../packages/core/src/db/adapters/sqlite';
+
+// Hermetic: every test gets its own sqlite file; production is never contacted.
+let db: SqliteAdapter;
+let currentDbPath = '';
+
+mock.module('../../packages/core/src/db/connection', () => ({
+  getDatabase: () => db,
+  closeDatabase: async () => {},
+}));
+
+import {
+  defaultDeps,
+  expireStaleFireCustody,
+  parseArgs,
+  SOURCE,
+  type ExpireDeps,
+  type ExpireOptions,
+} from './expire-stale-fire-custody';
+import { transitionPendingFireAction } from '../../packages/core/src/db/taskmaster';
+
+const SCRIPT = join(import.meta.dir, 'expire-stale-fire-custody.ts');
+
+interface JournalRow {
+  id: string;
+  thread_ref: string;
+  action_type: string;
+  outcome: string;
+  proposal_json: string;
+  idempotency_key: string | null;
+}
+
+function fireProposal(woId: string, cascadeId = `cascade-${woId}`): string {
+  return JSON.stringify({
+    type: 'fire_cauldron',
+    threadRef: 'thinmansoftware/bdc-xo#4021',
+    recipient: 'cauldron',
+    body: 'fire',
+    idempotencyKey: cascadeId,
+    actsImmediately: true,
+    fireEvidence: { woId, targetRepo: 'bdc-harness', project: 'bdc-harness' },
+    cascadeId,
+    fireHoldReason: 'cascade-evidence-unknown',
+  });
+}
+
+async function seedJournal(
+  target: SqliteAdapter,
+  row: { id: string; action_type?: string; outcome?: string; proposal_json?: string }
+): Promise<void> {
+  await target.query(
+    `INSERT INTO tm_journal (id, created_at, thread_ref, action_type, proposal_json, idempotency_key, outcome)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [
+      row.id,
+      '2026-11-23T07:38:40.624Z',
+      'thinmansoftware/bdc-xo#4021',
+      row.action_type ?? 'fire_cauldron',
+      row.proposal_json ?? fireProposal('WO-HARNESS-STALE-01'),
+      `key-${row.id}`,
+      row.outcome ?? 'pending',
+    ]
+  );
+}
+
+async function seedRun(
+  target: SqliteAdapter,
+  run: { id: string; status: string; user_message?: string; metadata?: string }
+): Promise<void> {
+  await target.query(
+    `INSERT OR IGNORE INTO remote_agent_conversations (id, platform_type, platform_conversation_id)
+     VALUES ('conv-1', 'web', 'conv-1')`
+  );
+  await target.query(
+    `INSERT INTO remote_agent_workflow_runs (id, conversation_id, workflow_name, user_message, status, metadata)
+     VALUES ($1, 'conv-1', 'bdc-feature-development', $2, $3, $4)`,
+    [run.id, run.user_message ?? 'unrelated', run.status, run.metadata ?? '{}']
+  );
+}
+
+async function journal(id: string): Promise<JournalRow> {
+  const result = await db.query<JournalRow>('SELECT * FROM tm_journal WHERE id = $1', [id]);
+  const row = result.rows[0];
+  if (!row) throw new Error(`missing row ${id}`);
+  return row;
+}
+
+async function auditRows(id: string): Promise<JournalRow[]> {
+  const result = await db.query<JournalRow>('SELECT * FROM tm_journal WHERE idempotency_key = $1', [
+    `tm:operator-expiry:${id}`,
+  ]);
+  return [...result.rows];
+}
+
+async function snapshot(): Promise<string> {
+  const result = await db.query<JournalRow>('SELECT * FROM tm_journal ORDER BY id');
+  return JSON.stringify(result.rows);
+}
+
+function opts(ids: string[], confirm = false): ExpireOptions {
+  return { ids, confirm, actor: 'xo', reason: confirm ? 'XO ruling bdc-xo 7161' : null };
+}
+
+// The script's real default deps (real SQL through the mocked connection); only the clock
+// and the printer are replaced, plus whatever a test overrides to inject a fault.
+function deps(overrides: Partial<ExpireDeps> = {}): ExpireDeps {
+  return {
+    ...defaultDeps(),
+    now: () => '2026-12-06T22:00:00.000Z',
+    print: () => {},
+    ...overrides,
+  };
+}
+
+function freshDbPath(): string {
+  return join(
+    tmpdir(),
+    `.test-expire-custody-${Date.now()}-${Math.random().toString(36).slice(2)}.db`
+  );
+}
+
+beforeEach(() => {
+  currentDbPath = freshDbPath();
+  db = new SqliteAdapter(currentDbPath);
+});
+
+afterEach(async () => {
+  await db.close();
+  for (const suffix of ['', '-wal', '-shm']) {
+    try {
+      unlinkSync(currentDbPath + suffix);
+    } catch {
+      /* may not exist */
+    }
+  }
+});
+
+describe('expire-stale-fire-custody', () => {
+  test('(a) dry run changes nothing and prints the plan', async () => {
+    await seedJournal(db, { id: 'row-a' });
+    const before = await snapshot();
+    const lines: string[] = [];
+    const summary = await expireStaleFireCustody(
+      opts(['row-a']),
+      deps({ print: l => lines.push(l) })
+    );
+    expect(await snapshot()).toBe(before);
+    expect(summary.expired).toBe(0);
+    const text = lines.join('\n');
+    expect(text).toContain('[DRY-RUN]');
+    expect(text).toContain('thread_ref=thinmansoftware/bdc-xo#4021');
+    expect(text).toContain('created_at=2026-11-23T07:38:40.624Z');
+    expect(text).toContain('wo=WO-HARNESS-STALE-01');
+    expect(text).toContain('row-a -> would_expire');
+    expect(text).toContain('pending_fire_before=1 pending_fire_after=1');
+  });
+
+  test('(a) CLI dry run on a real sqlite file mutates nothing', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'expire-custody-home-'));
+    try {
+      const fileDb = new SqliteAdapter(join(home, 'archon.db'));
+      await seedJournal(fileDb, { id: 'row-cli' });
+      await fileDb.close();
+      const env = { ...process.env, ARCHON_HOME: home } as Record<string, string>;
+      delete env.DATABASE_URL;
+      const proc = Bun.spawnSync(['bun', SCRIPT, '--ids', 'row-cli'], { env });
+      const out = proc.stdout.toString();
+      expect(proc.exitCode).toBe(0);
+      expect(out).toContain('row-cli -> would_expire');
+      expect(out).toContain('EXPIRE_CUSTODY mode=DRY-RUN selected=1 expired=0');
+      const check = new SqliteAdapter(join(home, 'archon.db'));
+      const row = await check.query<JournalRow>('SELECT outcome FROM tm_journal WHERE id = $1', [
+        'row-cli',
+      ]);
+      await check.close();
+      expect(row.rows[0]?.outcome).toBe('pending');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test('(b) no ids exits non-zero with usage and touches nothing', async () => {
+    expect(parseArgs([])).toEqual({ ok: false, error: 'no journal ids given' });
+    expect(parseArgs(['--confirm', '--reason', 'x']).ok).toBe(false);
+    expect(parseArgs(['--all']).ok).toBe(false);
+    expect(parseArgs(['--ids', 'a', '--confirm']).ok).toBe(false); // --reason required
+    const home = mkdtempSync(join(tmpdir(), 'expire-custody-home-'));
+    try {
+      const env = { ...process.env, ARCHON_HOME: home } as Record<string, string>;
+      delete env.DATABASE_URL;
+      const proc = Bun.spawnSync(['bun', SCRIPT, '--confirm', '--reason', 'x'], { env });
+      expect(proc.exitCode).toBe(2);
+      expect(proc.stderr.toString()).toContain('usage:');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  for (const status of ['running', 'paused', 'pending']) {
+    test(`(c) a row whose WO has a ${status} run is refused`, async () => {
+      await seedJournal(db, { id: 'row-c' });
+      await seedRun(db, {
+        id: `run-${status}`,
+        status,
+        user_message: 'Build WO-HARNESS-STALE-01 now',
+      });
+      const before = await snapshot();
+      const lines: string[] = [];
+      const summary = await expireStaleFireCustody(
+        opts(['row-c'], true),
+        deps({ print: l => lines.push(l) })
+      );
+      expect(summary.refused).toBe(1);
+      expect(summary.exitCode).toBe(1);
+      expect(await snapshot()).toBe(before);
+      expect(lines.join('\n')).toContain(`run-${status} status=${status}`);
+    });
+  }
+
+  test('(c) a live run naming the WO only in metadata also refuses', async () => {
+    await seedJournal(db, { id: 'row-c2' });
+    await seedRun(db, {
+      id: 'run-meta',
+      status: 'running',
+      metadata: JSON.stringify({ woId: 'WO-HARNESS-STALE-01' }),
+    });
+    const summary = await expireStaleFireCustody(opts(['row-c2'], true), deps());
+    expect(summary.refused).toBe(1);
+    expect((await journal('row-c2')).outcome).toBe('pending');
+  });
+
+  test('(c) a completed run for the WO does not block expiry', async () => {
+    await seedJournal(db, { id: 'row-c3' });
+    await seedRun(db, { id: 'run-done', status: 'completed', user_message: 'WO-HARNESS-STALE-01' });
+    const summary = await expireStaleFireCustody(opts(['row-c3'], true), deps());
+    expect(summary.expired).toBe(1);
+  });
+
+  test('(c) a run table read failure refuses (fail closed)', async () => {
+    await seedJournal(db, { id: 'row-c4' });
+    const before = await snapshot();
+    const summary = await expireStaleFireCustody(
+      opts(['row-c4'], true),
+      deps({
+        listLiveRuns: async () => {
+          throw new Error('no such table: remote_agent_workflow_runs');
+        },
+      })
+    );
+    expect(summary.refused).toBe(1);
+    expect(summary.exitCode).toBe(1);
+    expect(await snapshot()).toBe(before);
+  });
+
+  test('(d) a clean stale row is expired through compare-and-set with marker and one audit row', async () => {
+    await seedJournal(db, { id: 'row-d' });
+    let transitions = 0;
+    const summary = await expireStaleFireCustody(
+      opts(['row-d'], true),
+      deps({
+        transition: async (...args) => {
+          transitions++;
+          return transitionPendingFireAction(...args);
+        },
+      })
+    );
+    expect(transitions).toBe(1);
+    expect(summary.expired).toBe(1);
+    expect(summary.exitCode).toBe(0);
+    expect(summary.pendingFireBefore).toBe(1);
+    expect(summary.pendingFireAfter).toBe(0);
+    const row = await journal('row-d');
+    expect(row.outcome).toBe('expired');
+    const proposal = JSON.parse(row.proposal_json) as Record<string, unknown>;
+    expect(proposal.fireEvidence).toEqual({
+      woId: 'WO-HARNESS-STALE-01',
+      targetRepo: 'bdc-harness',
+      project: 'bdc-harness',
+    });
+    expect(proposal.operatorExpiry).toEqual({
+      actor: 'xo',
+      reason: 'XO ruling bdc-xo 7161',
+      expiredAt: '2026-12-06T22:00:00.000Z',
+      source: SOURCE,
+    });
+    const audits = await auditRows('row-d');
+    expect(audits.length).toBe(1);
+    expect(audits[0]?.action_type).toBe('digest');
+    const audit = JSON.parse(audits[0]?.proposal_json ?? '{}') as Record<string, unknown>;
+    expect(audit.actor).toBe('xo');
+    expect(audit.reason).toBe('XO ruling bdc-xo 7161');
+    expect(audit.journal_id).toBe('row-d');
+  });
+
+  test('(e) a row whose proposal_json changed between read and write is left alone', async () => {
+    await seedJournal(db, { id: 'row-e' });
+    const changed = fireProposal('WO-HARNESS-STALE-01', 'cascade-new');
+    const realRead = defaultDeps().readRow;
+    let rewritten = false;
+    const summary = await expireStaleFireCustody(
+      opts(['row-e'], true),
+      deps({
+        // The script's read returns the old row; another writer (the loop) then rewrites
+        // it before the script reaches its write.
+        readRow: async id => {
+          const row = await realRead(id);
+          if (!rewritten) {
+            rewritten = true;
+            await db.query('UPDATE tm_journal SET proposal_json = $1 WHERE id = $2', [changed, id]);
+          }
+          return row;
+        },
+      })
+    );
+    expect(summary.changed).toBe(1);
+    expect(summary.expired).toBe(0);
+    expect(summary.exitCode).toBe(1);
+    const row = await journal('row-e');
+    expect(row.outcome).toBe('pending');
+    expect(row.proposal_json).toBe(changed);
+    expect((await auditRows('row-e')).length).toBe(0);
+  });
+
+  test('(f) a non-fire row and a non-pending fire row are skipped untouched', async () => {
+    await seedJournal(db, { id: 'row-nudge', action_type: 'nudge', proposal_json: '{}' });
+    await seedJournal(db, { id: 'row-sent', outcome: 'sent' });
+    const before = await snapshot();
+    const summary = await expireStaleFireCustody(opts(['row-nudge', 'row-sent'], true), deps());
+    expect(summary.skipped).toBe(2);
+    expect(summary.expired).toBe(0);
+    expect(await snapshot()).toBe(before);
+  });
+
+  test('(f) an unknown id is reported not_found and exits non-zero', async () => {
+    const summary = await expireStaleFireCustody(opts(['no-such-row'], true), deps());
+    expect(summary.notFound).toBe(1);
+    expect(summary.exitCode).toBe(1);
+  });
+
+  test('(g) re-running --confirm on an expired id writes no second audit row', async () => {
+    await seedJournal(db, { id: 'row-g' });
+    const first = await expireStaleFireCustody(opts(['row-g'], true), deps());
+    expect(first.expired).toBe(1);
+    const afterFirst = await snapshot();
+    const second = await expireStaleFireCustody(opts(['row-g'], true), deps());
+    expect(second.expired).toBe(0);
+    expect(second.skipped).toBe(1);
+    expect(second.exitCode).toBe(0);
+    expect((await auditRows('row-g')).length).toBe(1);
+    expect(await snapshot()).toBe(afterFirst);
+  });
+
+  test('(h) rows not named are never touched', async () => {
+    await seedJournal(db, { id: 'row-named' });
+    await seedJournal(db, { id: 'row-other', proposal_json: fireProposal('WO-HARNESS-OTHER-02') });
+    const otherBefore = JSON.stringify(await journal('row-other'));
+    const summary = await expireStaleFireCustody(opts(['row-named'], true), deps());
+    expect(summary.expired).toBe(1);
+    expect(summary.pendingFireBefore).toBe(2);
+    expect(summary.pendingFireAfter).toBe(1);
+    expect(JSON.stringify(await journal('row-other'))).toBe(otherBefore);
+  });
+});
