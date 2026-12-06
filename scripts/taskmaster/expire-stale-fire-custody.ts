@@ -190,14 +190,21 @@ async function defaultReadCascadeRunIds(cascadeId: string): Promise<string[]> {
     }
     if (!Array.isArray(record.attempts)) throw new Error('cascade_record_invalid');
     for (const attempt of record.attempts as unknown[]) {
-      if (!attempt || typeof attempt !== 'object') throw new Error('cascade_attempt_invalid');
+      if (!attempt || typeof attempt !== 'object' || Array.isArray(attempt))
+        throw new Error('cascade_attempt_invalid');
       const runId: unknown = (attempt as { runId?: unknown }).runId;
       if (runId === null || runId === undefined) continue;
       if (typeof runId !== 'string' || !runId.trim()) throw new Error('cascade_attempt_invalid');
       runIds.push(runId.trim());
     }
-    const resume: unknown = (record as { frontierApproval?: { resumeCascadeId?: unknown } })
-      .frontierApproval?.resumeCascadeId;
+    const approval: unknown = (record as { frontierApproval?: unknown }).frontierApproval;
+    if (
+      approval !== undefined &&
+      (!approval || typeof approval !== 'object' || Array.isArray(approval))
+    )
+      throw new Error('cascade_frontier_approval_invalid');
+    const resume: unknown = (approval as { resumeCascadeId?: unknown } | undefined)
+      ?.resumeCascadeId;
     if (resume === undefined || resume === null) current = null;
     else if (typeof resume === 'string' && resume.trim()) current = resume.trim();
     else throw new Error('cascade_resume_link_invalid');
@@ -324,7 +331,10 @@ async function findBlockingRuns(
   const nowMs = Date.parse(deps.now());
   for (const fire of await deps.listFireAdmissions(row.id, cascadeIds)) {
     const runIds: unknown = JSON.parse(fire.run_ids_json);
-    if (!Array.isArray(runIds) || runIds.some(r => typeof r !== 'string'))
+    if (
+      !Array.isArray(runIds) ||
+      runIds.some(r => typeof r !== 'string' || !r.trim() || r !== r.trim())
+    )
       throw new Error('fire_admission_run_ids_invalid');
     for (const runId of runIds as string[]) bound.add(runId);
     const updatedMs = Date.parse(fire.updated_at);
@@ -409,7 +419,13 @@ export async function expireStaleFireCustody(
       if (options.confirm && row.outcome === 'expired' && marker?.source === SOURCE) {
         // Re-run after a prior expiry: ensure its audit row exists (idempotent key), attributed
         // to the original expiry recorded in the marker, never to this invocation.
-        if (typeof marker.actor !== 'string' || typeof marker.expiredAt !== 'string') {
+        if (
+          typeof marker.actor !== 'string' ||
+          !marker.actor.trim() ||
+          typeof marker.expiredAt !== 'string' ||
+          !Number.isFinite(Date.parse(marker.expiredAt)) ||
+          (marker.reason !== null && typeof marker.reason !== 'string')
+        ) {
           record(
             'audit_failed',
             'already expired by this script; marker unreadable, no audit written'

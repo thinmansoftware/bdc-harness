@@ -405,6 +405,20 @@ describe('expire-stale-fire-custody', () => {
     expect(stale.expired).toBe(1);
   });
 
+  test('(c) a padded or blank admission run id refuses (fail closed)', async () => {
+    await seedJournal(db, { id: 'row-adm4' });
+    await seedAdmission(db, {
+      journalId: 'row-adm4',
+      cascadeId: 'other-cascade',
+      state: 'admitted',
+      updatedAt: '2026-11-23T07:38:41.000Z',
+      runIds: [' run-x '],
+    });
+    const summary = await expireStaleFireCustody(opts(['row-adm4'], true), deps());
+    expect(summary.refused).toBe(1);
+    expect(summary.results[0]?.detail).toContain('fire_admission_run_ids_invalid');
+  });
+
   test('(c) a live run bound only by an admission run id refuses', async () => {
     await seedJournal(db, { id: 'row-adm3' });
     await seedRun(db, { id: 'run-adm', status: 'running' });
@@ -431,6 +445,8 @@ describe('expire-stale-fire-custody', () => {
     writeRecord('bad-resume', { attempts: [], frontierApproval: { resumeCascadeId: 42 } });
     writeRecord('dangling', { attempts: [], frontierApproval: { resumeCascadeId: 'gone' } });
     writeRecord('bad-attempt', { attempts: [{ runId: 7 }] });
+    writeRecord('array-attempt', { attempts: [[]] });
+    writeRecord('array-approval', { attempts: [], frontierApproval: [] });
     const cwd = process.cwd();
     try {
       process.chdir(dir);
@@ -438,7 +454,11 @@ describe('expire-stale-fire-custody', () => {
       expect(read('bad-resume')).rejects.toThrow('cascade_resume_link_invalid');
       expect(read('dangling')).rejects.toThrow('cascade_record_resume_missing');
       expect(read('bad-attempt')).rejects.toThrow('cascade_attempt_invalid');
-      await Promise.allSettled([read('bad-resume'), read('dangling'), read('bad-attempt')]);
+      expect(read('array-attempt')).rejects.toThrow('cascade_attempt_invalid');
+      expect(read('array-approval')).rejects.toThrow('cascade_frontier_approval_invalid');
+      await Promise.allSettled(
+        ['bad-resume', 'dangling', 'bad-attempt', 'array-attempt', 'array-approval'].map(read)
+      );
     } finally {
       process.chdir(cwd);
       rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
@@ -624,6 +644,27 @@ describe('expire-stale-fire-custody', () => {
     expect(summary.exitCode).toBe(1);
     expect((await auditRows('row-m')).length).toBe(0);
   });
+
+  for (const [label, marker] of [
+    [
+      'empty actor',
+      { source: SOURCE, actor: ' ', expiredAt: '2026-12-06T22:00:00.000Z', reason: 'r' },
+    ],
+    ['invalid time', { source: SOURCE, actor: 'xo', expiredAt: 'not-a-time', reason: 'r' }],
+  ] as const) {
+    test(`(g) a marker with ${label} reports audit_failed and writes no audit`, async () => {
+      const proposal = JSON.parse(fireProposal('WO-HARNESS-STALE-01')) as Record<string, unknown>;
+      proposal.operatorExpiry = marker;
+      await seedJournal(db, {
+        id: 'row-m2',
+        outcome: 'expired',
+        proposal_json: JSON.stringify(proposal),
+      });
+      const summary = await expireStaleFireCustody(opts(['row-m2'], true), deps());
+      expect(summary.auditFailed).toBe(1);
+      expect((await auditRows('row-m2')).length).toBe(0);
+    });
+  }
 
   test('(a) a failed readback reports the after-count as unknown and exits 1', async () => {
     await seedJournal(db, { id: 'row-rb' });
