@@ -35,6 +35,12 @@ for (const name of Object.keys(process.env)) {
   }
 }
 
+// CAULDRON-FOR-CODE SWITCH (bdc-xo#7161). Production defaults OFF (fail closed),
+// which makes smart-cauldron refuse every code WO. Tests run with it explicitly
+// ON so existing cascade behavior is unchanged; the switch's own tests unset it
+// or set another value per case. This line never reaches a deployed process.
+process.env.CAULDRON_FOR_CODE = 'on';
+
 // PRODUCTION-DB SAFETY GUARD (anchor: 2026-07-21, two production DB wipes).
 //
 // Inside the Archon container, getArchonHome() resolves to /.archon -- the

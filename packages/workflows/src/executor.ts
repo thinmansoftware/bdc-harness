@@ -1351,6 +1351,13 @@ export async function executeWorkflow(
         ) {
           throw new Error(`authority_conflict: run ${workflowRunId}`);
         }
+        // bdc-xo#7161: a resume does not freeze again, so the Cauldron-for-code
+        // check runs here on the frozen spec the run is pinned to.
+        await deps.checkResumeAuthority?.({
+          woId: existingAuthority.woId,
+          specHash: existingAuthority.specHash,
+          artifactsDir,
+        });
         // Resume path (WO-HARNESS-BASE-LANE-AUTHORITY-01): on any resume of a
         // run-authority-required workflow (workflow resume/approve/reject,
         // foreground_resume_detected) no authoritySource is passed, so the
