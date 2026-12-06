@@ -78,6 +78,7 @@ import { discoverWorkflowsWithConfig } from '@archon/workflows/workflow-discover
 import { parseDeclaredBaseBranch } from '@archon/workflows/reliability/run-authority';
 import { hashWorkflowDefinition } from '@archon/workflows/reliability/runtime-revisions';
 import { DEFAULT_STALL_BUDGET_MS, resolveStallBudget } from '@archon/smart-cauldron/poll';
+import { checkCauldronForCode } from '@archon/smart-cauldron/cauldron-for-code';
 import { extractNodeTimeoutsMs } from '@archon/smart-cauldron/node-timeouts';
 import { buildFireMessage } from '@archon/smart-cauldron/fire';
 import { readCascadeRecord, runCascade } from '@archon/smart-cauldron/cascade';
@@ -894,6 +895,10 @@ async function executeCase(
 ): Promise<string> {
   const action = recovery.action;
   if (!action) return 'recovery_action_missing';
+  // Cauldron-for-code switch (bdc-xo#7161): while it is off, no recovery path
+  // (in-place resume, first refire, conductor cascade) starts a code WO. The
+  // reason goes to the human handoff; nothing is claimed or fired.
+  if ((await checkCauldronForCode({ woId: recovery.woId })).refused) return 'cauldron_for_code_off';
   const authority = candidate.authority;
   let permit: M31ActionPermitV2 | undefined;
   let armedClaim: ExecutionClaimResponse | undefined;

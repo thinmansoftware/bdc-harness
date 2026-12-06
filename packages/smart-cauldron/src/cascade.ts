@@ -31,8 +31,7 @@ import { resolveWoSignals, fetchWoSpecText } from './wo-signals.js';
 import {
   CAULDRON_FOR_CODE_ENV,
   CAULDRON_FOR_CODE_OFF_REASON,
-  classifyWoForCauldron,
-  isCauldronForCodeOn,
+  checkCauldronForCode,
 } from './cauldron-for-code.js';
 import {
   admitClaudeTier,
@@ -974,18 +973,17 @@ export async function runCascade(opts: RunCascadeOptions): Promise<CascadeRunRec
   // overseer recovery, the API routes and the CLI. Off (the default) refuses a
   // code WO before the lock, the admission guard, preflight or any fire: no run
   // row, no record file, no provider spend. When on, nothing below changes.
-  if (!isCauldronForCodeOn()) {
-    let specText: string | null = null;
-    try {
-      specText = await (opts.deps?.readWoSpec ?? fetchWoSpecText)(woId);
-    } catch {
-      specText = null;
-    }
-    const classification = classifyWoForCauldron({ woClass, labels: opts.labels, specText });
-    if (classification.kind === 'code') {
+  {
+    const forCode = await checkCauldronForCode({
+      woId,
+      woClass,
+      labels: opts.labels,
+      readSpec: opts.deps?.readWoSpec ?? fetchWoSpecText,
+    });
+    if (forCode.refused) {
       console.log(
         `[smart-cauldron] REFUSING woId=${woId}: ${CAULDRON_FOR_CODE_ENV} is off and the WO ` +
-          `classifies as code (${classification.sources.join(', ') || 'class unknown'}); nothing fired`
+          `classifies as code (${forCode.classSources.join(', ') || 'class unknown'}); nothing fired`
       );
       const refused: CascadeRunRecord = {
         cascadeId,
@@ -1014,7 +1012,7 @@ export async function runCascade(opts: RunCascadeOptions): Promise<CascadeRunRec
         refusalReason: {
           reason: CAULDRON_FOR_CODE_OFF_REASON,
           switchName: CAULDRON_FOR_CODE_ENV,
-          classSources: [...classification.sources],
+          classSources: [...forCode.classSources],
         },
       };
       onAdmission?.(refused, false);

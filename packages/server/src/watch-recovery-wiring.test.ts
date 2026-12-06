@@ -763,6 +763,30 @@ test('held repair branch in a node_failed error refuses refire with no open PR',
   expect(resumeCalls).toBe(0);
 });
 
+test('bdc-xo#7161: switch off, a code WO recovery hands off and never fires or resumes', async () => {
+  const savedSwitch = process.env.CAULDRON_FOR_CODE;
+  delete process.env.CAULDRON_FOR_CODE;
+  try {
+    process.env.OVERSEER_JUDGE_FIRST = '0';
+    // SMART_CAULDRON_HERMETIC=1: the spec read returns null, an unknown class (code).
+    await seed('switch-off', 'failed', false);
+    await tick();
+    await tick();
+    expect(fireCalls).toBe(0);
+    expect(resumeCalls).toBe(0);
+    const held = await stored('switch-off');
+    expect(held.stages.recovery_handoff).toBeDefined();
+    const [handoffMessage] = await listMessagesByCorrelationId({
+      correlationId: held.recovery!.id,
+    });
+    expect(JSON.parse(handoffMessage!.body).blocker).toBe('cauldron_for_code_off');
+    expect(held.claim?.completion_evidence ?? null).toBeNull();
+  } finally {
+    if (savedSwitch === undefined) delete process.env.CAULDRON_FOR_CODE;
+    else process.env.CAULDRON_FOR_CODE = savedSwitch;
+  }
+});
+
 test('WATCH_RECOVERY_03 healthy waits and fresh progress stay out of recovery', async () => {
   for (const status of ['pending', 'paused', 'waiting_provider'])
     await seed(status.replace('_', '-'), status);

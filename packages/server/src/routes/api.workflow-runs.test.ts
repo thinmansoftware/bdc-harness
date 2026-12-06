@@ -921,6 +921,149 @@ describe('POST /api/workflows/:name/run', () => {
   });
 });
 
+describe('bdc-xo#7161: POST /api/workflows/:name/run honors the Cauldron-for-code switch', () => {
+  let savedSwitch: string | undefined;
+  let savedHermetic: string | undefined;
+  beforeEach(() => {
+    savedSwitch = process.env.CAULDRON_FOR_CODE;
+    savedHermetic = process.env.SMART_CAULDRON_HERMETIC;
+    // Hermetic: the spec read returns null (no GitHub call), so the class comes
+    // only from the request.
+    process.env.SMART_CAULDRON_HERMETIC = '1';
+    delete process.env.CAULDRON_FOR_CODE;
+    mockFindConversationByPlatformId.mockReset();
+    mockHandleMessage.mockReset();
+    mockAddMessage.mockReset();
+    mockGenerateAndSetTitle.mockReset();
+    mockGetCauldronDrainState.mockReset();
+    mockGetCauldronDrainState.mockResolvedValue(normalDrainState);
+    mockRunCascade.mockClear();
+    mockCheckCodexDispatchGate.mockReset();
+    mockCheckCodexDispatchGate.mockImplementation(async () => ({ fresh: true as const }));
+    mockDiscoverWorkflowsWithConfig.mockReset();
+    mockDiscoverWorkflowsWithConfig.mockImplementation(async () => ({
+      workflows: [{ workflow: { name: 'deploy' } as never, source: 'project' as const }],
+      errors: [],
+    }));
+  });
+
+  afterEach(() => {
+    if (savedSwitch === undefined) delete process.env.CAULDRON_FOR_CODE;
+    else process.env.CAULDRON_FOR_CODE = savedSwitch;
+    if (savedHermetic === undefined) delete process.env.SMART_CAULDRON_HERMETIC;
+    else process.env.SMART_CAULDRON_HERMETIC = savedHermetic;
+    delete process.env.ARCHON_SMART_CAULDRON_DISPATCH_ENABLED;
+    mockDiscoverWorkflowsWithConfig.mockReset();
+    mockDiscoverWorkflowsWithConfig.mockImplementation(async () => ({
+      workflows: [],
+      errors: [],
+    }));
+  });
+
+  test('switch off: a direct WO run is refused before any conversation, message or dispatch', async () => {
+    mockFindConversationByPlatformId.mockImplementation(async () => MOCK_CONV);
+    const { app } = makeApp();
+    const response = await app.request('/api/workflows/deploy/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversationId: 'web-test-abc', message: 'WO-TEST-001 build it' }),
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      accepted: false,
+      error: 'cauldron_for_code_off',
+      woId: 'WO-TEST-001',
+      classSources: [],
+    });
+    expect(mockFindConversationByPlatformId).not.toHaveBeenCalled();
+    expect(mockAddMessage).not.toHaveBeenCalled();
+    expect(mockGenerateAndSetTitle).not.toHaveBeenCalled();
+    expect(mockHandleMessage).not.toHaveBeenCalled();
+    expect(mockRunCascade).not.toHaveBeenCalled();
+  });
+
+  test('switch off: a live conductor request for a code WO is refused before runCascade', async () => {
+    process.env.ARCHON_SMART_CAULDRON_DISPATCH_ENABLED = 'true';
+    const { app } = makeApp();
+    const response = await app.request('/api/workflows/deploy/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-archon-operator-token': 'test-token' },
+      body: JSON.stringify({
+        conversationId: 'web-test-abc',
+        message: 'WO-TEST-001',
+        conductor: {
+          enabled: true,
+          woId: 'WO-TEST-001',
+          project: 'test-project',
+          woClass: 'CODE',
+          tags: ['mechanical'],
+          idempotencyKey: 'dispatch-live',
+        },
+      }),
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      accepted: false,
+      error: 'cauldron_for_code_off',
+      classSources: ['caller:code'],
+    });
+    expect(mockRunCascade).not.toHaveBeenCalled();
+    expect(mockAddMessage).not.toHaveBeenCalled();
+    expect(mockFindConversationByPlatformId).not.toHaveBeenCalled();
+  });
+
+  test('switch off: a conductor dry run (fires nothing) is not refused', async () => {
+    process.env.ARCHON_SMART_CAULDRON_DISPATCH_ENABLED = 'true';
+    const { app } = makeApp();
+    const response = await app.request('/api/workflows/deploy/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-archon-operator-token': 'test-token' },
+      body: JSON.stringify({
+        conversationId: 'web-test-abc',
+        message: 'WO-TEST-001',
+        conductor: {
+          enabled: true,
+          woId: 'WO-TEST-001',
+          project: 'test-project',
+          woClass: 'CODE',
+          tags: ['mechanical'],
+          idempotencyKey: 'dispatch-dry',
+          dryRun: true,
+        },
+      }),
+    });
+    expect(response.status).toBe(200);
+    expect(mockRunCascade).toHaveBeenCalledWith(expect.objectContaining({ dryRun: true }));
+  });
+
+  test('switch off: a run with no WO id is not touched', async () => {
+    mockFindConversationByPlatformId.mockImplementationOnce(async () => MOCK_CONV);
+    mockHandleMessage.mockImplementationOnce(async () => {});
+    const { app } = makeApp();
+    const response = await app.request('/api/workflows/deploy/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversationId: 'web-test-abc', message: 'Deploy' }),
+    });
+    expect(response.status).toBe(200);
+    expect(mockAddMessage).toHaveBeenCalledWith(MOCK_CONV.id, 'user', 'Deploy');
+  });
+
+  test('switch on: a direct WO run is not refused', async () => {
+    process.env.CAULDRON_FOR_CODE = 'on';
+    mockFindConversationByPlatformId.mockImplementationOnce(async () => MOCK_CONV);
+    mockHandleMessage.mockImplementationOnce(async () => {});
+    const { app } = makeApp();
+    const response = await app.request('/api/workflows/deploy/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversationId: 'web-test-abc', message: 'WO-TEST-001 build it' }),
+    });
+    expect(response.status).not.toBe(409);
+    expect(mockAddMessage).toHaveBeenCalledWith(MOCK_CONV.id, 'user', 'WO-TEST-001 build it');
+  });
+});
+
 describe('GET/POST /api/admin/drain', () => {
   beforeEach(() => {
     mockGetCauldronDrainState.mockReset();

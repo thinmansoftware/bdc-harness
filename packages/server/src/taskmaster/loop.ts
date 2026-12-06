@@ -21,6 +21,8 @@ import { getDatabase } from '@archon/core';
 import { readCascadeRecord, runCascade } from '@archon/smart-cauldron/cascade';
 import {
   CAULDRON_FOR_CODE_ENV,
+  CAULDRON_FOR_CODE_OFF_REASON,
+  checkCauldronForCode,
   isCauldronForCodeOn,
 } from '@archon/smart-cauldron/cauldron-for-code';
 import { bindingUsedPercent, resolveEntryThreshold } from '@archon/smart-cauldron/headroom';
@@ -347,6 +349,8 @@ export interface TaskmasterDeps {
     eligibilityDeps?: FireEligibilityDeps
   ) => Promise<FireEligibilityResult>;
   runCascade?: typeof runCascade;
+  /** Spec reader for the Cauldron-for-code switch check (tests); defaults to bdc-xo main. */
+  readWoSpec?: (woId: string) => Promise<string | null>;
   readFireCascadeEvidence?: typeof readCascadeWorkflowEvidence;
   getFireRunEvidence?: (
     woId: string,
@@ -3126,6 +3130,44 @@ async function runTick(state: TaskmasterState, deps: TaskmasterDeps): Promise<Ti
         await dal.updateActionOutcome(journalRow.id, 'sent', escalationSentJson);
         await dal.gradeAction(journalRow.id, 'delivered_to_issue');
       } else if (proposal.type === 'fire_cauldron' && proposal.fireEvidence) {
+        // Cauldron-for-code switch (bdc-xo#7161), checked before any daily-cap
+        // reservation, counter or cascade: a refused code WO leaves nothing to
+        // release, so a crash here cannot strand capacity. The row ends expired
+        // with the reason and is not retried.
+        const fireThread = threads.find(
+          thread => canonicalizeThreadRef(thread.ref) === canonicalizeThreadRef(proposal.threadRef)
+        ) as ListedThread | undefined;
+        const forCode = await checkCauldronForCode({
+          woId: proposal.fireEvidence.woId,
+          labels: fireThread?.labels,
+          readSpec: deps.readWoSpec,
+        });
+        if (forCode.refused) {
+          const refusalReason = {
+            reason: CAULDRON_FOR_CODE_OFF_REASON,
+            switchName: CAULDRON_FOR_CODE_ENV,
+            classSources: [...forCode.classSources],
+          };
+          const expired = JSON.stringify({
+            ...proposal,
+            cascadeId: proposal.idempotencyKey,
+            noFireReason: 'refused',
+            refusalReason,
+          });
+          await dal.updateActionOutcome(journalRow.id, 'expired', expired);
+          journalRow.outcome = 'expired';
+          journalRow.proposal_json = expired;
+          result.expired += 1;
+          log.info(
+            {
+              woId: proposal.fireEvidence.woId,
+              threadRef: proposal.threadRef,
+              classSources: refusalReason.classSources,
+            },
+            'taskmaster.fire_refused_cauldron_for_code_off'
+          );
+          continue;
+        }
         if (!fireBudget || !fireHistoryReady) {
           await dal.updateActionOutcome(
             journalRow.id,

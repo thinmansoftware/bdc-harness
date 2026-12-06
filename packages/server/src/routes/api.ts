@@ -39,7 +39,7 @@ import {
   withSyncedManagedSource,
 } from '@archon/core';
 import { createWorkflowDeps } from '@archon/core/workflows';
-import { abortRunSessionsUnder } from '@archon/core/workflows/run-session-abort';
+import { stopCancelledRun } from '@archon/workflows/run-cancel';
 import { getDatabase } from '@archon/core/db/connection';
 import { currentWoRunAdmission, withWoRunAdmission } from '@archon/core/db/wo-run-admissions';
 import { execFile } from 'node:child_process';
@@ -48,6 +48,7 @@ import { dispatchBackgroundWorkflow } from '@archon/core/orchestrator';
 import { hashWorkflowDefinition } from '@archon/workflows/reliability/runtime-revisions';
 import type { OverseerRecoveryTransport } from '../overseer-recovery';
 import { runCascade } from '@archon/smart-cauldron/cascade';
+import { checkCauldronForCode } from '@archon/smart-cauldron/cauldron-for-code';
 import { releaseWoLocksForRun } from '@archon/smart-cauldron/wo-lock';
 import { conductorSeatUsage } from '../services/conductor-seat-usage';
 import {
@@ -3024,6 +3025,28 @@ function conductorLockOutDir(): string {
 }
 
 /**
+ * bdc-xo#7161: every server cancel path calls this right after the status flips
+ * to cancelled. It aborts the run's live provider sessions (bound by run id)
+ * and ends the run's process tree in the background. Never throws.
+ */
+export function stopCancelledRunNow(
+  run: { id: string; working_path: string | null; started_at: Date | string } | null | undefined
+): void {
+  if (!run) return;
+  try {
+    const stopped = stopCancelledRun(createWorkflowDeps().store, run);
+    if (stopped.abortedSessions > 0) {
+      getLog().info(
+        { runId: run.id, abortedSessions: stopped.abortedSessions },
+        'workflow_run.cancel_aborted_live_sessions'
+      );
+    }
+  } catch (error) {
+    getLog().warn({ err: error as Error, runId: run.id }, 'workflow_run.cancel_stop_failed');
+  }
+}
+
+/**
  * Status-gated cancel used by POST /api/workflows/runs/:runId/cancel (actor
  * 'api') and the consumer's cancel-own (actor = the principal id). The status
  * checks, error codes, and the run_cancelled event shape are identical to the
@@ -3050,13 +3073,9 @@ export async function cancelWorkflowRunAsActor(
     ? opts.reason
     : 'API cancellation requested; caller did not supply a reason';
   await workflowDb.cancelWorkflowRun(runId);
-  // bdc-xo#7161: stop the run's in-flight provider sessions now, so a node that
-  // does not poll status mid-stream (a loop node) cannot finish and push after
-  // the cancel. The cursor provider kills the agent's whole process tree.
-  const abortedSessions = abortRunSessionsUnder(run.working_path);
-  if (abortedSessions > 0) {
-    getLog().info({ runId, abortedSessions }, 'workflow_run.cancel_aborted_live_sessions');
-  }
+  // bdc-xo#7161: stop the run's in-flight work now, so a node that does not
+  // poll status mid-stream (a loop node) cannot finish and push after the cancel.
+  stopCancelledRunNow(run);
   // A5.10 (WO-HARNESS-T3-COMMAND-CONSUMER-01): the run_cancelled event is durable
   // before cancel returns ok, so the consumer's recovery can prove the cancel.
   await workflowEventDb.createWorkflowEvent({
@@ -7008,6 +7027,32 @@ export function registerApiRoutes(
       if (overrideBindings.some(binding => binding.provider === '')) {
         return c.json({ accepted: false, error: 'model_override_empty_provider' }, 400);
       }
+      // Cauldron-for-code switch (bdc-xo#7161): a WO-backed run, direct or
+      // conductor, is refused here while the switch is off and the WO is code,
+      // before any conversation, message, title call or dispatch. A dry run
+      // fires nothing and is not refused.
+      const switchWoId = conductor?.woId ?? extractWoIdFromMessage(message);
+      if (switchWoId && conductor?.dryRun !== true) {
+        const forCode = await checkCauldronForCode({
+          woId: switchWoId,
+          woClass: conductor?.woClass,
+        });
+        if (forCode.refused) {
+          getLog().warn(
+            { woId: switchWoId, workflowName, classSources: forCode.classSources },
+            'workflow_run.cauldron_for_code_refused'
+          );
+          return c.json(
+            {
+              accepted: false,
+              error: 'cauldron_for_code_off',
+              woId: switchWoId,
+              classSources: forCode.classSources,
+            },
+            409
+          );
+        }
+      }
       // Persist user message and register DB ID (same as message endpoint).
       // /run callers may provide a fresh platform conversation id; create that
       // row up front so workflow dispatch can attach a run and web persistence
@@ -7249,6 +7294,14 @@ export function registerApiRoutes(
     try {
       const result = await workflowDb.cancelStaleWorkflowRuns(30);
       for (const runId of result.ids) {
+        // bdc-xo#7161: a stale-cancelled run stops its in-flight work too.
+        let staleRun: Awaited<ReturnType<typeof workflowDb.getWorkflowRun>> | null = null;
+        try {
+          staleRun = await workflowDb.getWorkflowRun(runId);
+        } catch {
+          staleRun = null;
+        }
+        stopCancelledRunNow(staleRun);
         void workflowEventDb.createWorkflowEvent({
           workflow_run_id: runId,
           event_type: 'run_cancelled',
@@ -7435,6 +7488,21 @@ export function registerApiRoutes(
           409,
           `Frontier resume for ${record.woId} could not fire: another cascade is already active for this WO. ` +
             'The approval was rolled back -- retry once it clears.'
+        );
+      }
+      // 'refused': the Cauldron-for-code switch is off and the WO is code
+      // (bdc-xo#7161). Nothing fired and the claim never moved; roll back too.
+      if (admitted.status === 'refused') {
+        await releaseFrontierClaim(cascadeId);
+        getLog().warn(
+          { cascadeId, woId: record.woId, refusalReason: admitted.refusalReason },
+          'frontier_approval_resume_refused'
+        );
+        return apiError(
+          c,
+          409,
+          `Frontier resume for ${record.woId} was refused: CAULDRON_FOR_CODE is off and the WO is code. ` +
+            'Nothing fired; the approval was rolled back.'
         );
       }
       return c.json({

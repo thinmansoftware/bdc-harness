@@ -12,6 +12,7 @@ import { execFileAsync, getDefaultBranch, getRemoteUrl, toRepoPath } from '@arch
 import type { WorkflowDefinition, WorkflowRun, WorkflowExecutionResult } from './schemas';
 import { executeDagWorkflow } from './dag-executor';
 import { finalizeRunTeardown, isTerminalRunStatus } from './run-teardown';
+import { withRunCancelAbort } from './run-cancel';
 import { resolveModelForNode, type ModelOverride } from './model-override';
 import { logWorkflowStart, logWorkflowError } from './logger';
 import { formatDuration, parseDbTimestamp } from './utils/duration';
@@ -1874,9 +1875,19 @@ export async function executeWorkflow(
       }
     }
 
-    // Execute the DAG workflow
+    // Execute the DAG workflow. bdc-xo#7161: every provider session the DAG
+    // starts is bound to this run, so a cancel aborts it and a session that
+    // would start after the cancel is refused.
+    const boundRunId = workflowRunId;
+    const runBoundDeps: WorkflowDeps = {
+      ...deps,
+      getAgentProvider: provider =>
+        withRunCancelAbort(deps.getAgentProvider(provider), boundRunId, id =>
+          deps.store.getWorkflowRunStatus(id)
+        ),
+    };
     const dagSummary = await executeDagWorkflow(
-      deps,
+      runBoundDeps,
       platform,
       conversationId,
       cwd,

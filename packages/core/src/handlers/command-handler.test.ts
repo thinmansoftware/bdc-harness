@@ -1252,6 +1252,63 @@ describe('CommandHandler', () => {
         expect(mockCancelWorkflowRun).toHaveBeenCalledWith('wf-123');
       });
 
+      test('bdc-xo#7161: /workflow cancel aborts the run live provider session', async () => {
+        const { withRunCancelAbort, liveRunSessionCount } =
+          await import('@archon/workflows/run-cancel');
+        const provider = withRunCancelAbort(
+          {
+            getType: () => 'blocking',
+            getCapabilities: () => ({}),
+            async *sendQuery(
+              _p: string,
+              _c: string,
+              _r?: string,
+              options?: { abortSignal?: AbortSignal }
+            ): AsyncGenerator<{ type: string; content: string }> {
+              yield { type: 'assistant', content: 'started' };
+              await new Promise<void>((_resolve, reject) => {
+                options?.abortSignal?.addEventListener(
+                  'abort',
+                  () => reject(new Error('aborted')),
+                  {
+                    once: true,
+                  }
+                );
+              });
+            },
+          } as never,
+          'wf-7161'
+        ) as unknown as {
+          sendQuery: (p: string, c: string) => AsyncGenerator<{ type: string; content: string }>;
+        };
+        const live = provider.sendQuery('p', '/w');
+        await live.next();
+        const settled = live.next().then(
+          () => 'completed',
+          (error: unknown) => error
+        );
+        expect(liveRunSessionCount('wf-7161')).toBe(1);
+        mockGetActiveWorkflowRun.mockResolvedValueOnce({
+          id: 'wf-7161',
+          workflow_name: 'test-workflow',
+          conversation_id: 'conv-123',
+          status: 'running',
+          started_at: new Date(),
+          completed_at: null,
+          user_message: 'test',
+          metadata: {},
+          last_activity_at: new Date(),
+          working_path: null,
+        });
+
+        const result = await handleCommand(conversationWithCodebase, '/workflow cancel');
+
+        expect(result.success).toBe(true);
+        expect(mockCancelWorkflowRun).toHaveBeenCalledWith('wf-7161');
+        expect(await settled).toBeInstanceOf(Error);
+        expect(liveRunSessionCount('wf-7161')).toBe(0);
+      });
+
       test('should return message when no active workflow exists', async () => {
         mockGetActiveWorkflowRun.mockResolvedValueOnce(null);
 

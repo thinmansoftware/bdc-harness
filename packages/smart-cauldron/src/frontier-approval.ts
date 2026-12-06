@@ -28,6 +28,8 @@ import { dirname, join } from 'path';
 import { runCascade } from './cascade.js';
 import type { CascadeDeps, RunCascadeOptions } from './cascade.js';
 import { writeRecord } from './recorder.js';
+import { checkCauldronForCode } from './cauldron-for-code.js';
+import { fetchWoSpecText } from './wo-signals.js';
 import type { CascadeRunRecord } from './types.js';
 
 const DEFAULT_OUT_DIR = './cascade-runs';
@@ -213,7 +215,18 @@ export async function resumeFrontierTier(
   // Stable id for the resumed cascade so the back-reference is deterministic and
   // the resumed fire is itself idempotent under replay (dispatchId).
   const resumeCascadeId = randomUUID();
+  // Cauldron-for-code switch (bdc-xo#7161): decide before the claim moves. One
+  // spec read serves this check and runCascade's own, so both see the same class.
+  let specRead: Promise<string | null> | undefined;
+  const readWoSpecOnce = (woId: string): Promise<string | null> =>
+    (specRead ??= (opts.deps?.readWoSpec ?? fetchWoSpecText)(woId));
+  const forCode = await checkCauldronForCode({
+    woId: packet.woId,
+    woClass: packet.woClass ?? undefined,
+    readSpec: readWoSpecOnce,
+  });
   if (
+    !forCode.refused &&
     opts.beforeDispatch &&
     !(await opts.beforeDispatch({
       woId: packet.woId,
@@ -238,7 +251,7 @@ export async function resumeFrontierTier(
     project,
     outDir,
     dispatchId: resumeCascadeId,
-    deps: opts.deps,
+    deps: { ...opts.deps, readWoSpec: readWoSpecOnce },
     onAdmission: opts.onAdmission,
   });
 
@@ -246,7 +259,8 @@ export async function resumeFrontierTier(
   // actually fired. A 'blocked' result means nothing fired (WO lock held by a
   // live duplicate) -- leaving the record pending lets a retry succeed once the
   // duplicate clears, instead of stranding it 'approved' with no fire.
-  if (result.status !== 'blocked') {
+  // A 'refused' result (Cauldron-for-code switch off) fired nothing either.
+  if (result.status !== 'blocked' && result.status !== 'refused') {
     await annotateResolution(record, 'approved', outDir, { resumeCascadeId });
   }
 

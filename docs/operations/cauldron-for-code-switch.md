@@ -12,25 +12,40 @@ that stops the second.
 | Value in archon-app-1 | Effect |
 |---|---|
 | unset, empty, or anything other than `on` (the default) | OFF. smart-cauldron refuses every code WO. |
-| `on` (case and spaces ignored) | ON. Cascades run exactly as before this change. |
+| exactly `on` (lower case, no spaces) | ON. Cascades run exactly as before this change. |
 
-OFF fails closed: a typo is OFF, never ON.
+OFF fails closed: a typo, `ON` or ` on ` is OFF, never ON.
 
-Where it is enforced: inside `runCascade` (`packages/smart-cauldron/src/cascade.ts`),
-the one function every caller goes through: Taskmaster's `fire_cauldron`
-custody, the cauldron-fire consumer, overseer recovery, the API run routes and
-the `smart-cauldron` CLI. A dry run (`--dry-run`) is not refused; it fires
-nothing.
+Where it is enforced (one decision, `checkCauldronForCode` in
+`packages/smart-cauldron/src/cauldron-for-code.ts`, asked at every door):
+
+- `runCascade` (`packages/smart-cauldron/src/cascade.ts`): every cascade caller,
+  including the cauldron-fire consumer and the `smart-cauldron` CLI.
+- Taskmaster `fire_cauldron` custody (`packages/server/src/taskmaster/loop.ts`):
+  checked before the daily-cap reservation, so a refusal takes no capacity.
+- `POST /api/workflows/:name/run`: a WO-backed run (direct or conductor) is
+  refused with 409 `cauldron_for_code_off` before any conversation, message,
+  title call or dispatch.
+- Overseer recovery (`executeCase` in `packages/server/src/overseer-recovery.ts`):
+  no in-place resume, first refire or conductor cascade; the case goes to the
+  human handoff with blocker `cauldron_for_code_off`.
+- Frontier approval resume: refused before the WO claim moves; the approval is
+  rolled back (409) and the paused record is not marked approved.
+
+A dry run fires nothing and is not refused.
 
 What counts as code (`packages/smart-cauldron/src/cauldron-for-code.ts`):
 
-- Sources: the spec's `WO Class:` line (`docs/work-orders/<WO-ID>.md` on bdc-xo
-  `main`), the issue's `class:*` labels when a caller passes labels, and a
-  caller-supplied class.
+- Sources: every `WO Class:` line in the spec (`docs/work-orders/<WO-ID>.md` on
+  bdc-xo `main`), the issue's `class:*` labels (Taskmaster passes them), and a
+  caller-supplied class. Each `WO Class:` line is read on its own; a value that
+  is not one plain class (`DOCUMENTATION-ONLY / CODE`, an empty value) counts as
+  `malformed`, which is code.
 - NON-CODE only when at least one source names a class and every named class
   is one of `DOCUMENTATION-ONLY`, `OPERATOR-EXECUTION`, `AUDIT`, `DOCTRINE`.
-- Everything else is CODE: `CODE`, `INFRA`, `MIXED`, an unknown value, sources
-  that disagree, or no readable class at all (spec missing or unreadable).
+- Everything else is CODE: `CODE`, `INFRA`, `MIXED`, an unknown or malformed
+  value, two declarations that disagree, sources that disagree, or no readable
+  class at all (spec missing or unreadable).
 
 What a refusal looks like:
 
@@ -42,9 +57,12 @@ What a refusal looks like:
   `refusalReason: { reason: 'cauldron-for-code-off', switchName:
   'CAULDRON_FOR_CODE', classSources: [...] }`.
 - Taskmaster: the `fire_cauldron` journal row ends `expired` with
-  `noFireReason: 'refused'` and that `refusalReason`; the daily fire
-  reservation is released. The row is not retried. A later proposal for the
-  same thread (the next 30-minute fire bucket) is refused the same way.
+  `noFireReason: 'refused'` and that `refusalReason`, logged as
+  `taskmaster.fire_refused_cauldron_for_code_off`. No daily-cap reservation is
+  taken and no cascade starts. The row is not retried. A later proposal for
+  the same thread (the next 30-minute fire bucket) is refused the same way.
+- Cauldron-fire consumer: the command is answered 409 `cauldron_for_code_off`
+  and its admission is `refused` (a confirmed no-fire, not `unknown`).
 - Taskmaster logs `taskmaster.cauldron_for_code_off` once per tick while the
   switch is off, so the state is visible in the container log.
 
@@ -77,20 +95,31 @@ its agent ran the implement prompt's own `git push`. Run c741b2c3 was cancelled
 at 14:46:30Z and pushed `archon/task-web-worker-1796565698531-hrwa0w` at
 14:55:41Z.
 
-Now:
+Now (`packages/workflows/src/run-cancel.ts`):
 
-- Every provider session the workflow engine starts
-  (`createWorkflowDeps().getAgentProvider`) registers an abort handle under its
-  working directory (`packages/core/src/workflows/run-session-abort.ts`).
-- The cancel route (`cancelWorkflowRunAsActor` in
-  `packages/server/src/routes/api.ts`) aborts every live session inside the
-  run's `working_path` right after the status flips, and logs
-  `workflow_run.cancel_aborted_live_sessions` with the count.
+- The executor hands the DAG a provider bound to the run id. Every session it
+  starts registers an abort handle under that run id (never by path, so a
+  cancel cannot touch another run sharing the checkout).
+- A session that would start after the cancel (a loop iteration that passed
+  its status check just before the cancel) is refused before the provider is
+  called: the in-memory cancel mark is checked, then the run's stored status,
+  which also covers a cancel made from another process.
+- Every server cancel path (`POST /api/workflows/runs/:id/cancel`,
+  `POST /api/workflows/runs/cancel-stale`, `/workflow cancel`) calls
+  `stopCancelledRun` right after the status flips: it aborts the run's live
+  sessions at once (logged as `workflow_run.cancel_aborted_live_sessions`) and
+  ends the run's process tree with the existing identity-verified teardown
+  (`endRunProcessTree`), which also reaches bash and script node subprocesses.
 - The cursor provider runs `cursor-agent` in its own process group (POSIX) and
   on abort kills the whole group with SIGKILL, so a shell or `git push` the
   agent started dies with it (Windows: `taskkill /T /F`).
 
-Not covered: the stale-run sweep (`/api/workflows/runs/cancel-stale`) and the
-reject of a paused approval gate still flip status only, and the loop node still
-does not poll status mid-iteration (that check lives in the frozen
-`dag-executor.ts`).
+Not covered:
+
+- The process-tree teardown runs on Linux only, and skips a working path that
+  another active run shares (it never signals across runs).
+- A bash node (for example `checkpoint-push`) that the DAG STARTS after the
+  cancel is not stopped by this change: whether to start the next node is
+  decided in the frozen `dag-executor.ts`. A status check at the push point
+  itself would also need `dag-executor.ts` or the frozen lane YAMLs.
+- The reject of a paused approval gate still flips status only.

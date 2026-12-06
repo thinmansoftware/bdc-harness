@@ -16,41 +16,70 @@ import type { SeatUsageSnapshot } from '../headroom.js';
 import type { CascadeRunRecord } from '../types.js';
 import {
   CAULDRON_FOR_CODE_ENV,
+  checkCauldronForCode,
   classifyWoForCauldron,
   isCauldronForCodeOn,
-  parseSpecWoClass,
+  parseSpecWoClasses,
 } from '../cauldron-for-code.js';
 
 describe('isCauldronForCodeOn', () => {
-  test('only an explicit on turns it on', () => {
+  test('only the exact value on turns it on', () => {
     expect(isCauldronForCodeOn({ CAULDRON_FOR_CODE: 'on' })).toBe(true);
-    expect(isCauldronForCodeOn({ CAULDRON_FOR_CODE: ' ON ' })).toBe(true);
   });
 
-  test('unset, empty and every other value fail closed', () => {
-    for (const value of [undefined, '', 'off', '1', 'true', 'yes', 'enabled', 'onn']) {
+  test('unset, empty, other casing, padding and every other value fail closed', () => {
+    for (const value of [
+      undefined,
+      '',
+      'off',
+      'ON',
+      'On',
+      ' on',
+      'on ',
+      ' ON ',
+      '1',
+      'true',
+      'yes',
+      'enabled',
+      'onn',
+    ]) {
       expect(isCauldronForCodeOn({ CAULDRON_FOR_CODE: value })).toBe(false);
     }
     expect(isCauldronForCodeOn({})).toBe(false);
   });
 });
 
-describe('parseSpecWoClass', () => {
+describe('parseSpecWoClasses', () => {
   test('reads the plain, bold and annotated forms on main', () => {
-    expect(parseSpecWoClass('# WO\n\nWO Class: CODE\n')).toBe('code');
-    expect(parseSpecWoClass('**WO Class:** INFRA\n')).toBe('infra');
-    expect(parseSpecWoClass('**WO class:** code\n')).toBe('code');
+    expect(parseSpecWoClasses('# WO\n\nWO Class: CODE\n')).toEqual(['code']);
+    expect(parseSpecWoClasses('**WO Class:** INFRA\n')).toEqual(['infra']);
+    expect(parseSpecWoClasses('**WO class:** code\r\n')).toEqual(['code']);
     expect(
-      parseSpecWoClass('WO Class: DOCUMENTATION-ONLY (read-only audit; deliverable = one doc)\n')
-    ).toBe('documentation-only');
-    expect(parseSpecWoClass('WO Class: OPERATOR-EXECUTION (git surgery)\n')).toBe(
-      'operator-execution'
-    );
-    expect(parseSpecWoClass('WO Class: CODE + DOCTRINE\n')).toBe('code');
+      parseSpecWoClasses('WO Class: DOCUMENTATION-ONLY (read-only audit; deliverable = one doc)\n')
+    ).toEqual(['documentation-only']);
+    expect(parseSpecWoClasses('WO Class: OPERATOR-EXECUTION (git surgery)\n')).toEqual([
+      'operator-execution',
+    ]);
   });
 
-  test('no class line is null', () => {
-    expect(parseSpecWoClass('# WO\n\nNo class here.\n')).toBeNull();
+  test('a value that is not one plain class is malformed', () => {
+    expect(parseSpecWoClasses('WO Class: DOCUMENTATION-ONLY / CODE\n')).toEqual(['malformed']);
+    expect(parseSpecWoClasses('WO Class: CODE + DOCTRINE\n')).toEqual(['malformed']);
+    expect(parseSpecWoClasses('WO Class: AUDIT (x) (y)\n')).toEqual(['malformed']);
+  });
+
+  test('a declaration never reads its value from the next line', () => {
+    expect(parseSpecWoClasses('WO Class:\nDOCUMENTATION-ONLY\n')).toEqual(['malformed']);
+  });
+
+  test('every declaration is returned, in order', () => {
+    expect(
+      parseSpecWoClasses('WO Class: DOCUMENTATION-ONLY\n\nbody\n\n**WO Class:** CODE\n')
+    ).toEqual(['documentation-only', 'code']);
+  });
+
+  test('no class line is an empty list', () => {
+    expect(parseSpecWoClasses('# WO\n\nNo class here.\n')).toEqual([]);
   });
 });
 
@@ -75,6 +104,19 @@ describe('classifyWoForCauldron', () => {
     }
     expect(classifyWoForCauldron({ labels: ['class:documentation-only'] }).kind).toBe('non-code');
     expect(classifyWoForCauldron({ woClass: 'operator_execution' }).kind).toBe('non-code');
+  });
+
+  test('a malformed or conflicting spec declaration is code', () => {
+    expect(classifyWoForCauldron({ specText: 'WO Class: DOCUMENTATION-ONLY / CODE\n' })).toEqual({
+      kind: 'code',
+      sources: ['spec:malformed'],
+    });
+    expect(
+      classifyWoForCauldron({ specText: 'WO Class: DOCUMENTATION-ONLY\nWO Class: CODE\n' })
+    ).toEqual({ kind: 'code', sources: ['spec:documentation-only', 'spec:code'] });
+    expect(
+      classifyWoForCauldron({ specText: 'WO Class: DOCUMENTATION-ONLY\nWO Class: AUDIT\n' }).kind
+    ).toBe('non-code');
   });
 
   test('sources that disagree are code', () => {
@@ -196,5 +238,45 @@ describe('runCascade honors the switch before any effect', () => {
     process.env[CAULDRON_FOR_CODE_ENV] = 'on';
     await expect(run('WO Class: CODE\n')).rejects.toThrow(REACHED_LOCK);
     expect(calls).toEqual(['acquireWoLock']);
+  });
+});
+
+describe('checkCauldronForCode', () => {
+  test('switch on: allowed without reading the spec', async () => {
+    let reads = 0;
+    const decision = await checkCauldronForCode({
+      woId: 'WO-X-01',
+      env: { CAULDRON_FOR_CODE: 'on' },
+      readSpec: async () => {
+        reads += 1;
+        return 'WO Class: CODE\n';
+      },
+    });
+    expect(decision).toEqual({ refused: false });
+    expect(reads).toBe(0);
+  });
+
+  test('switch off: a reader that throws counts as no class and is refused', async () => {
+    const decision = await checkCauldronForCode({
+      woId: 'WO-X-01',
+      env: {},
+      readSpec: async () => {
+        throw new Error('gh down');
+      },
+    });
+    expect(decision).toEqual({ refused: true, classSources: [] });
+  });
+
+  test('switch off: labels are part of the decision', async () => {
+    const decision = await checkCauldronForCode({
+      woId: 'WO-X-01',
+      env: {},
+      labels: ['wo', 'class:code'],
+      readSpec: async () => 'WO Class: DOCUMENTATION-ONLY\n',
+    });
+    expect(decision).toEqual({
+      refused: true,
+      classSources: ['label:code', 'spec:documentation-only'],
+    });
   });
 });

@@ -13,7 +13,11 @@ import type { ConversationLockManager } from '@archon/core';
 import type { WebAdapter } from '../adapters/web';
 import { validationErrorHook } from './openapi-defaults';
 import { CursorAgentProvider, defaultCursorAgentSpawn } from '@archon/providers/community/cursor';
-import { liveRunSessionCount, withRunCancelAbort } from '@archon/core/workflows/run-session-abort';
+import {
+  RunCancelledError,
+  liveRunSessionCount,
+  withRunCancelAbort,
+} from '@archon/workflows/run-cancel';
 
 // The operator-token gate in registerApiRoutes() activates whenever
 // ARCHON_OPERATOR_TOKEN is set in the environment. The Cauldron build image
@@ -563,6 +567,53 @@ describe('POST /api/workflows/runs/cancel-stale', () => {
     expect(body.runIds).toEqual(['stale-run-1', 'stale-run-2']);
   });
 
+  test('bdc-xo#7161: a stale-cancelled run has its live provider session aborted', async () => {
+    const provider = withRunCancelAbort(
+      {
+        getType: () => 'blocking',
+        getCapabilities: () => ({}),
+        async *sendQuery(
+          _p: string,
+          _c: string,
+          _r?: string,
+          options?: { abortSignal?: AbortSignal }
+        ): AsyncGenerator<{ type: string; content: string }> {
+          yield { type: 'assistant', content: 'started' };
+          await new Promise<void>((_resolve, reject) => {
+            options?.abortSignal?.addEventListener('abort', () => reject(new Error('aborted')), {
+              once: true,
+            });
+          });
+        },
+      } as never,
+      'stale-run-7161'
+    ) as unknown as {
+      sendQuery: (p: string, c: string) => AsyncGenerator<{ type: string; content: string }>;
+    };
+    const live = provider.sendQuery('p', '/w');
+    await live.next();
+    const settled = live.next().then(
+      () => 'completed',
+      (error: unknown) => error
+    );
+    expect(liveRunSessionCount('stale-run-7161')).toBe(1);
+    mockCancelStaleWorkflowRuns.mockImplementationOnce(async () => ({
+      count: 1,
+      ids: ['stale-run-7161'],
+    }));
+    mockGetWorkflowRun.mockImplementationOnce(async () => ({
+      ...MOCK_RUNNING_RUN,
+      id: 'stale-run-7161',
+      working_path: null,
+    }));
+
+    const { app } = makeApp();
+    const response = await app.request('/api/workflows/runs/cancel-stale', { method: 'POST' });
+    expect(response.status).toBe(200);
+    expect(await settled).toBeInstanceOf(Error);
+    expect(liveRunSessionCount('stale-run-7161')).toBe(0);
+  });
+
   test('returns 200 with count 0 when no stale runs', async () => {
     mockCancelStaleWorkflowRuns.mockImplementationOnce(async () => ({ count: 0, ids: [] }));
 
@@ -723,13 +774,19 @@ function remoteRunBranches(fixture: PushFixture): string {
   ).trim();
 }
 
-/** Start one implement-style session through the cancel-aware provider wrapper. */
-async function startInFlightSession(fixture: PushFixture): Promise<{ settled: Promise<unknown> }> {
+/** Begin one implement-style session through the run-bound provider wrapper. */
+function beginSession(
+  fixture: PushFixture,
+  runId: string,
+  readStatus?: (runId: string) => Promise<string | null>
+): Promise<unknown> {
   const provider = withRunCancelAbort(
     new CursorAgentProvider({
       spawn: (_argv, options) =>
         defaultCursorAgentSpawn([process.execPath, fixture.agentScript], options),
-    })
+    }),
+    runId,
+    readStatus
   );
   const neverAborts = new AbortController();
   const settled = (async (): Promise<unknown> => {
@@ -746,6 +803,15 @@ async function startInFlightSession(fixture: PushFixture): Promise<{ settled: Pr
     }
     return 'completed';
   })().catch((error: unknown) => error);
+  return settled;
+}
+
+/** Start a session and wait until the stand-in agent is running. */
+async function startInFlightSession(
+  fixture: PushFixture,
+  runId = 'run-push-1'
+): Promise<{ settled: Promise<unknown> }> {
+  const settled = beginSession(fixture, runId);
   const deadline = Date.now() + 15_000;
   while (!existsSync(fixture.startedFile)) {
     if (Date.now() > deadline) throw new Error('stand-in agent never started');
@@ -791,8 +857,8 @@ describe('bdc-xo#7161: cancel stops an in-flight node before it pushes', () => {
       });
       const before = remoteRunBranches(fixture);
       expect(before).toBe('');
-      const { settled } = await startInFlightSession(fixture);
-      expect(liveRunSessionCount()).toBe(1);
+      const { settled } = await startInFlightSession(fixture, 'run-push-1');
+      expect(liveRunSessionCount('run-push-1')).toBe(1);
 
       const { app } = makeApp();
       const response = await app.request('/api/workflows/runs/run-push-1/cancel', {
@@ -810,10 +876,39 @@ describe('bdc-xo#7161: cancel stops an in-flight node before it pushes', () => {
       console.log(`[bdc-xo#7161] git ls-remote before cancel: "${before}" after: "${after}"`);
       expect(after).toBe('');
       expect(outcome).not.toBe('completed');
-      expect(liveRunSessionCount()).toBe(0);
+      expect(liveRunSessionCount('run-push-1')).toBe(0);
+
+      // Late start: a loop iteration that passed its status check just before
+      // the cancel now asks for a provider session. It is refused before the
+      // provider runs, so no agent starts and nothing can push.
+      const late = await beginSession(fixture, 'run-push-1');
+      expect(late).toBeInstanceOf(RunCancelledError);
+      expect(existsSync(fixture.startedFile)).toBe(true); // only the first agent's mark
+      await rm(fixture.startedFile, { force: true });
+      await Bun.sleep(500);
+      expect(existsSync(fixture.startedFile)).toBe(false);
+      expect(remoteRunBranches(fixture)).toBe('');
     } finally {
       mockGetWorkflowRun.mockReset();
       mockCancelWorkflowRun.mockReset();
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test('a run whose stored status is cancelled never starts its agent (cancel from another process)', async () => {
+    const fixture = await makePushFixture();
+    try {
+      const outcome = await beginSession(
+        fixture,
+        'run-cancelled-elsewhere',
+        async () => 'cancelled'
+      );
+      expect(outcome).toBeInstanceOf(RunCancelledError);
+      await Bun.sleep(PUSH_DELAY_MS + 1000);
+      expect(existsSync(fixture.startedFile)).toBe(false);
+      expect(remoteRunBranches(fixture)).toBe('');
+      expect(liveRunSessionCount('run-cancelled-elsewhere')).toBe(0);
+    } finally {
       await rm(fixture.root, { recursive: true, force: true });
     }
   }, 30_000);
