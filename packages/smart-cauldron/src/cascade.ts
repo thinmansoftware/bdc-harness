@@ -979,6 +979,7 @@ export async function runCascade(opts: RunCascadeOptions): Promise<CascadeRunRec
       woClass,
       labels: opts.labels,
       readSpec: opts.deps?.readWoSpec ?? fetchWoSpecText,
+      expectedSpec: opts.expectedSpec,
     });
     if (forCode.refused) {
       console.log(

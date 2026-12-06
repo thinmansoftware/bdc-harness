@@ -3141,6 +3141,7 @@ async function runTick(state: TaskmasterState, deps: TaskmasterDeps): Promise<Ti
           woId: proposal.fireEvidence.woId,
           labels: fireThread?.labels,
           readSpec: deps.readWoSpec,
+          expectedSpec: proposal.fireEvidence.expectedSpec,
         });
         if (forCode.refused) {
           const refusalReason = {
@@ -3154,7 +3155,18 @@ async function runTick(state: TaskmasterState, deps: TaskmasterDeps): Promise<Ti
             noFireReason: 'refused',
             refusalReason,
           });
-          await dal.updateActionOutcome(journalRow.id, 'expired', expired);
+          // Compare-and-set from the exact pending row: a row another tick or
+          // a reconciler already moved is left alone and nothing is counted.
+          if (
+            !(await dal.transitionPendingFireAction?.(
+              journalRow.id,
+              journalRow.proposal_json,
+              'expired',
+              expired
+            ))
+          ) {
+            continue;
+          }
           journalRow.outcome = 'expired';
           journalRow.proposal_json = expired;
           result.expired += 1;
@@ -3232,6 +3244,7 @@ async function runTick(state: TaskmasterState, deps: TaskmasterDeps): Promise<Ti
           });
           const cascadePromise = executeCascade({
             woId: custody.identity.woId,
+            labels: fireThread?.labels,
             expectedSpec: proposal.fireEvidence.expectedSpec,
             project: custody.identity.project,
             dispatchId: custody.identity.cascadeId,

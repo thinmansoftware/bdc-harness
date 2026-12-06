@@ -224,6 +224,7 @@ export async function resumeFrontierTier(
     woId: packet.woId,
     woClass: packet.woClass ?? undefined,
     readSpec: readWoSpecOnce,
+    expectedSpec: packet.expectedSpec,
   });
   if (
     !forCode.refused &&

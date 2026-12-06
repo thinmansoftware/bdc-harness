@@ -66,6 +66,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createWorkflowDeps } from '../workflows/store-adapter';
 import { freezeWorkOrderSource } from '../workflows/work-order-source';
+import { assertFrozenSpecAllowedForCode } from '../workflows/cauldron-for-code';
 import {
   cleanupToMakeRoom,
   getWorktreeStatusBreakdown,
@@ -337,6 +338,10 @@ export async function dispatchBackgroundWorkflow(
   const frozenSpecSource = workflow.run_authority?.required
     ? await freezeWorkOrderSource(workflow.run_authority, ctx.originalMessage)
     : undefined;
+  // Cauldron-for-code switch (bdc-xo#7161): classify the exact spec bytes this
+  // run is pinned to (WO id or issue fallback), before any worker conversation,
+  // worktree or run row exists.
+  if (frozenSpecSource) assertFrozenSpecAllowedForCode(frozenSpecSource);
 
   // Single base-lane authority (WO-HARNESS-BASE-LANE-AUTHORITY-01): resolve the WO's
   // declared "Base branch:" from the frozen spec BEFORE isolation is allocated so the

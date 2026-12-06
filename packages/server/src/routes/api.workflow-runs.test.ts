@@ -1036,6 +1036,61 @@ describe('bdc-xo#7161: POST /api/workflows/:name/run honors the Cauldron-for-cod
     expect(mockRunCascade).toHaveBeenCalledWith(expect.objectContaining({ dryRun: true }));
   });
 
+  test('a conductor dry run with conductor dispatch disabled is rejected before any side effect (bdc-xo#7161 R2-1)', async () => {
+    // ARCHON_SMART_CAULDRON_DISPATCH_ENABLED is unset: the dry run must not fall
+    // through to a real direct dispatch.
+    mockFindConversationByPlatformId.mockImplementation(async () => MOCK_CONV);
+    mockHandleMessage.mockImplementation(async () => {});
+    const { app } = makeApp();
+    const response = await app.request('/api/workflows/deploy/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-archon-operator-token': 'test-token' },
+      body: JSON.stringify({
+        conversationId: 'web-test-abc',
+        message: 'WO-TEST-001',
+        conductor: {
+          enabled: true,
+          woId: 'WO-TEST-001',
+          project: 'test-project',
+          woClass: 'CODE',
+          tags: ['mechanical'],
+          idempotencyKey: 'dispatch-dry-disabled',
+          dryRun: true,
+        },
+      }),
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      accepted: false,
+      error: 'conductor_dry_run_unavailable',
+    });
+    expect(mockFindConversationByPlatformId).not.toHaveBeenCalled();
+    expect(mockAddMessage).not.toHaveBeenCalled();
+    expect(mockHandleMessage).not.toHaveBeenCalled();
+    expect(mockRunCascade).not.toHaveBeenCalled();
+  });
+
+  test('switch off: a WO id without a numeric suffix is read like the executor reads it and refused (bdc-xo#7161 R2-2)', async () => {
+    mockFindConversationByPlatformId.mockImplementation(async () => MOCK_CONV);
+    const { app } = makeApp();
+    const response = await app.request('/api/workflows/deploy/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        conversationId: 'web-test-abc',
+        message: 'WO-DESK-DATASET-FOUNDATION build it',
+      }),
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      error: 'cauldron_for_code_off',
+      woId: 'WO-DESK-DATASET-FOUNDATION',
+    });
+    expect(mockFindConversationByPlatformId).not.toHaveBeenCalled();
+    expect(mockAddMessage).not.toHaveBeenCalled();
+    expect(mockHandleMessage).not.toHaveBeenCalled();
+  });
+
   test('switch off: a run with no WO id is not touched', async () => {
     mockFindConversationByPlatformId.mockImplementationOnce(async () => MOCK_CONV);
     mockHandleMessage.mockImplementationOnce(async () => {});

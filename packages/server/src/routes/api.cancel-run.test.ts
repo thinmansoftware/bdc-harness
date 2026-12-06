@@ -614,6 +614,50 @@ describe('POST /api/workflows/runs/cancel-stale', () => {
     expect(liveRunSessionCount('stale-run-7161')).toBe(0);
   });
 
+  test('bdc-xo#7161 R2-3: a stale-cancelled run whose lookup fails still has its session aborted', async () => {
+    const provider = withRunCancelAbort(
+      {
+        getType: () => 'blocking',
+        getCapabilities: () => ({}),
+        async *sendQuery(
+          _p: string,
+          _c: string,
+          _r?: string,
+          options?: { abortSignal?: AbortSignal }
+        ): AsyncGenerator<{ type: string; content: string }> {
+          yield { type: 'assistant', content: 'started' };
+          await new Promise<void>((_resolve, reject) => {
+            options?.abortSignal?.addEventListener('abort', () => reject(new Error('aborted')), {
+              once: true,
+            });
+          });
+        },
+      } as never,
+      'stale-run-7161-b'
+    ) as unknown as {
+      sendQuery: (p: string, c: string) => AsyncGenerator<{ type: string; content: string }>;
+    };
+    const live = provider.sendQuery('p', '/w');
+    await live.next();
+    const settled = live.next().then(
+      () => 'completed',
+      (error: unknown) => error
+    );
+    mockCancelStaleWorkflowRuns.mockImplementationOnce(async () => ({
+      count: 1,
+      ids: ['stale-run-7161-b'],
+    }));
+    mockGetWorkflowRun.mockImplementationOnce(async () => {
+      throw new Error('db busy');
+    });
+
+    const { app } = makeApp();
+    const response = await app.request('/api/workflows/runs/cancel-stale', { method: 'POST' });
+    expect(response.status).toBe(200);
+    expect(await settled).toBeInstanceOf(Error);
+    expect(liveRunSessionCount('stale-run-7161-b')).toBe(0);
+  });
+
   test('returns 200 with count 0 when no stale runs', async () => {
     mockCancelStaleWorkflowRuns.mockImplementationOnce(async () => ({ count: 0, ids: [] }));
 

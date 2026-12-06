@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
+import { createHash } from 'crypto';
 import { mkdtempSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -34,6 +35,8 @@ const EXPECTED_SPEC = {
   specRevision: 'a'.repeat(40),
   specHash: `sha256:${'b'.repeat(64)}`,
 };
+const sha256Of = (text: string): string =>
+  `sha256:${createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex')}`;
 const OPEN_CLAIM = {
   number: 1,
   state: 'OPEN' as const,
@@ -100,6 +103,11 @@ interface Harness {
   insertFiredRun: boolean;
   /** Spec text the cascade's spec reader returns (null = unreadable). */
   specText: string | null;
+  /**
+   * Spec text eligibility pinned (its hash becomes expectedSpec.specHash).
+   * Undefined = the same text the reader returns; null = the fixed hash.
+   */
+  pinnedSpecText?: string | null;
   /**
    * Retry a record rename that Windows refuses with EPERM while the tick's own
    * evidence read holds the file open. Test-only; off for the existing cases.
@@ -384,7 +392,11 @@ function buildHarness(B: number): Harness {
         targetRepo: REPO,
         specVerifiedAt: new Date(B + 1000).toISOString(),
         noOpenOrMergedPr: true,
-        expectedSpec: EXPECTED_SPEC,
+        expectedSpec: (() => {
+          const pinned =
+            current.pinnedSpecText === undefined ? current.specText : current.pinnedSpecText;
+          return pinned === null ? EXPECTED_SPEC : { ...EXPECTED_SPEC, specHash: sha256Of(pinned) };
+        })(),
       },
     }),
     checkExpectations: async () => undefined,
@@ -909,7 +921,8 @@ describe('taskmaster fire custody through the real tick', () => {
     harness.insertFiredRun = true;
     harness.retryRecordWrites = true;
     const lines = await tickAndSettle();
-    await expectSwitchRefusal(lines, []);
+    // The pinned spec cannot be read back, so its class cannot be verified.
+    await expectSwitchRefusal(lines, ['spec:pinned-revision-unverified']);
   });
 
   test('switch off: a code label overrides a non-code spec (labels are forwarded)', async () => {
@@ -923,6 +936,45 @@ describe('taskmaster fire custody through the real tick', () => {
     harness.retryRecordWrites = true;
     const lines = await tickAndSettle();
     await expectSwitchRefusal(lines, ['label:code', 'spec:documentation-only']);
+  });
+
+  test('switch off: a spec read that differs from the pinned spec is refused', async () => {
+    delete process.env.CAULDRON_FOR_CODE;
+    // Eligibility pinned a CODE spec; main now says DOCUMENTATION-ONLY.
+    harness.pinnedSpecText = '# WO-TEST-CUSTODY-01\n\nWO Class: CODE\n';
+    harness.specText = '# WO-TEST-CUSTODY-01\n\nWO Class: DOCUMENTATION-ONLY\n';
+    await seedCodebase();
+    await seedConversation();
+    harness.fireMode = 'gated';
+    harness.insertFiredRun = true;
+    harness.retryRecordWrites = true;
+    const lines = await tickAndSettle();
+    await expectSwitchRefusal(lines, ['spec:pinned-revision-unverified']);
+  });
+
+  test('switch off: a row another writer already moved is left alone and not counted', async () => {
+    delete process.env.CAULDRON_FOR_CODE;
+    harness.specText = '# WO-TEST-CUSTODY-01\n\nWO Class: CODE\n';
+    await seedCodebase();
+    await seedConversation();
+    harness.fireMode = 'gated';
+    harness.insertFiredRun = true;
+    harness.retryRecordWrites = true;
+    // Another writer moves the pending row between the tick's read and its write.
+    const original = harness.deps.readWoSpec!;
+    harness.deps.readWoSpec = async woId => {
+      await getDatabase().query(
+        "UPDATE tm_journal SET outcome = 'deferred' WHERE action_type = 'fire_cauldron' AND outcome = 'pending'"
+      );
+      return original(woId);
+    };
+    const result = await tick(harness.state, harness.deps);
+    expect(result.expired).toBe(0);
+    const journal = await journalByKey(harness.K);
+    expect(journal?.outcome).toBe('deferred');
+    expect(proposalOf(journal!).refusalReason).toBeUndefined();
+    expect(harness.cascadeCalls).toBe(0);
+    expect(harness.fireCount).toBe(0);
   });
 
   test('switch off: a non-code WO still fires', async () => {

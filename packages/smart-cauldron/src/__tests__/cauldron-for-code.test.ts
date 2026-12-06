@@ -7,6 +7,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
+import { createHash } from 'crypto';
 import { mkdtemp, readdir, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -102,8 +103,21 @@ describe('classifyWoForCauldron', () => {
     for (const cls of ['DOCUMENTATION-ONLY', 'OPERATOR-EXECUTION', 'AUDIT', 'DOCTRINE']) {
       expect(classifyWoForCauldron({ specText: `WO Class: ${cls}\n` }).kind).toBe('non-code');
     }
-    expect(classifyWoForCauldron({ labels: ['class:documentation-only'] }).kind).toBe('non-code');
-    expect(classifyWoForCauldron({ woClass: 'operator_execution' }).kind).toBe('non-code');
+    expect(
+      classifyWoForCauldron({
+        woClass: 'operator_execution',
+        labels: ['class:operator-execution'],
+        specText: 'WO Class: OPERATOR-EXECUTION\n',
+      }).kind
+    ).toBe('non-code');
+  });
+
+  test('a non-code label or caller class without a spec declaration is code (bdc-xo#7161 F4)', () => {
+    expect(classifyWoForCauldron({ labels: ['class:documentation-only'] }).kind).toBe('code');
+    expect(classifyWoForCauldron({ woClass: 'operator_execution' }).kind).toBe('code');
+    expect(
+      classifyWoForCauldron({ labels: ['class:audit'], specText: '# no class line\n' }).kind
+    ).toBe('code');
   });
 
   test('a malformed or conflicting spec declaration is code', () => {
@@ -115,8 +129,20 @@ describe('classifyWoForCauldron', () => {
       classifyWoForCauldron({ specText: 'WO Class: DOCUMENTATION-ONLY\nWO Class: CODE\n' })
     ).toEqual({ kind: 'code', sources: ['spec:documentation-only', 'spec:code'] });
     expect(
-      classifyWoForCauldron({ specText: 'WO Class: DOCUMENTATION-ONLY\nWO Class: AUDIT\n' }).kind
+      classifyWoForCauldron({
+        specText: 'WO Class: DOCUMENTATION-ONLY\nWO Class: DOCUMENTATION-ONLY\n',
+      }).kind
     ).toBe('non-code');
+  });
+
+  test('two different non-code classes disagree and are code (bdc-xo#7161 F3)', () => {
+    expect(classifyWoForCauldron({ specText: 'WO Class: AUDIT\nWO Class: DOCTRINE\n' })).toEqual({
+      kind: 'code',
+      sources: ['spec:audit', 'spec:doctrine'],
+    });
+    expect(
+      classifyWoForCauldron({ labels: ['class:audit'], specText: 'WO Class: DOCTRINE\n' }).kind
+    ).toBe('code');
   });
 
   test('sources that disagree are code', () => {
@@ -278,5 +304,32 @@ describe('checkCauldronForCode', () => {
       refused: true,
       classSources: ['label:code', 'spec:documentation-only'],
     });
+  });
+
+  const sha = (text: string): string =>
+    `sha256:${createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex')}`;
+
+  test('switch off: a pinned spec whose read matches the pin is classified from that read', async () => {
+    const spec = 'WO Class: DOCUMENTATION-ONLY\n';
+    expect(
+      await checkCauldronForCode({
+        woId: 'WO-X-01',
+        env: {},
+        readSpec: async () => spec,
+        expectedSpec: { specHash: sha(spec) },
+      })
+    ).toEqual({ refused: false });
+  });
+
+  test('switch off: a read that differs from the pinned spec is refused (bdc-xo#7161 F4)', async () => {
+    const pinned = 'WO Class: CODE\n';
+    expect(
+      await checkCauldronForCode({
+        woId: 'WO-X-01',
+        env: {},
+        readSpec: async () => 'WO Class: DOCUMENTATION-ONLY\n',
+        expectedSpec: { specHash: sha(pinned) },
+      })
+    ).toEqual({ refused: true, classSources: ['spec:pinned-revision-unverified'] });
   });
 });

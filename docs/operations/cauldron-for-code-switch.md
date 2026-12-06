@@ -16,23 +16,46 @@ that stops the second.
 
 OFF fails closed: a typo, `ON` or ` on ` is OFF, never ON.
 
-Where it is enforced (one decision, `checkCauldronForCode` in
-`packages/smart-cauldron/src/cauldron-for-code.ts`, asked at every door):
+The switch, the class parser and the classifier live in
+`packages/core/src/workflows/cauldron-for-code.ts`. Where it is enforced:
+
+Early doors (one decision, `checkCauldronForCode` in
+`packages/smart-cauldron/src/cauldron-for-code.ts`, which reads the spec on
+bdc-xo `main`; when the fire carries a pinned spec identity, the read must hash
+to exactly the pinned `specHash` or the WO is refused with class source
+`spec:pinned-revision-unverified`):
 
 - `runCascade` (`packages/smart-cauldron/src/cascade.ts`): every cascade caller,
   including the cauldron-fire consumer and the `smart-cauldron` CLI.
 - Taskmaster `fire_cauldron` custody (`packages/server/src/taskmaster/loop.ts`):
   checked before the daily-cap reservation, so a refusal takes no capacity.
-- `POST /api/workflows/:name/run`: a WO-backed run (direct or conductor) is
+- `POST /api/workflows/:name/run`: a run whose message names a WO id (read
+  with the executor's own pattern, `WO-[A-Z0-9-]+`) or a conductor request is
   refused with 409 `cauldron_for_code_off` before any conversation, message,
-  title call or dispatch.
+  title call or dispatch. A conductor dry run when conductor dispatch is not
+  enabled is rejected with 400 `conductor_dry_run_unavailable` (it never falls
+  through to a real direct dispatch).
 - Overseer recovery (`executeCase` in `packages/server/src/overseer-recovery.ts`):
   no in-place resume, first refire or conductor cascade; the case goes to the
   human handoff with blocker `cauldron_for_code_off`.
 - Frontier approval resume: refused before the WO claim moves; the approval is
   rolled back (409) and the paused record is not marked approved.
 
-A dry run fires nothing and is not refused.
+A conductor dry run (conductor dispatch enabled) fires nothing and is not
+refused.
+
+The dispatch point (`assertFrozenSpecAllowedForCode`): every workflow with
+`run_authority.required` freezes its spec (WO id or issue fallback) before it
+runs. The frozen bytes, the exact revision the run is pinned to, are classified
+there:
+
+- `dispatchBackgroundWorkflow` (`packages/core/src/orchestrator/orchestrator.ts`):
+  refused right after the freeze, before any worker conversation, worktree or
+  run row. This catches an issue-only run and any WO id an early door missed.
+- The executor's own freeze (`createWorkflowDeps` in
+  `packages/core/src/workflows/store-adapter.ts`), for a run started without a
+  dispatch-time source: the freeze throws `cauldron_for_code_off`. Here the run
+  row already exists and ends failed with that error.
 
 What counts as code (`packages/smart-cauldron/src/cauldron-for-code.ts`):
 
@@ -41,11 +64,13 @@ What counts as code (`packages/smart-cauldron/src/cauldron-for-code.ts`):
   caller-supplied class. Each `WO Class:` line is read on its own; a value that
   is not one plain class (`DOCUMENTATION-ONLY / CODE`, an empty value) counts as
   `malformed`, which is code.
-- NON-CODE only when at least one source names a class and every named class
-  is one of `DOCUMENTATION-ONLY`, `OPERATOR-EXECUTION`, `AUDIT`, `DOCTRINE`.
+- NON-CODE only when the spec itself declares a class, every source names the
+  SAME class, and that class is one of `DOCUMENTATION-ONLY`,
+  `OPERATOR-EXECUTION`, `AUDIT`, `DOCTRINE`.
 - Everything else is CODE: `CODE`, `INFRA`, `MIXED`, an unknown or malformed
-  value, two declarations that disagree, sources that disagree, or no readable
-  class at all (spec missing or unreadable).
+  value, two different classes (even two non-code ones, such as `AUDIT` and
+  `DOCTRINE`), sources that disagree, a non-code label or caller class with no
+  spec declaration, or no readable spec at all.
 
 What a refusal looks like:
 
@@ -56,7 +81,9 @@ What a refusal looks like:
   call. The cascade returns status `refused`, zero attempts, and
   `refusalReason: { reason: 'cauldron-for-code-off', switchName:
   'CAULDRON_FOR_CODE', classSources: [...] }`.
-- Taskmaster: the `fire_cauldron` journal row ends `expired` with
+- Taskmaster: the `fire_cauldron` journal row moves from `pending` to `expired`
+  by compare-and-set (a row another writer already moved is left alone and not
+  counted), with
   `noFireReason: 'refused'` and that `refusalReason`, logged as
   `taskmaster.fire_refused_cauldron_for_code_off`. No daily-cap reservation is
   taken and no cascade starts. The row is not retried. A later proposal for
@@ -106,7 +133,9 @@ Now (`packages/workflows/src/run-cancel.ts`):
   which also covers a cancel made from another process.
 - Every server cancel path (`POST /api/workflows/runs/:id/cancel`,
   `POST /api/workflows/runs/cancel-stale`, `/workflow cancel`) calls
-  `stopCancelledRun` right after the status flips: it aborts the run's live
+  `stopCancelledRun` right after the status flips (cancel-stale first aborts
+  the live sessions of every cancelled id, then looks each run up for the
+  teardown): it aborts the run's live
   sessions at once (logged as `workflow_run.cancel_aborted_live_sessions`) and
   ends the run's process tree with the existing identity-verified teardown
   (`endRunProcessTree`), which also reaches bash and script node subprocesses.
@@ -117,7 +146,13 @@ Now (`packages/workflows/src/run-cancel.ts`):
 Not covered:
 
 - The process-tree teardown runs on Linux only, and skips a working path that
-  another active run shares (it never signals across runs).
+  another active run shares (it never signals across runs). The sharing check
+  is the existing exact-path lookup (`getActiveWorkflowRunByPath`), which the
+  terminal-write teardown already uses; it does not see another run whose
+  working path is nested inside this one.
+- Resuming a stored run (it keeps its stored authority and does not freeze
+  again) is checked only where the early doors are: overseer recovery and
+  frontier approval.
 - A bash node (for example `checkpoint-push`) that the DAG STARTS after the
   cancel is not stopped by this change: whether to start the next node is
   decided in the frozen `dag-executor.ts`. A status check at the push point

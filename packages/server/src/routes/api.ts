@@ -39,7 +39,7 @@ import {
   withSyncedManagedSource,
 } from '@archon/core';
 import { createWorkflowDeps } from '@archon/core/workflows';
-import { stopCancelledRun } from '@archon/workflows/run-cancel';
+import { markRunCancelled, stopCancelledRun } from '@archon/workflows/run-cancel';
 import { getDatabase } from '@archon/core/db/connection';
 import { currentWoRunAdmission, withWoRunAdmission } from '@archon/core/db/wo-run-admissions';
 import { execFile } from 'node:child_process';
@@ -3029,6 +3029,14 @@ function conductorLockOutDir(): string {
  * to cancelled. It aborts the run's live provider sessions (bound by run id)
  * and ends the run's process tree in the background. Never throws.
  */
+/**
+ * The WO id the executor will freeze for this run message (same pattern as
+ * core work-order-source readWoId), used by the Cauldron-for-code gate.
+ */
+function readDispatchWoId(message: string): string | null {
+  return /\bWO-[A-Z0-9-]+\b/.exec(message)?.[0] ?? null;
+}
+
 export function stopCancelledRunNow(
   run: { id: string; working_path: string | null; started_at: Date | string } | null | undefined
 ): void {
@@ -7027,12 +7035,23 @@ export function registerApiRoutes(
       if (overrideBindings.some(binding => binding.provider === '')) {
         return c.json({ accepted: false, error: 'model_override_empty_provider' }, 400);
       }
+      // The dispatch mode is decided once. A conductor dry run that cannot run
+      // as a conductor dry run is rejected before any side effect: it must
+      // never fall through to a real direct dispatch.
+      const conductorDispatch =
+        conductor?.enabled === true &&
+        process.env.ARCHON_SMART_CAULDRON_DISPATCH_ENABLED === 'true';
+      if (conductor?.dryRun === true && !conductorDispatch) {
+        return c.json({ accepted: false, error: 'conductor_dry_run_unavailable' }, 400);
+      }
       // Cauldron-for-code switch (bdc-xo#7161): a WO-backed run, direct or
       // conductor, is refused here while the switch is off and the WO is code,
-      // before any conversation, message, title call or dispatch. A dry run
-      // fires nothing and is not refused.
-      const switchWoId = conductor?.woId ?? extractWoIdFromMessage(message);
-      if (switchWoId && conductor?.dryRun !== true) {
+      // before any conversation, message, title call or dispatch. The WO id is
+      // read with the executor's own pattern. A conductor dry run fires nothing
+      // and is not refused. An issue-only run (no WO id) is checked at the
+      // dispatch point, against the frozen spec bytes, before any run row.
+      const switchWoId = conductor?.woId ?? readDispatchWoId(message);
+      if (switchWoId && !(conductorDispatch && conductor?.dryRun === true)) {
         const forCode = await checkCauldronForCode({
           woId: switchWoId,
           woClass: conductor?.woClass,
@@ -7085,10 +7104,7 @@ export function registerApiRoutes(
         }
       }
 
-      if (
-        conductor?.enabled === true &&
-        process.env.ARCHON_SMART_CAULDRON_DISPATCH_ENABLED === 'true'
-      ) {
+      if (conductor && conductorDispatch) {
         const cascadeOptions = {
           woId: conductor.woId,
           woClass: conductor.woClass,
@@ -7293,6 +7309,9 @@ export function registerApiRoutes(
   registerOpenApiRoute(cancelStaleWorkflowRunsRoute, async c => {
     try {
       const result = await workflowDb.cancelStaleWorkflowRuns(30);
+      // bdc-xo#7161: abort every cancelled run's live sessions first, before
+      // any per-run lookup can be slow or fail.
+      for (const runId of result.ids) markRunCancelled(runId);
       for (const runId of result.ids) {
         // bdc-xo#7161: a stale-cancelled run stops its in-flight work too.
         let staleRun: Awaited<ReturnType<typeof workflowDb.getWorkflowRun>> | null = null;
