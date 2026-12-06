@@ -39,6 +39,7 @@ import {
   withSyncedManagedSource,
 } from '@archon/core';
 import { createWorkflowDeps } from '@archon/core/workflows';
+import { abortRunSessionsUnder } from '@archon/core/workflows/run-session-abort';
 import { getDatabase } from '@archon/core/db/connection';
 import { currentWoRunAdmission, withWoRunAdmission } from '@archon/core/db/wo-run-admissions';
 import { execFile } from 'node:child_process';
@@ -3049,6 +3050,13 @@ export async function cancelWorkflowRunAsActor(
     ? opts.reason
     : 'API cancellation requested; caller did not supply a reason';
   await workflowDb.cancelWorkflowRun(runId);
+  // bdc-xo#7161: stop the run's in-flight provider sessions now, so a node that
+  // does not poll status mid-stream (a loop node) cannot finish and push after
+  // the cancel. The cursor provider kills the agent's whole process tree.
+  const abortedSessions = abortRunSessionsUnder(run.working_path);
+  if (abortedSessions > 0) {
+    getLog().info({ runId, abortedSessions }, 'workflow_run.cancel_aborted_live_sessions');
+  }
   // A5.10 (WO-HARNESS-T3-COMMAND-CONSUMER-01): the run_cancelled event is durable
   // before cancel returns ok, so the consumer's recovery can prove the cancel.
   await workflowEventDb.createWorkflowEvent({

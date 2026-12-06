@@ -45,6 +45,8 @@ export interface CursorAgentChild {
   stderr: ReadableStream<Uint8Array> | null;
   exited: Promise<number>;
   kill(): void;
+  /** Present on a real Bun child; a test double may omit it. */
+  pid?: number;
 }
 
 export interface CursorAgentSpawnOptions {
@@ -57,14 +59,48 @@ export type CursorAgentSpawn = (
   options: CursorAgentSpawnOptions
 ) => CursorAgentChild;
 
-const defaultCursorAgentSpawn: CursorAgentSpawn = (argv, options) =>
+/**
+ * Exported for tests. On POSIX the child leads its own process group, so an
+ * abort can kill the agent AND every shell or git command it started
+ * (bdc-xo#7161: a cancelled run's agent pushed a branch after the cancel).
+ */
+export const defaultCursorAgentSpawn: CursorAgentSpawn = (argv, options) =>
   Bun.spawn(argv, {
     cwd: options.cwd,
     env: options.env,
     stdin: 'pipe',
     stdout: 'pipe',
     stderr: 'pipe',
+    detached: process.platform !== 'win32',
   }) as unknown as CursorAgentChild;
+
+/**
+ * Kill the agent and every process it started. POSIX: SIGKILL the child's
+ * process group. Windows: taskkill /T. Then kill the child itself, which also
+ * covers a test double or a child that is not a group leader.
+ */
+export function killCursorAgentTree(child: CursorAgentChild): void {
+  const pid = child.pid;
+  if (typeof pid === 'number' && pid > 0) {
+    try {
+      if (process.platform === 'win32') {
+        Bun.spawnSync(['taskkill', '/pid', String(pid), '/T', '/F'], {
+          stdout: 'ignore',
+          stderr: 'ignore',
+        });
+      } else {
+        process.kill(-pid, 'SIGKILL');
+      }
+    } catch {
+      // The group is already gone or the child does not lead one.
+    }
+  }
+  try {
+    child.kill();
+  } catch {
+    // Already exited.
+  }
+}
 
 /** Exported for tests: the exact argv, with the prompt deliberately absent. */
 export function buildCursorAgentArgv(binary: string, model: string, cwd: string): string[] {
@@ -123,7 +159,7 @@ export class CursorAgentProvider implements IAgentProvider {
     };
     const child = this.spawn(argv, { cwd, env });
     const onAbort = (): void => {
-      child.kill();
+      killCursorAgentTree(child);
     };
     options?.abortSignal?.addEventListener('abort', onAbort, { once: true });
 

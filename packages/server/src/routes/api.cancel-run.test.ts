@@ -1,6 +1,7 @@
 import { describe, test, expect, mock, beforeEach } from 'bun:test';
 import { OpenAPIHono } from '@hono/zod-openapi';
 import { mkdtemp, rm } from 'fs/promises';
+import { existsSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import {
@@ -11,6 +12,8 @@ import {
 import type { ConversationLockManager } from '@archon/core';
 import type { WebAdapter } from '../adapters/web';
 import { validationErrorHook } from './openapi-defaults';
+import { CursorAgentProvider, defaultCursorAgentSpawn } from '@archon/providers/community/cursor';
+import { liveRunSessionCount, withRunCancelAbort } from '@archon/core/workflows/run-session-abort';
 
 // The operator-token gate in registerApiRoutes() activates whenever
 // ARCHON_OPERATOR_TOKEN is set in the environment. The Cauldron build image
@@ -624,4 +627,194 @@ describe('POST /api/workflows/runs/cancel-stale', () => {
     const body = (await response.json()) as { error: string };
     expect(body.error).toContain('Failed to cancel stale');
   });
+});
+
+// ---------------------------------------------------------------------------
+// bdc-xo#7161 part 2: a cancel stops an in-flight node before it can push.
+//
+// Run c741b2c3 was cancelled at 14:46:30Z, but its implement node -- a loop
+// node, which checks run status only between iterations -- kept running and its
+// agent pushed archon/task-web-worker-1796565698531-hrwa0w at 14:55:41Z. Here a
+// real local bare repository is the remote, the real cursor provider spawns a
+// stand-in agent whose shell-tool grandchild runs `git push` after a delay, and
+// the real cancel route is called while that push is still pending. The
+// provider is consumed with a signal that never aborts, exactly like a loop
+// iteration that never polls status.
+// ---------------------------------------------------------------------------
+
+const PUSH_REF = 'refs/heads/archon/task-web-worker-test-1';
+const PUSH_DELAY_MS = 2000;
+
+function runGit(cwd: string, env: Record<string, string>, ...args: string[]): string {
+  const result = Bun.spawnSync(['git', ...args], {
+    cwd,
+    env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0' },
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  if (result.exitCode !== 0) {
+    throw new Error(`git ${args.join(' ')} failed: ${result.stderr.toString()}`);
+  }
+  return result.stdout.toString();
+}
+
+interface PushFixture {
+  root: string;
+  remote: string;
+  worktree: string;
+  gitEnv: Record<string, string>;
+  agentScript: string;
+  startedFile: string;
+}
+
+async function makePushFixture(): Promise<PushFixture> {
+  const root = await mkdtemp(join(tmpdir(), 'cancel-push-'));
+  const remote = join(root, 'remote.git');
+  const worktree = join(root, 'worktree');
+  const hooks = join(root, 'no-hooks');
+  await Bun.write(join(hooks, '.keep'), '');
+  // Keep any machine-level hook out of this hermetic repository.
+  const gitEnv = {
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'core.hooksPath',
+    GIT_CONFIG_VALUE_0: hooks,
+  };
+  runGit(root, gitEnv, 'init', '--bare', remote);
+  runGit(root, gitEnv, 'init', worktree);
+  runGit(worktree, gitEnv, 'config', 'user.email', 'test@example.invalid');
+  runGit(worktree, gitEnv, 'config', 'user.name', 'cancel push test');
+  runGit(worktree, gitEnv, 'config', 'commit.gpgsign', 'false');
+  await Bun.write(join(worktree, 'README.md'), 'fixture\n');
+  runGit(worktree, gitEnv, 'add', 'README.md');
+  runGit(worktree, gitEnv, 'commit', '-m', 'fixture');
+  runGit(worktree, gitEnv, 'remote', 'add', 'origin', remote);
+  runGit(worktree, gitEnv, 'push', 'origin', 'HEAD:refs/heads/dev');
+  runGit(worktree, gitEnv, 'checkout', '-b', 'archon/task-web-worker-test-1');
+  await Bun.write(join(worktree, 'feature.txt'), 'built\n');
+  runGit(worktree, gitEnv, 'add', 'feature.txt');
+  runGit(worktree, gitEnv, 'commit', '-m', 'implement');
+  const startedFile = join(root, 'agent-started');
+  const agentScript = join(root, 'fake-agent.ts');
+  // The stand-in agent: like cursor-agent, it starts a shell-tool child that
+  // pushes the run branch, and waits for it.
+  await Bun.write(
+    agentScript,
+    [
+      'const push = Bun.spawn([process.execPath, "-e",',
+      `  "await Bun.sleep(${PUSH_DELAY_MS}); const r = Bun.spawnSync(['git','push','origin','HEAD:${PUSH_REF}']); process.exit(r.exitCode ?? 1);"],`,
+      '  { stdin: "ignore", stdout: "ignore", stderr: "ignore" });',
+      'await Bun.write(process.env.FAKE_AGENT_STARTED_FILE ?? "", String(push.pid));',
+      'console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "working" }] } }));',
+      'await push.exited;',
+      'console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "pushed" }));',
+      '',
+    ].join('\n')
+  );
+  return { root, remote, worktree, gitEnv, agentScript, startedFile };
+}
+
+function remoteRunBranches(fixture: PushFixture): string {
+  return runGit(
+    fixture.root,
+    fixture.gitEnv,
+    'ls-remote',
+    fixture.remote,
+    'refs/heads/archon/task-web-worker-*'
+  ).trim();
+}
+
+/** Start one implement-style session through the cancel-aware provider wrapper. */
+async function startInFlightSession(fixture: PushFixture): Promise<{ settled: Promise<unknown> }> {
+  const provider = withRunCancelAbort(
+    new CursorAgentProvider({
+      spawn: (_argv, options) =>
+        defaultCursorAgentSpawn([process.execPath, fixture.agentScript], options),
+    })
+  );
+  const neverAborts = new AbortController();
+  const settled = (async (): Promise<unknown> => {
+    for await (const _chunk of provider.sendQuery(
+      'implement the plan',
+      fixture.worktree,
+      undefined,
+      {
+        abortSignal: neverAborts.signal,
+        env: { ...fixture.gitEnv, FAKE_AGENT_STARTED_FILE: fixture.startedFile },
+      }
+    )) {
+      // drain
+    }
+    return 'completed';
+  })().catch((error: unknown) => error);
+  const deadline = Date.now() + 15_000;
+  while (!existsSync(fixture.startedFile)) {
+    if (Date.now() > deadline) throw new Error('stand-in agent never started');
+    await Bun.sleep(50);
+  }
+  // Wrapped: returning the bare promise from an async function would await it.
+  return { settled };
+}
+
+describe('bdc-xo#7161: cancel stops an in-flight node before it pushes', () => {
+  beforeEach(() => {
+    mockGetWorkflowRun.mockReset();
+    mockCancelWorkflowRun.mockReset();
+    mockCreateWorkflowEvent.mockReset();
+  });
+
+  test('control: with no cancel the stand-in agent does push the run branch', async () => {
+    const fixture = await makePushFixture();
+    try {
+      expect(remoteRunBranches(fixture)).toBe('');
+      const { settled } = await startInFlightSession(fixture);
+      expect(await settled).toBe('completed');
+      expect(remoteRunBranches(fixture)).toContain(PUSH_REF);
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test('a cancel through the API route leaves no new archon/task-web-worker ref on the remote', async () => {
+    const fixture = await makePushFixture();
+    try {
+      const running: MockWorkflowRun = {
+        ...MOCK_RUNNING_RUN,
+        id: 'run-push-1',
+        working_path: fixture.worktree,
+      };
+      let cancelled = false;
+      mockGetWorkflowRun.mockImplementation(async () =>
+        cancelled ? { ...running, status: 'cancelled', completed_at: NOW } : running
+      );
+      mockCancelWorkflowRun.mockImplementation(async () => {
+        cancelled = true;
+      });
+      const before = remoteRunBranches(fixture);
+      expect(before).toBe('');
+      const { settled } = await startInFlightSession(fixture);
+      expect(liveRunSessionCount()).toBe(1);
+
+      const { app } = makeApp();
+      const response = await app.request('/api/workflows/runs/run-push-1/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'bdc-xo#7161 test cancel' }),
+      });
+      expect(response.status).toBe(200);
+      expect(mockCancelWorkflowRun).toHaveBeenCalledWith('run-push-1');
+
+      const outcome = await settled;
+      // Wait past the moment the push would have run, then read the remote.
+      await Bun.sleep(PUSH_DELAY_MS + 2000);
+      const after = remoteRunBranches(fixture);
+      console.log(`[bdc-xo#7161] git ls-remote before cancel: "${before}" after: "${after}"`);
+      expect(after).toBe('');
+      expect(outcome).not.toBe('completed');
+      expect(liveRunSessionCount()).toBe(0);
+    } finally {
+      mockGetWorkflowRun.mockReset();
+      mockCancelWorkflowRun.mockReset();
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

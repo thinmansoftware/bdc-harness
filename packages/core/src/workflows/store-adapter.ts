@@ -14,6 +14,7 @@ import { getAgentProvider } from '@archon/providers';
 import { loadConfig as loadMergedConfig } from '../config/config-loader';
 import { createLogger } from '@archon/paths';
 import { freezeWorkOrderSource } from './work-order-source';
+import { withRunCancelAbort } from './run-session-abort';
 
 // Compile-time assertion: MergedConfig must remain a structural subtype of WorkflowConfig.
 // If MergedConfig drifts from WorkflowConfig, this line becomes a type error.
@@ -108,7 +109,8 @@ export function createWorkflowStore(): IWorkflowStore {
 export function createWorkflowDeps(): WorkflowDeps {
   return {
     store: createWorkflowStore(),
-    getAgentProvider,
+    // bdc-xo#7161: a run cancel aborts this provider's in-flight sessions.
+    getAgentProvider: (provider: string) => withRunCancelAbort(getAgentProvider(provider)),
     loadConfig: loadMergedConfig,
     freezeWorkOrderSource,
   };

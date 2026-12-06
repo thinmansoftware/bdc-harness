@@ -4,6 +4,8 @@ export {
   CursorAgentProvider,
   buildCursorAgentArgv,
   DEFAULT_CURSOR_AGENT_MODEL,
+  defaultCursorAgentSpawn,
+  killCursorAgentTree,
   type CursorAgentChild,
   type CursorAgentSpawn,
 } from './provider';
