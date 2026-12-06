@@ -20,8 +20,11 @@
  *   it: the run id is bound by its cascade record chain (attempt runIds,
  *   following resumeCascadeId) or by remote_agent_run_authorities.wo_id, or the
  *   run's user_message or metadata names the WO id or a cascade id. The
- *   evidence is read per row just before the write. Any evidence read failure
- *   refuses the row (fail closed).
+ *   evidence is read per row just before the write. A row is also refused
+ *   while its Taskmaster fire admission (tm_fire_admissions, by journal id or
+ *   cascade id) is 'reserved', or 'unknown' and updated within the last 24
+ *   hours (a launch whose run may not exist yet); admission run ids count as
+ *   bound runs. Any evidence read failure refuses the row (fail closed).
  * - Expiry goes only through transitionPendingFireAction (compare-and-set on
  *   id, pending and the exact proposal_json read). A row that changed since
  *   the read is reported and left alone, never retried.
@@ -31,10 +34,16 @@
  *   A re-run repairs a missing audit row from the row's own operatorExpiry
  *   marker (original actor, reason and time), never from the new invocation.
  * - Run one invocation at a time; concurrent invocations are not serialized.
+ * - --confirm is refused on PostgreSQL (DATABASE_URL set): the shared audit
+ *   insert is only proven, and only race-free, on the SQLite harness database.
+ * - On SQLite the dry run reads through a read-only connection, so it cannot
+ *   create, migrate or change the database file.
  * - Exit 0 when every selected id was expired or already handled; exit 1 when
  *   any id was refused, changed under us, not found, or its audit failed;
- *   exit 2 on usage error or when the SQLite database file does not exist.
+ *   exit 2 on usage error, when the SQLite database file does not exist, or
+ *   on --confirm against PostgreSQL.
  */
+import { Database, type SQLQueryBindings } from 'bun:sqlite';
 import { existsSync } from 'fs';
 import { join } from 'path';
 import { getArchonHome } from '../../packages/paths/src/archon-paths';
@@ -49,6 +58,18 @@ import { readCascadeRecordById } from '../../packages/smart-cauldron/src/frontie
 export const SOURCE = 'expire-stale-fire-custody';
 const LIVE_RUN_STATUSES = ['running', 'pending', 'paused'] as const;
 const MAX_CASCADE_CHAIN = 8;
+/** An 'unknown' admission younger than this may be a launch whose run does not exist yet. */
+const IN_FLIGHT_ADMISSION_MS = 24 * 60 * 60 * 1000;
+
+/** Read-only query surface the evidence reads use. */
+// eslint-disable-next-line @typescript-eslint/no-unnecessary-type-parameters
+export type QueryFn = <T>(sql: string, params?: unknown[]) => Promise<{ rows: readonly T[] }>;
+
+export interface FireAdmission {
+  state: string;
+  updated_at: string;
+  run_ids_json: string;
+}
 
 export interface ExpireOptions {
   ids: string[];
@@ -71,6 +92,8 @@ export interface ExpireDeps {
   listAuthorityRunIds: (woId: string) => Promise<string[]>;
   /** Run ids bound by the cascade record chain; [] when no record exists; throws on bad records. */
   readCascadeRunIds: (cascadeId: string) => Promise<string[]>;
+  /** Taskmaster fire admissions for this journal id or any of its cascade ids. */
+  listFireAdmissions: (journalId: string, cascadeIds: string[]) => Promise<FireAdmission[]>;
   countPendingFire: () => Promise<number>;
   transition: typeof transitionPendingFireAction;
   recordAudit: typeof recordAction;
@@ -96,9 +119,11 @@ export interface ExpireSummary {
   notFound: number;
   auditFailed: number;
   pendingFireBefore: number;
-  pendingFireAfter: number;
+  /** null when the after-count could not be read. */
+  pendingFireAfter: number | null;
   selectedPendingBefore: number;
-  selectedPendingAfter: number;
+  /** null when any selected row could not be read back. */
+  selectedPendingAfter: number | null;
   results: { id: string; result: RowResult; detail: string }[];
   exitCode: number;
 }
@@ -157,31 +182,60 @@ async function defaultReadCascadeRunIds(cascadeId: string): Promise<string[]> {
       throw new Error('cascade_record_chain_invalid');
     visited.add(current);
     const record = await readCascadeRecordById(current);
-    if (record == null) break;
-    if (!Array.isArray(record.attempts)) throw new Error('cascade_record_invalid');
-    for (const attempt of record.attempts) {
-      const runId: unknown = attempt?.runId;
-      if (typeof runId === 'string' && runId.trim()) runIds.push(runId.trim());
+    if (record == null) {
+      // No record for the row's own cascade id is the stale case; a record that an
+      // explicit resume link points to must exist.
+      if (visited.size > 1) throw new Error('cascade_record_resume_missing');
+      break;
     }
-    const resume: unknown = record.frontierApproval?.resumeCascadeId;
-    current = typeof resume === 'string' && resume.trim() ? resume.trim() : null;
+    if (!Array.isArray(record.attempts)) throw new Error('cascade_record_invalid');
+    for (const attempt of record.attempts as unknown[]) {
+      if (!attempt || typeof attempt !== 'object') throw new Error('cascade_attempt_invalid');
+      const runId: unknown = (attempt as { runId?: unknown }).runId;
+      if (runId === null || runId === undefined) continue;
+      if (typeof runId !== 'string' || !runId.trim()) throw new Error('cascade_attempt_invalid');
+      runIds.push(runId.trim());
+    }
+    const resume: unknown = (record as { frontierApproval?: { resumeCascadeId?: unknown } })
+      .frontierApproval?.resumeCascadeId;
+    if (resume === undefined || resume === null) current = null;
+    else if (typeof resume === 'string' && resume.trim()) current = resume.trim();
+    else throw new Error('cascade_resume_link_invalid');
   }
   return runIds;
 }
 
-export function defaultDeps(): ExpireDeps {
+const appQuery: QueryFn = (sql, params) => getDatabase().query(sql, params);
+
+/** A read-only SQLite connection for dry runs: no bootstrap, no migration, no writes. */
+export function readonlySqlite(path: string): { query: QueryFn; close: () => void } {
+  const ro = new Database(path, { readonly: true });
+  const query = async (sql: string, params: unknown[] = []): Promise<{ rows: unknown[] }> => {
+    const stmt = ro.prepare(sql.replace(/\$(\d+)/g, '?$1'));
+    try {
+      return { rows: stmt.all(...(params as SQLQueryBindings[])) };
+    } finally {
+      stmt.finalize();
+    }
+  };
+  return {
+    query: query as QueryFn,
+    close: (): void => {
+      ro.close(true);
+    },
+  };
+}
+
+export function defaultDeps(query: QueryFn = appQuery): ExpireDeps {
   return {
     readRow: async (id): Promise<TmJournalEntry | null> => {
-      const result = await getDatabase().query<TmJournalEntry>(
-        'SELECT * FROM tm_journal WHERE id = $1',
-        [id]
-      );
+      const result = await query<TmJournalEntry>('SELECT * FROM tm_journal WHERE id = $1', [id]);
       const row = result.rows[0];
       // proposal_json stays exactly as read: it is the compare-and-set operand.
       return row ? { ...row, created_at: isoText(row.created_at) } : null;
     },
     listLiveRuns: async (): Promise<LiveRun[]> => {
-      const result = await getDatabase().query<LiveRun>(
+      const result = await query<LiveRun>(
         `SELECT id, status, user_message, CAST(metadata AS TEXT) AS metadata
          FROM remote_agent_workflow_runs WHERE status IN ($1, $2, $3)`,
         [...LIVE_RUN_STATUSES]
@@ -189,15 +243,24 @@ export function defaultDeps(): ExpireDeps {
       return [...result.rows];
     },
     listAuthorityRunIds: async (woId): Promise<string[]> => {
-      const result = await getDatabase().query<{ run_id: string }>(
+      const result = await query<{ run_id: string }>(
         'SELECT run_id FROM remote_agent_run_authorities WHERE wo_id = $1',
         [woId]
       );
       return result.rows.map(r => r.run_id);
     },
     readCascadeRunIds: defaultReadCascadeRunIds,
+    listFireAdmissions: async (journalId, cascadeIds): Promise<FireAdmission[]> => {
+      const rows: FireAdmission[] = [];
+      const select = 'SELECT state, updated_at, run_ids_json FROM tm_fire_admissions WHERE ';
+      rows.push(...(await query<FireAdmission>(select + 'journal_id = $1', [journalId])).rows);
+      for (const cascadeId of cascadeIds) {
+        rows.push(...(await query<FireAdmission>(select + 'cascade_id = $1', [cascadeId])).rows);
+      }
+      return rows.map(r => ({ ...r, updated_at: isoText(r.updated_at) }));
+    },
     countPendingFire: async (): Promise<number> => {
-      const result = await getDatabase().query<{ cnt: number | string }>(
+      const result = await query<{ cnt: number | string }>(
         "SELECT COUNT(*) AS cnt FROM tm_journal WHERE action_type = 'fire_cauldron' AND outcome = 'pending'"
       );
       return Number(result.rows[0]?.cnt ?? 0);
@@ -248,7 +311,7 @@ async function findBlockingRuns(
   woId: string,
   proposalCascadeId: string | null,
   deps: ExpireDeps
-): Promise<LiveRun[]> {
+): Promise<{ runs: LiveRun[]; admission: string | null }> {
   // The loop treats the journal idempotency key as the cascade id.
   const cascadeIds = [
     ...new Set([proposalCascadeId, row.idempotency_key].filter((v): v is string => !!v)),
@@ -257,12 +320,29 @@ async function findBlockingRuns(
   for (const cascadeId of cascadeIds) {
     for (const runId of await deps.readCascadeRunIds(cascadeId)) bound.add(runId);
   }
+  let admission: string | null = null;
+  const nowMs = Date.parse(deps.now());
+  for (const fire of await deps.listFireAdmissions(row.id, cascadeIds)) {
+    const runIds: unknown = JSON.parse(fire.run_ids_json);
+    if (!Array.isArray(runIds) || runIds.some(r => typeof r !== 'string'))
+      throw new Error('fire_admission_run_ids_invalid');
+    for (const runId of runIds as string[]) bound.add(runId);
+    const updatedMs = Date.parse(fire.updated_at);
+    if (!Number.isFinite(updatedMs) || !Number.isFinite(nowMs))
+      throw new Error('fire_admission_time_invalid');
+    if (
+      fire.state === 'reserved' ||
+      (fire.state === 'unknown' && nowMs - updatedMs < IN_FLIGHT_ADMISSION_MS)
+    )
+      admission = `fire admission ${fire.state} updated_at=${fire.updated_at}`;
+  }
   const needles = [woId, ...cascadeIds].map(k => k.toLowerCase());
-  return (await deps.listLiveRuns()).filter(run => {
+  const runs = (await deps.listLiveRuns()).filter(run => {
     if (bound.has(run.id)) return true;
     const hay = `${run.user_message ?? ''}\n${run.metadata ?? ''}`.toLowerCase();
     return needles.some(n => hay.includes(n));
   });
+  return { runs, admission };
 }
 
 function auditKey(id: string): string {
@@ -330,7 +410,10 @@ export async function expireStaleFireCustody(
         // Re-run after a prior expiry: ensure its audit row exists (idempotent key), attributed
         // to the original expiry recorded in the marker, never to this invocation.
         if (typeof marker.actor !== 'string' || typeof marker.expiredAt !== 'string') {
-          record('skipped', 'already expired by this script; marker unreadable, no audit written');
+          record(
+            'audit_failed',
+            'already expired by this script; marker unreadable, no audit written'
+          );
           continue;
         }
         const original = {
@@ -357,10 +440,20 @@ export async function expireStaleFireCustody(
       continue;
     }
     let blockers: LiveRun[];
+    let admission: string | null;
     try {
-      blockers = await findBlockingRuns(row, proposal.woId, proposal.cascadeId, deps);
+      ({ runs: blockers, admission } = await findBlockingRuns(
+        row,
+        proposal.woId,
+        proposal.cascadeId,
+        deps
+      ));
     } catch (error) {
       record('refused', `cannot read run evidence (${errorText(error)}); fail closed`);
+      continue;
+    }
+    if (admission !== null) {
+      record('refused', `${admission} for ${proposal.woId}; a launch may be in flight`);
       continue;
     }
     if (blockers.length > 0) {
@@ -404,9 +497,19 @@ export async function expireStaleFireCustody(
     record('expired', `expired through transitionPendingFireAction; audit ${auditKey(id)}`);
   }
 
+  readErrors.clear();
   const after = await readAll();
-  const pendingFireAfter = await deps.countPendingFire();
-  const selectedPendingAfter = [...after.values()].filter(isPendingFire).length;
+  const readbackFailed = readErrors.size > 0;
+  let pendingFireAfter: number | null = null;
+  try {
+    pendingFireAfter = await deps.countPendingFire();
+  } catch (error) {
+    deps.print(`  after-count read failed (${errorText(error)})`);
+  }
+  const selectedPendingAfter = readbackFailed
+    ? null
+    : [...after.values()].filter(isPendingFire).length;
+  if (readbackFailed) deps.print(`  readback failed for: ${[...readErrors.keys()].join(', ')}`);
   const count = (result: RowResult): number => results.filter(r => r.result === result).length;
   const summary: ExpireSummary = {
     selected: options.ids.length,
@@ -422,16 +525,20 @@ export async function expireStaleFireCustody(
     selectedPendingAfter,
     results,
     exitCode:
-      count('refused') + count('changed') + count('not_found') + count('audit_failed') > 0 ? 1 : 0,
+      count('refused') + count('changed') + count('not_found') + count('audit_failed') > 0 ||
+      selectedPendingAfter === null ||
+      pendingFireAfter === null
+        ? 1
+        : 0,
   };
   deps.print(
-    `selected pending fire_cauldron: before=${selectedPendingBefore} after=${selectedPendingAfter}`
+    `selected pending fire_cauldron: before=${selectedPendingBefore} after=${selectedPendingAfter ?? 'unknown'}`
   );
   deps.print(
     `EXPIRE_CUSTODY mode=${mode} selected=${summary.selected} expired=${summary.expired} ` +
       `would_expire=${count('would_expire')} refused=${summary.refused} skipped=${summary.skipped} ` +
       `changed=${summary.changed} not_found=${summary.notFound} audit_failed=${summary.auditFailed} ` +
-      `pending_fire_before=${pendingFireBefore} pending_fire_after=${pendingFireAfter}`
+      `pending_fire_before=${pendingFireBefore} pending_fire_after=${pendingFireAfter ?? 'unknown'}`
   );
   return summary;
 }
@@ -467,16 +574,28 @@ async function main(): Promise<number> {
     console.error(usage());
     return 2;
   }
-  if (!process.env.DATABASE_URL) {
-    // Opening a missing SQLite file would create and migrate a fresh, empty database.
-    const dbPath = join(getArchonHome(), 'archon.db');
-    if (!existsSync(dbPath)) {
-      console.error(`expire-stale-fire-custody: no database at ${dbPath}; check ARCHON_HOME`);
+  if (process.env.DATABASE_URL) {
+    if (parsed.options.confirm) {
+      console.error(
+        'expire-stale-fire-custody: --confirm is supported only on the SQLite harness database'
+      );
       return 2;
     }
+    return (await expireStaleFireCustody(parsed.options)).exitCode;
   }
-  const summary = await expireStaleFireCustody(parsed.options);
-  return summary.exitCode;
+  // Opening a missing SQLite file would create and migrate a fresh, empty database.
+  const dbPath = join(getArchonHome(), 'archon.db');
+  if (!existsSync(dbPath)) {
+    console.error(`expire-stale-fire-custody: no database at ${dbPath}; check ARCHON_HOME`);
+    return 2;
+  }
+  if (parsed.options.confirm) return (await expireStaleFireCustody(parsed.options)).exitCode;
+  const ro = readonlySqlite(dbPath);
+  try {
+    return (await expireStaleFireCustody(parsed.options, defaultDeps(ro.query))).exitCode;
+  } finally {
+    ro.close();
+  }
 }
 
 if (import.meta.main) {

@@ -3,6 +3,8 @@ import { createHash } from 'crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { Database } from 'bun:sqlite';
+import { readFileSync } from 'fs';
 import { SqliteAdapter } from '../../packages/core/src/db/adapters/sqlite';
 
 // Hermetic: every test gets its own sqlite file; production is never contacted.
@@ -94,6 +96,50 @@ async function seedAuthority(target: SqliteAdapter, runId: string, woId: string)
   );
 }
 
+async function seedAdmission(
+  target: SqliteAdapter,
+  a: { journalId: string; cascadeId: string; state: string; updatedAt: string; runIds?: string[] }
+): Promise<void> {
+  await target.query(
+    `INSERT INTO tm_fire_admissions (action_key, journal_id, source_thread_ref, owner_token, cascade_id,
+       utc_day, state, reserved_at, admitted_at, updated_at, run_ids_json)
+     VALUES ($1, $2, 'thinmansoftware/bdc-xo#4021', 'owner', $3, $4, $5, $6, $7, $6, $8)`,
+    [
+      `action-${a.journalId}`,
+      a.journalId,
+      a.cascadeId,
+      a.updatedAt.slice(0, 10),
+      a.state,
+      a.updatedAt,
+      a.state === 'admitted' ? a.updatedAt : null,
+      JSON.stringify(a.runIds ?? []),
+    ]
+  );
+}
+
+/** A minimal raw sqlite file (not bootstrapped): any adapter bootstrap or write changes its bytes. */
+function writeMinimalFixture(path: string): void {
+  const raw = new Database(path);
+  raw.run(`CREATE TABLE tm_journal (id TEXT PRIMARY KEY, created_at TEXT, thread_ref TEXT,
+    action_type TEXT, proposal_json TEXT, idempotency_key TEXT, outcome TEXT)`);
+  raw.run(`CREATE TABLE remote_agent_workflow_runs (id TEXT PRIMARY KEY, status TEXT,
+    user_message TEXT, metadata TEXT)`);
+  raw.run('CREATE TABLE remote_agent_run_authorities (run_id TEXT PRIMARY KEY, wo_id TEXT)');
+  raw.run(`CREATE TABLE tm_fire_admissions (journal_id TEXT, cascade_id TEXT, state TEXT,
+    updated_at TEXT, run_ids_json TEXT)`);
+  const insert = raw.prepare(
+    `INSERT INTO tm_journal VALUES ('row-cli', '2026-11-23T07:38:40.624Z',
+     'thinmansoftware/bdc-xo#4021', 'fire_cauldron', ?, 'key-row-cli', 'pending')`
+  );
+  insert.run(fireProposal('WO-HARNESS-STALE-01'));
+  insert.finalize();
+  raw.close();
+}
+
+function fileHash(path: string): string {
+  return createHash('sha256').update(readFileSync(path)).digest('hex');
+}
+
 async function journal(id: string): Promise<JournalRow> {
   const result = await db.query<JournalRow>('SELECT * FROM tm_journal WHERE id = $1', [id]);
   const row = result.rows[0];
@@ -173,12 +219,12 @@ describe('expire-stale-fire-custody', () => {
     expect(text).toContain('pending_fire_before=1 pending_fire_after=1');
   });
 
-  test('(a) CLI dry run on a real sqlite file mutates nothing', async () => {
+  test('(a) CLI dry run reads read-only: the sqlite file is byte-identical after', () => {
     const home = mkdtempSync(join(tmpdir(), 'expire-custody-home-'));
     try {
-      const fileDb = new SqliteAdapter(join(home, 'archon.db'));
-      await seedJournal(fileDb, { id: 'row-cli' });
-      await fileDb.close();
+      const dbFile = join(home, 'archon.db');
+      writeMinimalFixture(dbFile);
+      const before = fileHash(dbFile);
       const env = { ...process.env, ARCHON_HOME: home } as Record<string, string>;
       delete env.DATABASE_URL;
       const proc = Bun.spawnSync(['bun', '--no-env-file', SCRIPT, '--ids', 'row-cli'], {
@@ -186,17 +232,14 @@ describe('expire-stale-fire-custody', () => {
         cwd: home,
       });
       const out = proc.stdout.toString();
+      expect(proc.stderr.toString()).not.toContain('failed');
       expect(proc.exitCode).toBe(0);
       expect(out).toContain('row-cli -> would_expire');
       expect(out).toContain('EXPIRE_CUSTODY mode=DRY-RUN selected=1 expired=0');
-      const check = new SqliteAdapter(join(home, 'archon.db'));
-      const row = await check.query<JournalRow>('SELECT outcome FROM tm_journal WHERE id = $1', [
-        'row-cli',
-      ]);
-      await check.close();
-      expect(row.rows[0]?.outcome).toBe('pending');
+      expect(fileHash(dbFile)).toBe(before);
+      expect(existsSync(dbFile + '-wal')).toBe(false);
     } finally {
-      rmSync(home, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 
@@ -216,7 +259,7 @@ describe('expire-stale-fire-custody', () => {
       expect(proc.exitCode).toBe(2);
       expect(proc.stderr.toString()).toContain('usage:');
     } finally {
-      rmSync(home, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 
@@ -326,7 +369,79 @@ describe('expire-stale-fire-custody', () => {
       expect(await read('cascade-missing')).toEqual([]);
     } finally {
       process.chdir(cwd);
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  });
+
+  test('(c) a reserved fire admission refuses (launch in flight, no run yet)', async () => {
+    await seedJournal(db, { id: 'row-adm1' });
+    await seedAdmission(db, {
+      journalId: 'row-adm1',
+      cascadeId: 'cascade-WO-HARNESS-STALE-01',
+      state: 'reserved',
+      updatedAt: '2026-11-23T07:38:41.000Z',
+    });
+    const summary = await expireStaleFireCustody(opts(['row-adm1'], true), deps());
+    expect(summary.refused).toBe(1);
+    expect(summary.results[0]?.detail).toContain('fire admission reserved');
+    expect((await journal('row-adm1')).outcome).toBe('pending');
+  });
+
+  test('(c) a recent unknown admission refuses; a weeks-old unknown admission does not', async () => {
+    await seedJournal(db, { id: 'row-adm2' });
+    await seedAdmission(db, {
+      journalId: 'row-adm2',
+      cascadeId: 'cascade-WO-HARNESS-STALE-01',
+      state: 'unknown',
+      updatedAt: '2026-12-06T12:00:00.000Z',
+    });
+    const recent = await expireStaleFireCustody(opts(['row-adm2'], true), deps());
+    expect(recent.refused).toBe(1);
+    await db.query('UPDATE tm_fire_admissions SET updated_at = $1 WHERE journal_id = $2', [
+      '2026-11-23T07:38:41.000Z',
+      'row-adm2',
+    ]);
+    const stale = await expireStaleFireCustody(opts(['row-adm2'], true), deps());
+    expect(stale.expired).toBe(1);
+  });
+
+  test('(c) a live run bound only by an admission run id refuses', async () => {
+    await seedJournal(db, { id: 'row-adm3' });
+    await seedRun(db, { id: 'run-adm', status: 'running' });
+    await seedAdmission(db, {
+      journalId: 'row-adm3',
+      cascadeId: 'other-cascade',
+      state: 'admitted',
+      updatedAt: '2026-11-23T07:38:41.000Z',
+      runIds: ['run-adm'],
+    });
+    const summary = await expireStaleFireCustody(opts(['row-adm3'], true), deps());
+    expect(summary.refused).toBe(1);
+    expect(summary.results[0]?.detail).toContain('run-adm status=running');
+  });
+
+  test('(c) the default cascade reader rejects malformed or broken chains', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'expire-custody-cascade-'));
+    const writeRecord = (cascadeId: string, record: unknown): void => {
+      const digest = createHash('sha256').update(cascadeId).digest('hex').slice(0, 24);
+      const recordDir = join(dir, 'cascade-runs', `dispatch-${digest}`);
+      mkdirSync(recordDir, { recursive: true });
+      writeFileSync(join(recordDir, 'cascade-record.json'), JSON.stringify(record));
+    };
+    writeRecord('bad-resume', { attempts: [], frontierApproval: { resumeCascadeId: 42 } });
+    writeRecord('dangling', { attempts: [], frontierApproval: { resumeCascadeId: 'gone' } });
+    writeRecord('bad-attempt', { attempts: [{ runId: 7 }] });
+    const cwd = process.cwd();
+    try {
+      process.chdir(dir);
+      const read = defaultDeps().readCascadeRunIds;
+      expect(read('bad-resume')).rejects.toThrow('cascade_resume_link_invalid');
+      expect(read('dangling')).rejects.toThrow('cascade_record_resume_missing');
+      expect(read('bad-attempt')).rejects.toThrow('cascade_attempt_invalid');
+      await Promise.allSettled([read('bad-resume'), read('dangling'), read('bad-attempt')]);
+    } finally {
+      process.chdir(cwd);
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 
@@ -492,7 +607,61 @@ describe('expire-stale-fire-custody', () => {
       expect(proc.stderr.toString()).toContain('no database at');
       expect(existsSync(join(home, 'archon.db'))).toBe(false);
     } finally {
-      rmSync(home, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  });
+
+  test('(g) an expired row with an unreadable marker reports audit_failed, exit 1', async () => {
+    const proposal = JSON.parse(fireProposal('WO-HARNESS-STALE-01')) as Record<string, unknown>;
+    proposal.operatorExpiry = { source: SOURCE };
+    await seedJournal(db, {
+      id: 'row-m',
+      outcome: 'expired',
+      proposal_json: JSON.stringify(proposal),
+    });
+    const summary = await expireStaleFireCustody(opts(['row-m'], true), deps());
+    expect(summary.auditFailed).toBe(1);
+    expect(summary.exitCode).toBe(1);
+    expect((await auditRows('row-m')).length).toBe(0);
+  });
+
+  test('(a) a failed readback reports the after-count as unknown and exits 1', async () => {
+    await seedJournal(db, { id: 'row-rb' });
+    const realRead = defaultDeps().readRow;
+    let calls = 0;
+    const lines: string[] = [];
+    const summary = await expireStaleFireCustody(
+      opts(['row-rb']),
+      deps({
+        readRow: async id => {
+          calls++;
+          if (calls > 1) throw new Error('database is locked');
+          return realRead(id);
+        },
+        print: l => lines.push(l),
+      })
+    );
+    expect(summary.selectedPendingAfter).toBeNull();
+    expect(summary.exitCode).toBe(1);
+    expect(lines.join('\n')).toContain('after=unknown');
+  });
+
+  test('(b) CLI refuses --confirm on PostgreSQL before touching any database', () => {
+    const home = mkdtempSync(join(tmpdir(), 'expire-custody-home-'));
+    try {
+      const env = {
+        ...process.env,
+        ARCHON_HOME: home,
+        DATABASE_URL: 'postgresql://placeholder.invalid:1/none',
+      } as Record<string, string>;
+      const proc = Bun.spawnSync(
+        ['bun', '--no-env-file', SCRIPT, '--ids', 'x', '--confirm', '--reason', 'r'],
+        { env, cwd: home }
+      );
+      expect(proc.exitCode).toBe(2);
+      expect(proc.stderr.toString()).toContain('only on the SQLite harness database');
+    } finally {
+      rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 
