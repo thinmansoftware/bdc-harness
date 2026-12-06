@@ -72,7 +72,6 @@ registerBuiltinProviders();
 import { executeWorkflow, resolveExecutorLane, LaneAvailabilityRefusedError } from './executor';
 import { markEngineDarkIfZeroUsage, resetEngineAvailabilityForTests } from './engine-availability';
 import { clearRunLeaseLossesForTests, recordRunLeaseLoss } from './run-lease';
-import { RunCancelledError, markRunCancelled } from './run-cancel';
 import {
   resetSeatUsageCacheForTests,
   setSeatUsageReaderForTests,
@@ -2772,76 +2771,5 @@ task_classes:
     // back down to Tier 4 -- no throw, just a different resolved lane.
     const lane = await resolveExecutorLane({ taskClass: 'spec-authoring', ...ROUTER_OPTS });
     expect(lane).toBe('bdc-feature-development');
-  });
-});
-
-describe('bdc-xo#7161: executeWorkflow binds DAG providers to the run', () => {
-  beforeEach(() => {
-    mockExecuteDagWorkflow.mockClear();
-    mockExecuteDagWorkflow.mockImplementation(async (): Promise<string | undefined> => undefined);
-  });
-
-  it('a cancel of this run aborts a live session and refuses the next one', async () => {
-    let sendQueryCalls = 0;
-    const provider = {
-      getType: (): string => 'blocking',
-      getCapabilities: (): Record<string, never> => ({}),
-      async *sendQuery(
-        _prompt: string,
-        _cwd: string,
-        _resume?: string,
-        options?: { abortSignal?: AbortSignal }
-      ): AsyncGenerator<{ type: string; content: string }> {
-        sendQueryCalls += 1;
-        yield { type: 'assistant', content: 'started' };
-        await new Promise<void>((_resolve, reject) => {
-          options?.abortSignal?.addEventListener('abort', () => reject(new Error('aborted')), {
-            once: true,
-          });
-        });
-      },
-    };
-    const deps = {
-      ...makeDeps(makeStore()),
-      getAgentProvider: mock(() => provider),
-    } as unknown as WorkflowDeps;
-
-    await executeWorkflow(
-      deps,
-      makePlatform(),
-      'conv-1',
-      '/tmp',
-      makeWorkflow(),
-      'test message',
-      'db-conv-1'
-    );
-
-    expect(mockExecuteDagWorkflow).toHaveBeenCalledTimes(1);
-    const call = mockExecuteDagWorkflow.mock.calls[0] as unknown as [WorkflowDeps, ...unknown[]];
-    const dagDeps = call[0];
-    const run = call[5] as WorkflowRun;
-    expect(dagDeps).not.toBe(deps);
-    expect(dagDeps.store).toBe(deps.store);
-
-    // The fire-time provider probe may already have called the provider once.
-    const baseline = sendQueryCalls;
-    const bound = dagDeps.getAgentProvider('codex');
-    const live = bound.sendQuery('p', '/tmp', undefined, {});
-    await live.next();
-    const settled = live.next().then(
-      () => 'completed',
-      (error: unknown) => error
-    );
-    expect(markRunCancelled(run.id)).toBe(1);
-    expect(await settled).toBeInstanceOf(Error);
-
-    let late: unknown = null;
-    try {
-      await bound.sendQuery('p', '/tmp', undefined, {}).next();
-    } catch (error) {
-      late = error;
-    }
-    expect(late).toBeInstanceOf(RunCancelledError);
-    expect(sendQueryCalls - baseline).toBe(1);
   });
 });

@@ -39,7 +39,6 @@ import {
   withSyncedManagedSource,
 } from '@archon/core';
 import { createWorkflowDeps } from '@archon/core/workflows';
-import { markRunCancelled, stopCancelledRun } from '@archon/workflows/run-cancel';
 import { getDatabase } from '@archon/core/db/connection';
 import { currentWoRunAdmission, withWoRunAdmission } from '@archon/core/db/wo-run-admissions';
 import { execFile } from 'node:child_process';
@@ -3025,33 +3024,11 @@ function conductorLockOutDir(): string {
 }
 
 /**
- * bdc-xo#7161: every server cancel path calls this right after the status flips
- * to cancelled. It aborts the run's live provider sessions (bound by run id)
- * and ends the run's process tree in the background. Never throws.
- */
-/**
  * The WO id the executor will freeze for this run message (same pattern as
  * core work-order-source readWoId), used by the Cauldron-for-code gate.
  */
 function readDispatchWoId(message: string): string | null {
   return /\bWO-[A-Z0-9-]+\b/.exec(message)?.[0] ?? null;
-}
-
-export function stopCancelledRunNow(
-  run: { id: string; working_path: string | null; started_at: Date | string } | null | undefined
-): void {
-  if (!run) return;
-  try {
-    const stopped = stopCancelledRun(createWorkflowDeps().store, run);
-    if (stopped.abortedSessions > 0) {
-      getLog().info(
-        { runId: run.id, abortedSessions: stopped.abortedSessions },
-        'workflow_run.cancel_aborted_live_sessions'
-      );
-    }
-  } catch (error) {
-    getLog().warn({ err: error as Error, runId: run.id }, 'workflow_run.cancel_stop_failed');
-  }
 }
 
 /**
@@ -3081,9 +3058,6 @@ export async function cancelWorkflowRunAsActor(
     ? opts.reason
     : 'API cancellation requested; caller did not supply a reason';
   await workflowDb.cancelWorkflowRun(runId);
-  // bdc-xo#7161: stop the run's in-flight work now, so a node that does not
-  // poll status mid-stream (a loop node) cannot finish and push after the cancel.
-  stopCancelledRunNow(run);
   // A5.10 (WO-HARNESS-T3-COMMAND-CONSUMER-01): the run_cancelled event is durable
   // before cancel returns ok, so the consumer's recovery can prove the cancel.
   await workflowEventDb.createWorkflowEvent({
@@ -7309,18 +7283,7 @@ export function registerApiRoutes(
   registerOpenApiRoute(cancelStaleWorkflowRunsRoute, async c => {
     try {
       const result = await workflowDb.cancelStaleWorkflowRuns(30);
-      // bdc-xo#7161: abort every cancelled run's live sessions first, before
-      // any per-run lookup can be slow or fail.
-      for (const runId of result.ids) markRunCancelled(runId);
       for (const runId of result.ids) {
-        // bdc-xo#7161: a stale-cancelled run stops its in-flight work too.
-        let staleRun: Awaited<ReturnType<typeof workflowDb.getWorkflowRun>> | null = null;
-        try {
-          staleRun = await workflowDb.getWorkflowRun(runId);
-        } catch {
-          staleRun = null;
-        }
-        stopCancelledRunNow(staleRun);
         void workflowEventDb.createWorkflowEvent({
           workflow_run_id: runId,
           event_type: 'run_cancelled',

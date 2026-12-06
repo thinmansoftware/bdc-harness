@@ -1,11 +1,11 @@
-# Cauldron-for-code switch and cancel-stops-push
+# Cauldron-for-code switch
 
 Source: bdc-xo#7161. John, 2026-12-06 02:24 ET: "Then don't use cauldron for the
 code". On 2026-12-06 Taskmaster's pending-fire custody still fired
 WO-DESK-DATASET-FOUNDATION-01 into Cauldron three times (runs c741b2c3,
 0a98ae37, f62c611f), and a cancelled run's agent pushed a branch after the
-cancel. This page covers the switch that stops the first and the cancel change
-that stops the second.
+cancel. This page covers the switch that stops the first. The second (cancel
+then push) is NOT fixed here; see the last section.
 
 ## The switch: `CAULDRON_FOR_CODE`
 
@@ -113,48 +113,29 @@ Turn OFF: remove the line (or set any other value) and recreate the same way.
 Recreating archon-app-1 is the XO's harness-container authority (global
 CLAUDE.md section 2, rule 1); it is not a deploy of new code.
 
-## Cancel stops in-flight nodes
+## NOT fixed here: a cancelled run can still push
 
-Before: `POST /api/workflows/runs/:id/cancel` only flipped the run status. A loop
-node (the `implement` node of every `bdc-feature-development*` lane) checks the
-status only between iterations, so an iteration in flight ran to its end and
-its agent ran the implement prompt's own `git push`. Run c741b2c3 was cancelled
-at 14:46:30Z and pushed `archon/task-web-worker-1796565698531-hrwa0w` at
-14:55:41Z.
+Run c741b2c3 was cancelled at 14:46:30Z and its agent still pushed
+`archon/task-web-worker-1796565698531-hrwa0w` at 14:55:41Z. A cancel only flips
+the run status; a loop node (the `implement` node of every
+`bdc-feature-development*` lane) checks the status only between iterations, so
+an iteration in flight runs to its end, including the agent's own `git push`.
 
-Now (`packages/workflows/src/run-cancel.ts`):
+This gap is NOT fixed by this change. It cannot fire while Cauldron is off for
+code (this switch, the default) and Taskmaster is paused. It MUST be fixed
+before `CAULDRON_FOR_CODE` is ever set to `on`. The XO owns the follow-up
+ticket. Work in progress for it is preserved on the branch
+`harness/cancel-aborts-sessions-wip` (no PR); part of the fix needs the frozen
+`dag-executor.ts`.
 
-- The executor hands the DAG a provider bound to the run id. Every session it
-  starts registers an abort handle under that run id (never by path, so a
-  cancel cannot touch another run sharing the checkout).
-- A session that would start after the cancel (a loop iteration that passed
-  its status check just before the cancel) is refused before the provider is
-  called: the in-memory cancel mark is checked, then the run's stored status,
-  which also covers a cancel made from another process.
-- Every server cancel path (`POST /api/workflows/runs/:id/cancel`,
-  `POST /api/workflows/runs/cancel-stale`, `/workflow cancel`) calls
-  `stopCancelledRun` right after the status flips (cancel-stale first aborts
-  the live sessions of every cancelled id, then looks each run up for the
-  teardown): it aborts the run's live
-  sessions at once (logged as `workflow_run.cancel_aborted_live_sessions`) and
-  ends the run's process tree with the existing identity-verified teardown
-  (`endRunProcessTree`), which also reaches bash and script node subprocesses.
-- The cursor provider runs `cursor-agent` in its own process group (POSIX) and
-  on abort kills the whole group with SIGKILL, so a shell or `git push` the
-  agent started dies with it (Windows: `taskkill /T /F`).
+Other limits of the switch itself:
 
-Not covered:
-
-- The process-tree teardown runs on Linux only, and skips a working path that
-  another active run shares (it never signals across runs). The sharing check
-  is the existing exact-path lookup (`getActiveWorkflowRunByPath`), which the
-  terminal-write teardown already uses; it does not see another run whose
-  working path is nested inside this one.
+- An issue-only run (no WO id in the message) passes the run route and is
+  refused at the dispatch point, before any worker conversation, worktree or
+  run row. On the executor's own freeze path the run row already exists and
+  ends failed with `cauldron_for_code_off`.
 - Resuming a stored run (it keeps its stored authority and does not freeze
-  again) is checked only where the early doors are: overseer recovery and
-  frontier approval.
-- A bash node (for example `checkpoint-push`) that the DAG STARTS after the
-  cancel is not stopped by this change: whether to start the next node is
-  decided in the frozen `dag-executor.ts`. A status check at the push point
-  itself would also need `dag-executor.ts` or the frozen lane YAMLs.
-- The reject of a paused approval gate still flips status only.
+  again) is checked only at overseer recovery and frontier approval.
+- The early-door spec read fetches only `docs/work-orders/<WO-ID>.md` on main.
+  A non-code WO whose pinned spec lives at `docs/superpowers/specs/` is refused
+  as unverifiable while the switch is off. This can only over-refuse.

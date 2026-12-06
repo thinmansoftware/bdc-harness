@@ -20,14 +20,12 @@ import { getArchonWorkspacesPath } from '@archon/paths';
 import { loadConfig } from '../config/config-loader';
 import { discoverWorkflowsWithConfig } from '@archon/workflows/workflow-discovery';
 import { resolveWorkflowName } from '@archon/workflows/router';
-import { stopCancelledRun } from '@archon/workflows/run-cancel';
 import type {
   WorkflowWithSource,
   WorkflowLoadError,
   WorkflowDefinition,
 } from '@archon/workflows/schemas/workflow';
 import * as workflowDb from '../db/workflows';
-import { createWorkflowStore } from '../workflows/store-adapter';
 import {
   approveWorkflow,
   rejectWorkflow,
@@ -635,15 +633,6 @@ async function handleWorkflowCommand(
         }
 
         await workflowDb.cancelWorkflowRun(activeWorkflow.id);
-        // bdc-xo#7161: abort the run's live sessions and end its process tree.
-        try {
-          stopCancelledRun(createWorkflowStore(), activeWorkflow);
-        } catch (error) {
-          getLog().warn(
-            { err: error as Error, runId: activeWorkflow.id },
-            'cmd.workflow_cancel_stop_failed'
-          );
-        }
         return {
           success: true,
           message: `Cancelled workflow: \`${activeWorkflow.workflow_name}\``,
