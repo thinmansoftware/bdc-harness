@@ -8,12 +8,80 @@
  * clears it itself.
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
-import { CauldronForCodeOffError, assertFrozenSpecAllowedForCode } from './cauldron-for-code';
+import {
+  CauldronForCodeOffError,
+  MALFORMED_WO_CLASS,
+  assertFrozenSpecAllowedForCode,
+  parseSpecWoClasses,
+} from './cauldron-for-code';
 import { createWorkflowDeps } from './store-adapter';
 
 const frozen = (specText: string): { woId: string; specBytes: Buffer } => ({
   woId: 'WO-ABC-X',
   specBytes: Buffer.from(specText, 'utf8'),
+});
+
+// Linear parsing (CodeQL js/polynomial-redos): spec text is uncontrolled, so
+// the declaration and the class value are read by index scans. These are the
+// accepted and rejected forms of the replaced patterns, checked line by line.
+describe('parseSpecWoClasses forms (linear scan, same forms as before)', () => {
+  const M = MALFORMED_WO_CLASS;
+  const cases: [string, string[]][] = [
+    ['WO Class: CODE', ['code']],
+    ['**WO Class:** DOCUMENTATION-ONLY', ['documentation-only']],
+    ['- WO Class: audit', ['audit']],
+    ['> **WO Class**: OPERATOR_EXECUTION', ['operator-execution']],
+    ['\t* `WO Class`: `DOCTRINE`', ['doctrine']],
+    ['wo class: Code', ['code']],
+    ['WO CLASS:\tINFRA', ['infra']],
+    ['WO Class: DOCUMENTATION-ONLY (read-only audit)', ['documentation-only']],
+    ['WO Class: DOCUMENTATION-ONLY\t(note)', ['documentation-only']],
+    ['WO Class: Documentation only', ['documentation-only']],
+    ['WO Class: DOCUMENTATION-ONLY / CODE', [M]],
+    ['WO Class:', [M]],
+    ['WO Class: C', [M]],
+    ['WO Class: CODE (a) (b)', [M]],
+    ['WO Class: CODE (a', [M]],
+    ['WO Class: CODE_ (note)', [M]],
+    ['WO Class: CODE extra!', [M]],
+    ['WO Class: 1CODE', [M]],
+    ['WO Class: CODE\rX', []],
+    ['WO Class* *: CODE', []],
+    ['WO  Class: CODE', []],
+    ['WOClass: CODE', []],
+    ['x WO Class: CODE', []],
+    ['WO Class CODE', []],
+    ['WO Class:\u00a0CODE\u00a0', ['code']],
+  ];
+  for (const [line, expected] of cases) {
+    test(`${JSON.stringify(line)} -> ${JSON.stringify(expected)}`, () => {
+      expect(parseSpecWoClasses(line)).toEqual(expected);
+    });
+  }
+});
+
+describe('parseSpecWoClasses on long runs of tabs and underscores', () => {
+  const RUN = 50_000;
+  const tabs = '\t'.repeat(RUN);
+  const mixed = '\t_'.repeat(RUN / 2);
+  test('every long-run line classifies correctly and the whole spec parses fast', () => {
+    const spec = [
+      `${mixed}WO Class: AUDIT`, // long declaration prefix
+      `wo class:${tabs}`, // the CodeQL witness: no value after many tabs
+      `WO Class:${tabs}${'_'.repeat(RUN)} CODE${'_'.repeat(RUN)}`, // long decoration around a value
+      `WO Class${tabs}x`, // a long run that is not a declaration
+      `WO Class: DOCTRINE (${mixed})`, // a long note
+    ].join('\n');
+    const started = performance.now();
+    const classes = parseSpecWoClasses(spec);
+    // Many tabs then a lone CR (not a CRLF line end) is not a declaration. The
+    // replaced pattern took about 2.6 s on this line; the scan takes about 1 ms.
+    const crClasses = parseSpecWoClasses(`wo class:${tabs}\r`);
+    const elapsed = performance.now() - started; // both parses
+    expect(classes).toEqual(['audit', MALFORMED_WO_CLASS, 'code', 'doctrine']);
+    expect(crClasses).toEqual([]);
+    expect(elapsed).toBeLessThan(1000);
+  });
 });
 
 describe('assertFrozenSpecAllowedForCode', () => {

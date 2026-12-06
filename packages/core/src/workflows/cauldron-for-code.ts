@@ -53,8 +53,89 @@ function normalizeClass(value: string): string {
 /** Class recorded for a `WO Class:` line whose value is not one plain class. */
 export const MALFORMED_WO_CLASS = 'malformed';
 
-const DECLARATION_RE = /^[ \t>*_`-]*WO Class[*_`]*[ \t]*:[ \t]*(.*)$/i;
-const CLASS_VALUE_RE = /^([A-Za-z][A-Za-z_ -]*[A-Za-z])(?:[ \t]*\([^()]*\))?$/;
+// Spec text is uncontrolled input, so the declaration and the class value are
+// read with linear scans, never a backtracking regular expression
+// (CodeQL js/polynomial-redos). Accepted and rejected forms are exactly those
+// of the patterns these scans replaced:
+//   declaration: /^[ \t>*_`-]*WO Class[*_`]*[ \t]*:[ \t]*(.*)$/i
+//   value trim:  /^[*_`\s]+|[*_`\s]+$/g
+//   class value: /^([A-Za-z][A-Za-z_ -]*[A-Za-z])(?:[ \t]*\([^()]*\))?$/
+const DECLARATION_PREFIX_CHARS = ' \t>*_`-';
+const DECLARATION_TOKEN = 'wo class';
+const TOKEN_SUFFIX_CHARS = '*_`';
+const SINGLE_WHITESPACE_RE = /^\s$/;
+
+function isBlank(ch: string): boolean {
+  return ch === ' ' || ch === '\t';
+}
+
+function isAsciiLetter(ch: string): boolean {
+  return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+}
+
+function asciiLower(value: string): string {
+  let out = '';
+  for (const ch of value) out += ch >= 'A' && ch <= 'Z' ? ch.toLowerCase() : ch;
+  return out;
+}
+
+/** The text after `WO Class:` on a declaration line, or null if not one. */
+function readDeclarationValue(line: string): string | null {
+  let i = 0;
+  while (i < line.length && DECLARATION_PREFIX_CHARS.includes(line.charAt(i))) i += 1;
+  if (asciiLower(line.slice(i, i + DECLARATION_TOKEN.length)) !== DECLARATION_TOKEN) return null;
+  i += DECLARATION_TOKEN.length;
+  while (i < line.length && TOKEN_SUFFIX_CHARS.includes(line.charAt(i))) i += 1;
+  while (i < line.length && isBlank(line.charAt(i))) i += 1;
+  if (line.charAt(i) !== ':') return null;
+  i += 1;
+  while (i < line.length && isBlank(line.charAt(i))) i += 1;
+  const value = line.slice(i);
+  // `.` in the replaced pattern never matched a line terminator.
+  for (const ch of value) {
+    if (ch === '\r' || ch === '\u2028' || ch === '\u2029') return null;
+  }
+  return value;
+}
+
+function isTrimChar(ch: string): boolean {
+  return TOKEN_SUFFIX_CHARS.includes(ch) || SINGLE_WHITESPACE_RE.test(ch);
+}
+
+/** Strip leading and trailing `*`, `_`, backtick and whitespace. */
+function trimDecoration(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && isTrimChar(value.charAt(start))) start += 1;
+  while (end > start && isTrimChar(value.charAt(end - 1))) end -= 1;
+  return value.slice(start, end);
+}
+
+/** One plain class name: a letter, then letters, `_`, space or `-`, ending in a letter. */
+function isPlainClassName(name: string): boolean {
+  if (name.length < 2) return false;
+  if (!isAsciiLetter(name.charAt(0)) || !isAsciiLetter(name.charAt(name.length - 1))) return false;
+  for (const ch of name) {
+    if (!(isAsciiLetter(ch) || ch === '_' || ch === ' ' || ch === '-')) return false;
+  }
+  return true;
+}
+
+/** The class name in a trimmed value (one optional trailing `(note)`), or null. */
+function readPlainClass(value: string): string | null {
+  const open = value.indexOf('(');
+  if (open === -1) return isPlainClassName(value) ? value : null;
+  // The note is `(` then no parenthesis then `)` at the very end.
+  if (!value.endsWith(')') || value.length - 1 === open) return null;
+  for (let k = open + 1; k < value.length - 1; k += 1) {
+    const ch = value.charAt(k);
+    if (ch === '(' || ch === ')') return null;
+  }
+  let end = open;
+  while (end > 0 && isBlank(value.charAt(end - 1))) end -= 1;
+  const name = value.slice(0, end);
+  return isPlainClassName(name) ? name : null;
+}
 
 /**
  * Every `WO Class:` declaration in the spec, one entry per line, in order.
@@ -68,11 +149,10 @@ const CLASS_VALUE_RE = /^([A-Za-z][A-Za-z_ -]*[A-Za-z])(?:[ \t]*\([^()]*\))?$/;
 export function parseSpecWoClasses(specText: string): string[] {
   const classes: string[] = [];
   for (const line of specText.split(/\r?\n/)) {
-    const declaration = DECLARATION_RE.exec(line);
-    if (!declaration) continue;
-    const value = (declaration[1] ?? '').replace(/^[*_`\s]+|[*_`\s]+$/g, '');
-    const plain = CLASS_VALUE_RE.exec(value);
-    classes.push(plain?.[1] ? normalizeClass(plain[1]) : MALFORMED_WO_CLASS);
+    const declaration = readDeclarationValue(line);
+    if (declaration === null) continue;
+    const plain = readPlainClass(trimDecoration(declaration));
+    classes.push(plain ? normalizeClass(plain) : MALFORMED_WO_CLASS);
   }
   return classes;
 }
