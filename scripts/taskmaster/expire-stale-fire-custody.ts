@@ -34,9 +34,10 @@
  *   admission (reserveAutomaticFire / authorizeAutomaticFire, also BEGIN
  *   IMMEDIATE) and against run-row inserts: they committed before (and are seen)
  *   or wait until it commits. If the transaction fails, everything for that row
- *   rolls back ('failed'). NOT closed here: fire admission does not check that
- *   the journal row is still pending, so a loop tick that read the row before
- *   this commit can still reserve and launch afterwards (bdc-xo 7161 ruling).
+ *   rolls back ('failed'). A loop tick that read the row as pending before this
+ *   commit can still reserve it (reserveAutomaticFire has no pending check, open
+ *   followup bdc-xo 7174), but authorizeAutomaticFire refuses a journal row that
+ *   is no longer pending, so it cannot launch (bdc-xo 7161 ruling).
  * - One audit journal row per expiry, idempotency key tm:operator-expiry:<id>.
  *   The audit row is action_type 'digest', outcome 'expired' (the
  *   expire-xo-deadletter pattern), so it is not counted as a sent digest action.
