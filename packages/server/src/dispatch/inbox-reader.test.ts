@@ -4,8 +4,10 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 import { DUTY_OFFICER_NUDGE_MARKER } from './duty-officer-clock';
 import { readWorkerHeartbeatAlarmConfig } from './worker-heartbeat-alarm';
+import { mergeReceiptMailboxBody } from '@archon/overseer/merge-manager';
 import {
   classifyInboxMessage,
+  INBOX_READER_RULES,
   type DutyOfficerSubjectEvidence,
   type InboxMessage,
 } from './inbox-reader-rules';
@@ -19,7 +21,22 @@ import {
   type InboxReaderConfig,
   type InboxReaderDeps,
 } from './inbox-reader';
-import { F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12 } from './inbox-reader.fixtures';
+import {
+  F1,
+  F2,
+  F3,
+  F4,
+  F5,
+  F6,
+  F7,
+  F8,
+  F9,
+  F10,
+  F11,
+  F12,
+  F13,
+  MERGE_NOTICE_BODY,
+} from './inbox-reader.fixtures';
 
 const roots: string[] = [];
 
@@ -1054,5 +1071,130 @@ describe('duty officer subject comment reads', () => {
       url.includes('/comments') ? githubJson([]) : githubJson({ state: 'open' })
     );
     expect(evidence).toEqual({ ok: true, state: 'open', comments: [] });
+  });
+});
+
+describe('overseer merge notices (bdc-xo#7211)', () => {
+  const lines = MERGE_NOTICE_BODY.split('\n');
+  const variant = (id: string, values: Partial<InboxMessage>): InboxMessage =>
+    ({ ...F13, id, ...values }) as InboxMessage;
+
+  test('R6 is listed with its plan number', () => {
+    expect(INBOX_READER_RULES).toContainEqual({
+      id: 'info_merge_notice',
+      class: 'INFO_DUPLICATE',
+      number: 'R6',
+    });
+  });
+
+  test('the exact merge notice is INFO_DUPLICATE info_merge_notice', () => {
+    expect(classifyInboxMessage(F13)).toMatchObject({
+      class: 'INFO_DUPLICATE',
+      rule_id: 'info_merge_notice',
+    });
+  });
+
+  test('bodies written by mergeReceiptMailboxBody for both paths match R6', () => {
+    for (const path of ['merge manager', 'merge bridge'] as const) {
+      const body = mergeReceiptMailboxBody({
+        ref: { owner: 'thinmansoftware', repo: 'bdc-xo', number: 7211 },
+        prUrl: 'https://github.com/thinmansoftware/bdc-xo/pull/7211',
+        baseBranch: 'main',
+        headSha: 'a'.repeat(40),
+        mergeSha: 'b'.repeat(40),
+        path,
+      });
+      expect(classifyInboxMessage(variant(`gen-${path}`, { body })).rule_id).toBe(
+        'info_merge_notice'
+      );
+    }
+  });
+
+  const negatives: [string, Partial<InboxMessage>][] = [
+    ['blocker priority', { priority: 'blocker' }],
+    ['missing priority', { priority: undefined }],
+    ['high priority', { priority: 'high' }],
+    ['sentence removed', { body: lines.slice(0, 4).join('\n') }],
+    ['sentence reworded', { body: [...lines.slice(0, 4), 'No action is needed yet.'].join('\n') }],
+    ['trailing instruction', { body: `${MERGE_NOTICE_BODY}\nRevert it now.` }],
+    ['trailing newline', { body: `${MERGE_NOTICE_BODY}\n` }],
+    ['leading text', { body: `Note: ${MERGE_NOTICE_BODY}` }],
+    ['CRLF line ends', { body: lines.join('\r\n') }],
+    ['lines joined on one line', { body: lines.join(' ') }],
+    [
+      'URL and subject disagree',
+      {
+        body: MERGE_NOTICE_BODY.replace(
+          '(thinmansoftware/bdc-harness#1645)',
+          '(thinmansoftware/bdc-harness#1646)'
+        ),
+      },
+    ],
+    [
+      'not a github.com URL',
+      { body: MERGE_NOTICE_BODY.replace('https://github.com/', 'https://github.example.com/') },
+    ],
+    [
+      'merge commit unknown',
+      {
+        body: MERGE_NOTICE_BODY.replace(
+          'Merge commit: 27f41929a0b1c2d3e4f5061728394a5b6c7d8e9f',
+          'Merge commit: unknown'
+        ),
+      },
+    ],
+    [
+      'short head sha',
+      {
+        body: MERGE_NOTICE_BODY.replace(
+          'Head: 9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c',
+          'Head: 9b8c7d6e'
+        ),
+      },
+    ],
+    ['path text changed', { body: MERGE_NOTICE_BODY.replace('the merge manager', 'a person') }],
+    [
+      'extra line in the middle',
+      { body: [...lines.slice(0, 2), 'Merge it again.', ...lines.slice(2)].join('\n') },
+    ],
+    [
+      'merge retries exhausted at normal priority',
+      {
+        body: [
+          'Merge retries exhausted: unknown (verdict v1) was not merged after 3 attempts.',
+          'Head: 9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c',
+          'Last reason: transient_exhausted:open_pr_not_found',
+          'No action is needed.',
+        ].join('\n'),
+      },
+    ],
+    ['unknown overseer agent_message', { body: 'Overseer note: the queue looks long today.' }],
+    ['another sender', { sender: 'codex' }],
+    ['taskmaster sender', { sender: 'taskmaster' }],
+    ['run_report task type', { task_type: 'run_report' }],
+  ];
+  for (const [label, values] of negatives) {
+    test(`stays ACTIONABLE: ${label}`, () => {
+      expect(classifyInboxMessage(variant(`neg-${label}`, values)).class).toBe('ACTIONABLE');
+    });
+  }
+
+  test('enforce expires only the exact merge notice, under R6, and counts it', async () => {
+    const rows = [
+      F13,
+      ...negatives.map(([label, values], index) => variant(`neg-${index}-${label}`, values)),
+    ];
+    const { disposed, result } = await harness(rows);
+    expect(disposed.map(item => item.id)).toEqual([F13.id]);
+    expect(disposed[0]).toMatchObject({ disposition: 'expired', requireNoReceipt: true });
+    expect(result.digest?.counts_by_rule.info_merge_notice).toBe(1);
+    expect(result.digest?.counts.operator?.INFO_DUPLICATE).toBe(1);
+    expect(result.digest?.disposal_plan).toEqual([
+      expect.objectContaining({
+        id: F13.id,
+        rule_id: 'info_merge_notice',
+        reason: expect.stringMatching(/^inbox-reader R6 info_merge_notice: /),
+      }),
+    ]);
   });
 });

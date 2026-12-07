@@ -1089,3 +1089,84 @@ describe('codexOnCredits predicate', () => {
     ).toBe(false);
   });
 });
+
+describe('cursor seat with no reading source (bdc-xo#7202)', () => {
+  const STALE_ROW: PushedCursorReading = {
+    used_percent: 35,
+    remaining_percent: 65,
+    resets_at: '2026-12-13T16:33:08.000Z',
+    observed_at: '2026-12-07T08:00:00.000Z',
+    source: 'desktop-fuelglass',
+  };
+
+  async function gateOnce(
+    now: number,
+    loadPushedReading: () => Promise<PushedCursorReading | null>
+  ): Promise<void> {
+    const reading = await readSeat('cursor', { now: () => now, env: {}, loadPushedReading });
+    const decision = decideSeatGate([{ providerId: 'cursor' }], { cursor: reading }, 90);
+    // The gate decision is unchanged: UNKNOWN proceeds and names the seat.
+    expect(decision).toEqual({ refused: false, unknownSeats: ['cursor'] });
+    for (const seat of decision.unknownSeats) {
+      await alertUnknownSeat(seat, reading.note, { now });
+    }
+  }
+
+  test('never_pushed_and_no_credential_alerts_once_per_utc_day', async () => {
+    const noRow = async (): Promise<PushedCursorReading | null> => null;
+    await gateOnce(Date.UTC(2026, 11, 7, 10, 5, 0), noRow);
+    await gateOnce(Date.UTC(2026, 11, 7, 15, 40, 0), noRow);
+    expect(alerts).toHaveLength(1);
+    const first = alerts[0];
+    expect(first?.data.idempotency_key).toBe('fuelglass-seat-unknown:cursor:2026-12-07:never');
+    expect(first?.data.correlation_id).toBe('fuelglass-seat-unknown:cursor:2026-12-07:never');
+    expect(first?.data.recipient).toBe('operator');
+    const body = first?.data.body ?? '';
+    expect(body.split('\n')[0]).toBe(
+      'Fuelglass seat gate: no reading source configured for cursor'
+    );
+    expect(body).not.toContain('could not measure');
+
+    // A restart later the same day reuses the same daily key, so Dispatch dedupes it.
+    resetSeatUsageCacheForTests();
+    setSeatAlertSendForTests(async (context, data) => {
+      alerts.push({ sender: context.sender, data });
+      return null;
+    });
+    await gateOnce(Date.UTC(2026, 11, 7, 23, 59, 0), noRow);
+    expect(alerts).toHaveLength(2);
+    expect(alerts[1]?.data.idempotency_key).toBe(first?.data.idempotency_key ?? '');
+
+    // The next UTC day files one new notice.
+    await gateOnce(Date.UTC(2026, 11, 8, 0, 1, 0), noRow);
+    expect(alerts).toHaveLength(3);
+    expect(alerts[2]?.data.idempotency_key).toBe('fuelglass-seat-unknown:cursor:2026-12-08:never');
+  });
+
+  test('stale_pushed_row_still_alerts_once_per_hour', async () => {
+    const staleRow = async (): Promise<PushedCursorReading | null> => STALE_ROW;
+    await gateOnce(Date.UTC(2026, 11, 7, 10, 5, 0), staleRow);
+    await gateOnce(Date.UTC(2026, 11, 7, 10, 50, 0), staleRow);
+    await gateOnce(Date.UTC(2026, 11, 7, 11, 5, 0), staleRow);
+    expect(alerts.map(a => a.data.idempotency_key)).toEqual([
+      'fuelglass-seat-unknown:cursor:2026-12-07T10',
+      'fuelglass-seat-unknown:cursor:2026-12-07T11',
+    ]);
+    expect(alerts[0]?.data.body.split('\n')[0]).toBe(
+      'Fuelglass seat gate could not measure seat cursor'
+    );
+  });
+
+  test('pushed_reading_read_failure_keeps_the_hourly_notice', async () => {
+    // A failed table read does not prove no reading was ever pushed.
+    const failing = async (): Promise<PushedCursorReading | null> => {
+      throw new Error('db down');
+    };
+    await gateOnce(Date.UTC(2026, 11, 7, 10, 5, 0), failing);
+    await gateOnce(Date.UTC(2026, 11, 7, 11, 5, 0), failing);
+    expect(alerts.map(a => a.data.idempotency_key)).toEqual([
+      'fuelglass-seat-unknown:cursor:2026-12-07T10',
+      'fuelglass-seat-unknown:cursor:2026-12-07T11',
+    ]);
+  });
+});

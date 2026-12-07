@@ -28,6 +28,9 @@ export interface TaskmasterStatusView {
   epoch: number;
   last_tick_at: string | null;
   interval_ms: number;
+  /** bdc-xo#7195: absent on servers that predate the liveness/success split. */
+  last_tick_failures?: number | null;
+  last_successful_tick_at?: string | null;
 }
 
 export interface DeadmanCheckerDeps {
@@ -113,6 +116,22 @@ export async function pollTaskmasterDeadman(
   }
 
   const nowIso = now().toISOString();
+  // bdc-xo#7195: say which case this is. A server that reports
+  // last_tick_failures records the heartbeat on every completed tick, so
+  // degraded there means no tick completed recently. An absent field does not
+  // prove the server version, so that case stays qualified.
+  const failureDetail =
+    `(last completed tick failures=${status.last_tick_failures ?? 'unavailable'}, ` +
+    `last_successful_tick_at=${status.last_successful_tick_at ?? 'never'}). `;
+  const caseNote =
+    status.last_tick_failures === undefined
+      ? 'The status has no last_tick_failures field (the server may predate bdc-xo#7195), ' +
+        'so this may also be a loop that ticks but fails every tick. '
+      : status.last_tick_at === null
+        ? 'No tick has completed since start; a tick that completes with failures still ' +
+          `counts as alive ${failureDetail}`
+        : `The last completed tick (${status.last_tick_at}) is stale; a tick that completes ` +
+          `with failures still counts as alive ${failureDetail}`;
   try {
     await createTask(
       { kind: 'system', sender: 'overseer' },
@@ -125,6 +144,7 @@ export async function pollTaskmasterDeadman(
           `Taskmaster dead-man alarm (${nowIso}): tick_health=degraded -- the taskmaster ` +
           `loop has missed 3+ intervals (last_tick_at=${status.last_tick_at ?? 'never'}, ` +
           `interval_ms=${status.interval_ms}, pause_state=${status.pause_state}). ` +
+          caseNote +
           'A monitor that silently stops is worse than no monitor. Check the archon-app-1 ' +
           'container and GET /api/taskmaster/status.',
       }

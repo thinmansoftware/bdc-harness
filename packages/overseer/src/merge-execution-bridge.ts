@@ -54,6 +54,7 @@ import {
   MERGE_NOTICE_FAILED_LOG,
   mergeReceiptIdempotencyKey,
   mergeReceiptMailboxBody,
+  mergeRetriesExhaustedMailboxBody,
   sanitizeNoticeField,
   sendOperatorMergeNotice,
   type OperatorMessageSender,
@@ -701,7 +702,7 @@ async function postRetryExhaustedNotices(
   options: MergeExecutionBridgeOptions,
   verdict: OverseerVerdictRow,
   pr: PullRequestEvidence | undefined,
-  input: { reason: string; attempts: number; prUrl?: string }
+  input: { reason: string; attempts: number; prUrl?: string; ownerRepo?: string }
 ): Promise<void> {
   const logger = options.logger ?? log;
   const reason = sanitizeNoticeField(input.reason);
@@ -761,7 +762,6 @@ async function postRetryExhaustedNotices(
       MERGE_NOTICE_FAILED_LOG
     );
   }
-  const subject = ref ? `${ref.owner}/${ref.repo}#${ref.number}` : `verdict ${verdict.id}`;
   await sendOperatorMergeNotice(
     options.createMessage,
     {
@@ -769,12 +769,17 @@ async function postRetryExhaustedNotices(
         ref ? `${ref.owner}/${ref.repo}#${ref.number}` : `verdict-${verdict.id}`
       }@${verdict.head_sha}`,
       priority: 'blocker',
-      body: [
-        `Merge retries exhausted: ${prUrl} (${sanitizeNoticeField(subject)}) was not merged after ${input.attempts} attempts.`,
-        `Head: ${headSha}`,
-        `Last reason: ${reason}`,
-        'Next action: a person reads the cause in the archon-app-1 logs (merge-coordinator.merge_deferred, and overseer.github_real_deps.review_conflict_lookup_failed for a lookup failure), fixes it, and decides whether the pull request is merged by hand or reviewed again at a new head. The merge manager will not retry this verdict.',
-      ].join('\n'),
+      body: mergeRetriesExhaustedMailboxBody({
+        ref,
+        prUrl: input.prUrl ?? pr?.htmlUrl,
+        verdictPrUrl: verdict.pr_url,
+        ownerRepo: input.ownerRepo,
+        verdictId: verdict.id,
+        woId: verdict.wo_id,
+        headSha: verdict.head_sha,
+        attempts: input.attempts,
+        reason: input.reason,
+      }),
       logFields,
     },
     logger
@@ -1036,7 +1041,7 @@ async function mergeClaimedVerdict(
 ): Promise<'stop' | 'ceiling_full' | undefined> {
   let rateLimitDeferred = false;
   // The pull request once resolved, for the retry-exhaustion notice.
-  const resolved: { pr?: PullRequestEvidence } = {};
+  const resolved: { pr?: PullRequestEvidence; ownerRepo?: string } = {};
   const skip = async (
     reason: string,
     prUrl?: string,
@@ -1121,6 +1126,7 @@ async function mergeClaimedVerdict(
         reason,
         attempts: exhaustedAttempts,
         prUrl,
+        ownerRepo: resolved.ownerRepo,
       });
     }
     const skipFields = {
@@ -1165,6 +1171,8 @@ async function mergeClaimedVerdict(
   if (!target) return rateLimitDeferred ? 'stop' : undefined;
   const { pr, basePolicy } = target;
   resolved.pr = pr;
+  if (target.run?.owner && target.run.repo)
+    resolved.ownerRepo = `${target.run.owner}/${target.run.repo}`;
   if (!pr.exists || !pr.pr) {
     await skip(pr.lookupFailed ? 'pr_lookup_failed' : 'open_pr_not_found', pr.htmlUrl);
     return undefined;
