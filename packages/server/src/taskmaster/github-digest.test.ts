@@ -25,7 +25,8 @@ describe('Test 7: GitHub quota digest', () => {
         pools: [
           { pool_id: 'app-y', resource: 'core', remaining: 900, limit: 15000 },
           { pool_id: 'app-y', resource: 'search', remaining: 25, limit: 30 },
-          { pool_id: 'app-x', resource: 'core', remaining: 14000, limit: 15000 },
+          { pool_id: 'app-x', resource: 'core', remaining: 14250, limit: 15000 },
+          { pool_id: 'app-z', resource: 'core', remaining: 3000, limit: 15000 },
         ],
         servicesByPool: new Map([
           ['app-y', ['merge_manager', 'taskmaster']],
@@ -34,8 +35,11 @@ describe('Test 7: GitHub quota digest', () => {
       }
     ).body;
     expect(body).toContain('GitHub API last 24h by service: merge_manager');
-    expect(body).toContain('app-y/core 900/15000');
+    expect(body).toContain('app-y/core remaining 900 of 15000');
+    expect(body).toContain('app-x/core remaining 14250 of 15000');
     expect(body).toContain('GITHUB-QUOTA-LOW app-y/core (merge_manager, taskmaster)');
     expect(body).not.toContain('GITHUB-QUOTA-LOW app-y/search');
+    expect(body).not.toContain('GITHUB-QUOTA-LOW app-x/core');
+    expect(body).not.toContain('GITHUB-QUOTA-LOW app-z/core');
   });
 });

@@ -75,7 +75,10 @@ interface World {
   replyById: Map<string, ReplyRecord>;
   events: string[]; // ordered log of 'reply:<key>' and 'ack:<id>'
   calls: { fire: number; cancel: number; approve: number };
-  fireResults: Map<string, { cascadeId: string; status: string; runId: string | null }>;
+  fireResults: Map<
+    string,
+    { cascadeId: string; status: string; runId: string | null; refusal?: string }
+  >;
   liveRuns: Map<string, string>; // woId -> live run id
   eligible: boolean;
   evidenceProject: string;
@@ -2122,5 +2125,35 @@ describe('final round: CAS results honored, lease renewed per command, in-flight
     expect(stateDuringRecovery).toBe('reserved');
     expect(replyFor(world, 'cmd-if')).toMatchObject({ status: 200, code: 'ok' });
     expect(world.replies.filter(r => r.idempotencyKey === 'reply:cmd-if')).toHaveLength(1);
+  });
+});
+
+describe('bdc-xo#7161: a Cauldron-for-code refusal is a confirmed no-fire', () => {
+  test('refused with the switch reason: 409 cauldron_for_code_off, admission refused (not unknown)', async () => {
+    const world = makeWorld({ ...BASE_ENV });
+    world.projectRepos.set('bdc-harness', 'thinmansoftware/bdc-harness');
+    world.fireResults.set('WO-SW-01', {
+      cascadeId: 'C-switch',
+      status: 'refused',
+      runId: null,
+      refusal: 'cauldron-for-code-off',
+    });
+    await processCommand(world.deps, fireMsg('cmd-sw1', 'SW1', 'WO-SW-01'));
+    expect(replyFor(world, 'cmd-sw1')).toMatchObject({
+      status: 409,
+      code: 'cauldron_for_code_off',
+      cascade_id: 'C-switch',
+    });
+    const row = await admissions.getByRequestId('SW1', db);
+    expect(row?.state).toBe('refused');
+    expect(row?.code).toBe('cauldron_for_code_off');
+  });
+
+  test('a refused result without the switch reason keeps the old unknown handling', async () => {
+    const world = makeWorld({ ...BASE_ENV });
+    world.projectRepos.set('bdc-harness', 'thinmansoftware/bdc-harness');
+    world.fireResults.set('WO-SW-02', { cascadeId: 'C-other', status: 'refused', runId: null });
+    await processCommand(world.deps, fireMsg('cmd-sw2', 'SW2', 'WO-SW-02'));
+    expect((await admissions.getByRequestId('SW2', db))?.state).toBe('unknown');
   });
 });

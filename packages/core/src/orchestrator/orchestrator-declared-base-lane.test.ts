@@ -144,6 +144,8 @@ mock.module('../db/workflow-events', () => ({
 }));
 
 const { dispatchBackgroundWorkflow } = await import('./orchestrator');
+const conversationsDb = await import('../db/conversations');
+const { CauldronForCodeOffError } = await import('../workflows/cauldron-for-code');
 
 function makeWorkflow(overrides?: Partial<WorkflowDefinition>): WorkflowDefinition {
   return {
@@ -310,5 +312,78 @@ describe('dispatchBackgroundWorkflow declared base-lane authority', () => {
     const resolveArg = mockResolve.mock.calls[0][0] as { hints?: Record<string, unknown> };
     expect(resolveArg.hints?.workflowType).toBe('thread');
     expect(resolveArg.hints?.fromBranch).toBeUndefined();
+  });
+});
+
+// bdc-xo#7161 sol-loop round 2: the dispatch point classifies the frozen spec
+// bytes the run is pinned to (WO id or issue fallback) before any worker
+// conversation, worktree or run row exists.
+describe('dispatchBackgroundWorkflow Cauldron-for-code switch', () => {
+  const saved = process.env.CAULDRON_FOR_CODE;
+  beforeEach(() => {
+    mockResolve.mockClear();
+    mockFreeze.mockClear();
+    mockCreateWorkflowRun.mockClear();
+    (conversationsDb.getOrCreateConversation as ReturnType<typeof mock>).mockClear();
+    execFileCalls.length = 0;
+    lsRemoteShouldFail = false;
+  });
+  const restore = (): void => {
+    if (saved === undefined) delete process.env.CAULDRON_FOR_CODE;
+    else process.env.CAULDRON_FOR_CODE = saved;
+  };
+
+  test('switch off: frozen CODE bytes are refused before any worker conversation, worktree or run row', async () => {
+    delete process.env.CAULDRON_FOR_CODE;
+    try {
+      freezeWithSpec('# WO-X\n\nWO Class: CODE\n');
+      await expect(
+        dispatchBackgroundWorkflow(makeCtx() as never, makeWorkflow())
+      ).rejects.toBeInstanceOf(CauldronForCodeOffError);
+      expect(mockFreeze).toHaveBeenCalledTimes(1);
+      expect(conversationsDb.getOrCreateConversation).not.toHaveBeenCalled();
+      expect(mockResolve).not.toHaveBeenCalled();
+      expect(mockCreateWorkflowRun).not.toHaveBeenCalled();
+    } finally {
+      restore();
+    }
+  });
+
+  test('switch off: an issue-only run whose body names no class is refused', async () => {
+    delete process.env.CAULDRON_FOR_CODE;
+    try {
+      freezeWithSpec('issue body with no class line\n');
+      await expect(
+        dispatchBackgroundWorkflow(
+          makeCtx({ originalMessage: '/workflow run bdc-feature-development issue=4242' }) as never,
+          makeWorkflow()
+        )
+      ).rejects.toBeInstanceOf(CauldronForCodeOffError);
+      expect(mockCreateWorkflowRun).not.toHaveBeenCalled();
+    } finally {
+      restore();
+    }
+  });
+
+  test('switch off: frozen non-code bytes dispatch normally', async () => {
+    delete process.env.CAULDRON_FOR_CODE;
+    try {
+      freezeWithSpec('# WO-X\n\nWO Class: DOCUMENTATION-ONLY\n');
+      await dispatchBackgroundWorkflow(makeCtx() as never, makeWorkflow());
+      expect(mockCreateWorkflowRun).toHaveBeenCalledTimes(1);
+    } finally {
+      restore();
+    }
+  });
+
+  test('switch on: frozen CODE bytes dispatch exactly as before', async () => {
+    process.env.CAULDRON_FOR_CODE = 'on';
+    try {
+      freezeWithSpec('# WO-X\n\nWO Class: CODE\n');
+      await dispatchBackgroundWorkflow(makeCtx() as never, makeWorkflow());
+      expect(mockCreateWorkflowRun).toHaveBeenCalledTimes(1);
+    } finally {
+      restore();
+    }
   });
 });

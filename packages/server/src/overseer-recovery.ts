@@ -78,6 +78,7 @@ import { discoverWorkflowsWithConfig } from '@archon/workflows/workflow-discover
 import { parseDeclaredBaseBranch } from '@archon/workflows/reliability/run-authority';
 import { hashWorkflowDefinition } from '@archon/workflows/reliability/runtime-revisions';
 import { DEFAULT_STALL_BUDGET_MS, resolveStallBudget } from '@archon/smart-cauldron/poll';
+import { checkCauldronForCode } from '@archon/smart-cauldron/cauldron-for-code';
 import { extractNodeTimeoutsMs } from '@archon/smart-cauldron/node-timeouts';
 import { buildFireMessage } from '@archon/smart-cauldron/fire';
 import { readCascadeRecord, runCascade } from '@archon/smart-cauldron/cascade';
@@ -155,6 +156,8 @@ export interface RecoveryGitHubReads {
   readonly resolveOwner: typeof resolveWorkOwner;
   readonly readSeatUsage: typeof conductorSeatUsage;
   readRemoteHead(worktree: string, branch: string): Promise<string | null>;
+  /** Spec read for the Cauldron-for-code check; defaults to the bdc-xo main read. */
+  readonly readWoSpec?: (woId: string) => Promise<string | null>;
 }
 
 const githubReads: RecoveryGitHubReads = {
@@ -884,6 +887,24 @@ function matchesProposal(proposal: M31ActionProposalV2, recovery: RecoveryCase):
   );
 }
 
+/**
+ * The Cauldron-for-code early door for a stored run (bdc-xo#7161). True when
+ * the switch is off and the run's WO counts as code. A resume keeps the run's
+ * stored authority and does not freeze again, so the class must come from the
+ * spec the run is pinned to: the read must hash to the stored specHash. A run
+ * with no usable pin can never match, so it is refused as code. Switch on:
+ * false, nothing is read.
+ */
+export async function recoveryRefusedByCauldronForCode(
+  woId: string,
+  authority: Pick<RunAuthority, 'specHash'>,
+  readSpec?: (woId: string) => Promise<string | null>,
+  env: Record<string, string | undefined> = process.env
+): Promise<boolean> {
+  const expectedSpec = { specHash: authority.specHash };
+  return (await checkCauldronForCode({ woId, readSpec, expectedSpec, env })).refused;
+}
+
 async function executeCase(
   record: WatchedRunRecord,
   candidate: Candidate,
@@ -894,7 +915,12 @@ async function executeCase(
 ): Promise<string> {
   const action = recovery.action;
   if (!action) return 'recovery_action_missing';
+  // Cauldron-for-code switch (bdc-xo#7161): while it is off, no recovery path
+  // (in-place resume, first refire, conductor cascade) starts a code WO. The
+  // reason goes to the human handoff; nothing is claimed or fired.
   const authority = candidate.authority;
+  if (await recoveryRefusedByCauldronForCode(recovery.woId, authority, github.readWoSpec))
+    return 'cauldron_for_code_off';
   let permit: M31ActionPermitV2 | undefined;
   let armedClaim: ExecutionClaimResponse | undefined;
   let resumeBinding: OverseerResumeBinding | undefined;

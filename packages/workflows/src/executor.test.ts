@@ -700,6 +700,70 @@ describe('executeWorkflow', () => {
       const rehydratedBaseBranch = mockExecuteDagWorkflow.mock.calls[0]?.[10];
       expect(rehydratedBaseBranch).toBe('release/2026-q3-lane');
     });
+
+    it('bdc-xo#7161: a resume refused by checkResumeAuthority runs no node', async () => {
+      const resumedRun = makeRun({ id: 'run-resumed', status: 'failed' });
+      const persistedAuthority = {
+        runId: resumedRun.id,
+        dispatchId: 'dispatch-original',
+        woId: 'WO-TEST-01',
+        specSource: 'github:thinmansoftware/bdc-xo:docs/work-orders/WO-TEST-01.md',
+        specRevision: 'a'.repeat(40),
+        specHash: `sha256:${'1'.repeat(64)}`,
+        workflowName: 'test-workflow',
+        codebaseId: 'codebase-1',
+        canonicalRemote: 'https://github.com/bluedevilcollectibles/example.git',
+        baseBranch: 'dev',
+        baseSha: 'b'.repeat(40),
+        runScopeSha: 'c'.repeat(40),
+        headBranch: 'archon/thread-test',
+        worktreePath: '/tmp',
+        workflowRevision: `sha256:${'2'.repeat(64)}`,
+        bundleRevision: `sha256:${'3'.repeat(64)}`,
+        engineRevision: `sha256:${'4'.repeat(64)}`,
+        runtimeImageRevision: null,
+        createdAt: '2026-07-10T12:00:00.000Z',
+      };
+      const store = makeStore({
+        findResumableRun: mock(async () => resumedRun),
+        getCompletedDagNodeOutputs: mock(async () => new Map([['node0', 'done']])),
+        resumeWorkflowRun: mock(async () => ({ ...resumedRun, status: 'running' })),
+        getRunAuthority: mock(async () => persistedAuthority),
+      });
+      const deps = makeDeps(store);
+      const checkResumeAuthority = mock(async () => {
+        throw new Error('cauldron_for_code_off: WO-TEST-01 is a code work order');
+      });
+      deps.checkResumeAuthority = checkResumeAuthority;
+
+      const result = await executeWorkflow(
+        deps,
+        makePlatform(),
+        'conv-1',
+        '/tmp',
+        makeWorkflow({
+          run_authority: {
+            required: true,
+            spec_repository: 'thinmansoftware/bdc-xo',
+            spec_revision: 'main',
+            spec_paths: ['docs/work-orders/{WO_ID}.md'],
+          },
+        }),
+        'WO-TEST-01',
+        'db-conv-1',
+        'codebase-1'
+      );
+
+      expect(result.success).toBe(false);
+      expect(checkResumeAuthority).toHaveBeenCalledTimes(1);
+      const [checked] = checkResumeAuthority.mock.calls[0] as unknown as [
+        { woId: string; specHash: string; artifactsDir: string },
+      ];
+      expect(checked.woId).toBe('WO-TEST-01');
+      expect(checked.specHash).toBe(persistedAuthority.specHash);
+      expect(checked.artifactsDir).toContain('run-resumed');
+      expect(mockExecuteDagWorkflow).not.toHaveBeenCalled();
+    });
   });
 
   // -------------------------------------------------------------------------

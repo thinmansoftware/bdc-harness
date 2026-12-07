@@ -19,6 +19,12 @@ import { createLogger } from '@archon/paths';
 import { serviceGitHubFetchWithPermissionFallback } from '@archon/core/github/request';
 import { getDatabase } from '@archon/core';
 import { readCascadeRecord, runCascade } from '@archon/smart-cauldron/cascade';
+import {
+  CAULDRON_FOR_CODE_ENV,
+  CAULDRON_FOR_CODE_OFF_REASON,
+  checkCauldronForCode,
+  isCauldronForCodeOn,
+} from '@archon/smart-cauldron/cauldron-for-code';
 import { bindingUsedPercent, resolveEntryThreshold } from '@archon/smart-cauldron/headroom';
 import {
   assessDispatchRecipient,
@@ -343,6 +349,8 @@ export interface TaskmasterDeps {
     eligibilityDeps?: FireEligibilityDeps
   ) => Promise<FireEligibilityResult>;
   runCascade?: typeof runCascade;
+  /** Spec reader for the Cauldron-for-code switch check (tests); defaults to bdc-xo main. */
+  readWoSpec?: (woId: string) => Promise<string | null>;
   readFireCascadeEvidence?: typeof readCascadeWorkflowEvidence;
   getFireRunEvidence?: (
     woId: string,
@@ -1319,7 +1327,7 @@ export function digestProposal(
   const githubPools =
     github?.pools
       .map(row => {
-        const state = `${row.pool_id}/${row.resource} ${row.remaining}/${row.limit}.`;
+        const state = `${row.pool_id}/${row.resource} remaining ${row.remaining} of ${row.limit}.`;
         if (row.limit > 0 && row.remaining < row.limit * 0.2) {
           return `${state} GITHUB-QUOTA-LOW ${row.pool_id}/${row.resource} (${(github.servicesByPool.get(row.pool_id) ?? []).join(', ')}).`;
         }
@@ -2172,6 +2180,15 @@ async function runTick(state: TaskmasterState, deps: TaskmasterDeps): Promise<Ti
   state.tickIndex += 1;
   recordTickAttempt(state.deadman, nowMs);
   let tickFailures = 0;
+
+  // bdc-xo#7161: one line per tick while the Cauldron-for-code switch is off, so
+  // the XO can see the state. smart-cauldron itself refuses every code WO.
+  if (!isCauldronForCodeOn()) {
+    log.info(
+      { switch: CAULDRON_FOR_CODE_ENV, state: 'off', tickIndex: state.tickIndex },
+      'taskmaster.cauldron_for_code_off'
+    );
+  }
 
   try {
     if (!deps.db) await checkApprovalStalls(new Date(nowMs));
@@ -3113,6 +3130,56 @@ async function runTick(state: TaskmasterState, deps: TaskmasterDeps): Promise<Ti
         await dal.updateActionOutcome(journalRow.id, 'sent', escalationSentJson);
         await dal.gradeAction(journalRow.id, 'delivered_to_issue');
       } else if (proposal.type === 'fire_cauldron' && proposal.fireEvidence) {
+        // Cauldron-for-code switch (bdc-xo#7161), checked before any daily-cap
+        // reservation, counter or cascade: a refused code WO leaves nothing to
+        // release, so a crash here cannot strand capacity. The row ends expired
+        // with the reason and is not retried.
+        const fireThread = threads.find(
+          thread => canonicalizeThreadRef(thread.ref) === canonicalizeThreadRef(proposal.threadRef)
+        ) as ListedThread | undefined;
+        const forCode = await checkCauldronForCode({
+          woId: proposal.fireEvidence.woId,
+          labels: fireThread?.labels,
+          readSpec: deps.readWoSpec,
+          expectedSpec: proposal.fireEvidence.expectedSpec,
+        });
+        if (forCode.refused) {
+          const refusalReason = {
+            reason: CAULDRON_FOR_CODE_OFF_REASON,
+            switchName: CAULDRON_FOR_CODE_ENV,
+            classSources: [...forCode.classSources],
+          };
+          const expired = JSON.stringify({
+            ...proposal,
+            cascadeId: proposal.idempotencyKey,
+            noFireReason: 'refused',
+            refusalReason,
+          });
+          // Compare-and-set from the exact pending row: a row another tick or
+          // a reconciler already moved is left alone and nothing is counted.
+          if (
+            !(await dal.transitionPendingFireAction?.(
+              journalRow.id,
+              journalRow.proposal_json,
+              'expired',
+              expired
+            ))
+          ) {
+            continue;
+          }
+          journalRow.outcome = 'expired';
+          journalRow.proposal_json = expired;
+          result.expired += 1;
+          log.info(
+            {
+              woId: proposal.fireEvidence.woId,
+              threadRef: proposal.threadRef,
+              classSources: refusalReason.classSources,
+            },
+            'taskmaster.fire_refused_cauldron_for_code_off'
+          );
+          continue;
+        }
         if (!fireBudget || !fireHistoryReady) {
           await dal.updateActionOutcome(
             journalRow.id,
@@ -3237,6 +3304,8 @@ async function runTick(state: TaskmasterState, deps: TaskmasterDeps): Promise<Ti
               ...custody.proposal,
               cascadeId: custody.identity.cascadeId,
               noFireReason: admitted.status,
+              // Names the refusing guard, e.g. the Cauldron-for-code switch (bdc-xo#7161).
+              ...(admitted.refusalReason ? { refusalReason: admitted.refusalReason } : {}),
             });
             if (
               await dal.transitionPendingFireAction?.(

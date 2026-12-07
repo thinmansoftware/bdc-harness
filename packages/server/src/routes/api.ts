@@ -47,6 +47,7 @@ import { dispatchBackgroundWorkflow } from '@archon/core/orchestrator';
 import { hashWorkflowDefinition } from '@archon/workflows/reliability/runtime-revisions';
 import type { OverseerRecoveryTransport } from '../overseer-recovery';
 import { runCascade } from '@archon/smart-cauldron/cascade';
+import { checkCauldronForCode } from '@archon/smart-cauldron/cauldron-for-code';
 import { releaseWoLocksForRun } from '@archon/smart-cauldron/wo-lock';
 import { conductorSeatUsage } from '../services/conductor-seat-usage';
 import {
@@ -3020,6 +3021,14 @@ function conductorLockOutDir(): string {
   const configured = process.env.SMART_CAULDRON_OUT_DIR?.trim();
   if (configured) return configured;
   return join(import.meta.dir, '..', '..', '..', '..', 'cascade-runs');
+}
+
+/**
+ * The WO id the executor will freeze for this run message (same pattern as
+ * core work-order-source readWoId), used by the Cauldron-for-code gate.
+ */
+function readDispatchWoId(message: string): string | null {
+  return /\bWO-[A-Z0-9-]+\b/.exec(message)?.[0] ?? null;
 }
 
 /**
@@ -7000,6 +7009,43 @@ export function registerApiRoutes(
       if (overrideBindings.some(binding => binding.provider === '')) {
         return c.json({ accepted: false, error: 'model_override_empty_provider' }, 400);
       }
+      // The dispatch mode is decided once. A conductor dry run that cannot run
+      // as a conductor dry run is rejected before any side effect: it must
+      // never fall through to a real direct dispatch.
+      const conductorDispatch =
+        conductor?.enabled === true &&
+        process.env.ARCHON_SMART_CAULDRON_DISPATCH_ENABLED === 'true';
+      if (conductor?.dryRun === true && !conductorDispatch) {
+        return c.json({ accepted: false, error: 'conductor_dry_run_unavailable' }, 400);
+      }
+      // Cauldron-for-code switch (bdc-xo#7161): a WO-backed run, direct or
+      // conductor, is refused here while the switch is off and the WO is code,
+      // before any conversation, message, title call or dispatch. The WO id is
+      // read with the executor's own pattern. A conductor dry run fires nothing
+      // and is not refused. An issue-only run (no WO id) is checked at the
+      // dispatch point, against the frozen spec bytes, before any run row.
+      const switchWoId = conductor?.woId ?? readDispatchWoId(message);
+      if (switchWoId && !(conductorDispatch && conductor?.dryRun === true)) {
+        const forCode = await checkCauldronForCode({
+          woId: switchWoId,
+          woClass: conductor?.woClass,
+        });
+        if (forCode.refused) {
+          getLog().warn(
+            { woId: switchWoId, workflowName, classSources: forCode.classSources },
+            'workflow_run.cauldron_for_code_refused'
+          );
+          return c.json(
+            {
+              accepted: false,
+              error: 'cauldron_for_code_off',
+              woId: switchWoId,
+              classSources: forCode.classSources,
+            },
+            409
+          );
+        }
+      }
       // Persist user message and register DB ID (same as message endpoint).
       // /run callers may provide a fresh platform conversation id; create that
       // row up front so workflow dispatch can attach a run and web persistence
@@ -7032,10 +7078,7 @@ export function registerApiRoutes(
         }
       }
 
-      if (
-        conductor?.enabled === true &&
-        process.env.ARCHON_SMART_CAULDRON_DISPATCH_ENABLED === 'true'
-      ) {
+      if (conductor && conductorDispatch) {
         const cascadeOptions = {
           woId: conductor.woId,
           woClass: conductor.woClass,
@@ -7427,6 +7470,21 @@ export function registerApiRoutes(
           409,
           `Frontier resume for ${record.woId} could not fire: another cascade is already active for this WO. ` +
             'The approval was rolled back -- retry once it clears.'
+        );
+      }
+      // 'refused': the Cauldron-for-code switch is off and the WO is code
+      // (bdc-xo#7161). Nothing fired and the claim never moved; roll back too.
+      if (admitted.status === 'refused') {
+        await releaseFrontierClaim(cascadeId);
+        getLog().warn(
+          { cascadeId, woId: record.woId, refusalReason: admitted.refusalReason },
+          'frontier_approval_resume_refused'
+        );
+        return apiError(
+          c,
+          409,
+          `Frontier resume for ${record.woId} was refused: CAULDRON_FOR_CODE is off and the WO is code. ` +
+            'Nothing fired; the approval was rolled back.'
         );
       }
       return c.json({

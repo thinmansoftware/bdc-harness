@@ -182,7 +182,7 @@ export interface CauldronFireConsumerDeps {
     onRunDiscovered?: (runId: string, tier: string | null) => void;
     /** The pinned spec identity from eligibility evidence (A5.2). */
     expectedSpec?: unknown;
-  }) => Promise<{ cascadeId: string; status: string; runId: string | null }>;
+  }) => Promise<{ cascadeId: string; status: string; runId: string | null; refusal?: string }>;
   /** Known lane overrides; an unknown lane is refused 400 unknown_lane. Empty/omitted = no lane check. */
   knownLanes?: readonly string[];
 
@@ -591,7 +591,7 @@ async function handleFire(
     return { status: 409, code: 'wo_project_mismatch' };
   }
 
-  let result: { cascadeId: string; status: string; runId: string | null };
+  let result: { cascadeId: string; status: string; runId: string | null; refusal?: string };
   // Durable effect marker, committed BEFORE the side effect (A2.2); CAS (A5.7).
   if (!(await admissions.markEffectStarted(cmd.request_id, deps.now().toISOString(), deps.db))) {
     throw new CasLostError('t3_fire_reservation_not_owned');
@@ -653,6 +653,16 @@ async function handleFire(
       deps.db
     );
     return { status: 409, code: 'live_run', cascade_id: result.cascadeId };
+  }
+  if (!result.runId && result.status === 'refused' && result.refusal === 'cauldron-for-code-off') {
+    // bdc-xo#7161: the Cauldron-for-code switch refused the cascade before the
+    // WO lock or any dispatch (zero attempts) -- proven non-execution.
+    await admissions.markRefused(
+      cmd.request_id,
+      { status_code: 409, code: 'cauldron_for_code_off', cascade_id: result.cascadeId, now },
+      deps.db
+    );
+    return { status: 409, code: 'cauldron_for_code_off', cascade_id: result.cascadeId };
   }
   if (!result.runId) {
     log.warn({ woId, cascadeId: result.cascadeId }, 'cauldron_fire_no_run_id');
@@ -1622,7 +1632,7 @@ export async function fireCascadeUntilRunDiscovered(
   readRecord: typeof readCascadeRecord,
   options: Parameters<typeof runCascade>[0],
   onEachRun?: (runId: string, tier: string | null) => void
-): Promise<{ cascadeId: string; status: string; runId: string | null }> {
+): Promise<{ cascadeId: string; status: string; runId: string | null; refusal?: string }> {
   let discovered: ((value: { runId: string; cascadeId: string }) => void) | null = null;
   const runDiscovered = new Promise<{ runId: string; cascadeId: string }>(resolve => {
     discovered = resolve;
@@ -1659,7 +1669,12 @@ export async function fireCascadeUntilRunDiscovered(
     persisted?.attempts.find(attempt => attempt.runId)?.runId ??
     record.attempts.find(attempt => attempt.runId)?.runId ??
     null;
-  return { cascadeId: record.cascadeId, status: record.status, runId };
+  return {
+    cascadeId: record.cascadeId,
+    status: record.status,
+    runId,
+    ...(record.refusalReason ? { refusal: record.refusalReason.reason } : {}),
+  };
 }
 
 /**
@@ -1814,7 +1829,7 @@ export function createRealCauldronFireConsumerDeps(
     },
     fireCascade: async (
       input
-    ): Promise<{ cascadeId: string; status: string; runId: string | null }> => {
+    ): Promise<{ cascadeId: string; status: string; runId: string | null; refusal?: string }> => {
       if (!input.targetRepo) throw new FireAdmissionDeferred('repo_wip_unavailable');
       const entryOverride =
         input.lane === 'cursor' || input.lane === 'zero' ? input.lane : undefined;

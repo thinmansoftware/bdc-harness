@@ -1926,6 +1926,82 @@ describe('pending fire custody', () => {
     return { deps, fires: () => fires };
   }
 
+  // bdc-xo 7161: an operator expiry (scripts/taskmaster/expire-stale-fire-custody.ts) that
+  // commits after this tick read the row as pending. The expiry is applied to the fake
+  // journal just before authorization; fixtureFireBudget copies it into the real SQLite
+  // budget store, so the real authorizeAutomaticFire sees the expired row.
+  function operatorExpire(world: FakeWorld): TmJournalEntry {
+    const row = world.journal.find(entry => entry.action_type === 'fire_cauldron')!;
+    row.outcome = 'expired';
+    row.proposal_json = JSON.stringify({
+      ...(JSON.parse(row.proposal_json) as Record<string, unknown>),
+      operatorExpiry: {
+        actor: 'xo',
+        reason: 'test',
+        expiredAt: new Date(world.nowMs).toISOString(),
+        source: 'scripts/taskmaster/expire-stale-fire-custody.ts',
+      },
+    });
+    return row;
+  }
+
+  test('an operator expiry between reserve and authorize blocks the launch and keeps the expiry', async () => {
+    const world = makeWorld();
+    seedDigestSent(world);
+    const budget = fixtureFireBudget(world);
+    let expiredJson = '';
+    const fixture = setup(world, {
+      fireBudget: {
+        ...budget,
+        authorizeAutomaticFire: async input => {
+          expiredJson = operatorExpire(world).proposal_json;
+          return budget.authorizeAutomaticFire(input);
+        },
+      },
+    });
+    await tick(createTaskmasterState(60_000), fixture.deps);
+    // No launch: the cascade (and so any run row) is never started.
+    expect(fixture.fires()).toBe(0);
+    const row = world.journal.find(entry => entry.action_type === 'fire_cauldron')!;
+    expect(row.outcome).toBe('expired');
+    expect(row.proposal_json).toBe(expiredJson);
+    expect(JSON.parse(row.proposal_json).operatorExpiry.actor).toBe('xo');
+    // Reservation released (listAutomaticFireAdmissions hides released rows; read the store).
+    expect(await budget.listAutomaticFireAdmissions()).toHaveLength(0);
+    const admissions = (
+      await budgetStores.get(world)!.query<{
+        state: string;
+        admitted_at: string | null;
+      }>('SELECT state, admitted_at FROM tm_fire_admissions')
+    ).rows;
+    expect(admissions).toEqual([{ state: 'released', admitted_at: null }]);
+  });
+
+  // OPEN FOLLOWUP bdc-xo 7174, kept visible on purpose: reserveAutomaticFire has no
+  // pending check, and if it refused for an operator-expired row, loop.ts:3205 would
+  // rewrite that row to 'deferred' (updateActionOutcome has no pending check) and drop the
+  // operatorExpiry marker. The refusal is simulated here. When 7174 lands, flip this to
+  // expect 'expired' with the marker intact.
+  test('(gap, bdc-xo 7174) a refused reservation for an operator-expired row is flipped to deferred', async () => {
+    const world = makeWorld();
+    seedDigestSent(world);
+    const budget = fixtureFireBudget(world);
+    const fixture = setup(world, {
+      fireBudget: {
+        ...budget,
+        reserveAutomaticFire: async () => {
+          operatorExpire(world);
+          return { allowed: false, reason: 'automatic_fire_journal_not_pending' };
+        },
+      },
+    });
+    await tick(createTaskmasterState(60_000), fixture.deps);
+    expect(fixture.fires()).toBe(0);
+    const row = world.journal.find(entry => entry.action_type === 'fire_cauldron')!;
+    expect(row.outcome).toBe('deferred');
+    expect(JSON.parse(row.proposal_json).operatorExpiry).toBeUndefined();
+  });
+
   test.each([false, true])(
     'delayed admission shares its durable deadline with supervision (crash=%s)',
     async crashAfterRegistration => {

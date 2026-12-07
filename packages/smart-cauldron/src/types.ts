@@ -169,13 +169,24 @@ export interface CascadeRunRecord {
    * Distinguishes a genuine refusal from a won cascade -- attempts stays 0
    * and no tier ever ran.
    */
-  refusalReason?: {
-    reason: 'already-satisfied';
-    prNumber: number;
-    prState: string;
-    prUrl: string;
-    checkedAtTier: TierName | null;
-  };
+  refusalReason?:
+    | {
+        reason: 'already-satisfied';
+        prNumber: number;
+        prState: string;
+        prUrl: string;
+        checkedAtTier: TierName | null;
+      }
+    | {
+        /**
+         * The Cauldron-for-code switch (CAULDRON_FOR_CODE) is off and this WO
+         * classifies as code (bdc-xo#7161). Nothing was fired.
+         */
+        reason: 'cauldron-for-code-off';
+        switchName: 'CAULDRON_FOR_CODE';
+        /** Each source that named a class, as `<source>:<class>`; empty = unknown. */
+        classSources: string[];
+      };
   /**
    * Populated ONLY when status === 'gate-misfire': a harness-side gate misfire
    * ended the cascade on this tier. No climb and no SPEC-REPAIR.

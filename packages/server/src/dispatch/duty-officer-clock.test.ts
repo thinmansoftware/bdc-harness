@@ -1001,6 +1001,65 @@ describe('duty officer clock', () => {
     expect(deps.releaseMessage).not.toHaveBeenCalled();
   });
 
+  test('a healthy Taskmaster quota digest cannot be escalated by the judge', async () => {
+    const digest = message({
+      id: 'quota-healthy',
+      sender: 'taskmaster',
+      sender_principal_id: 'system:taskmaster',
+      task_type: 'agent_message',
+      idempotency_key: 'tm:digest:2026-12-02',
+      subject_key: 'digest:2026-12-02',
+      body: 'Taskmaster daily canary for 2026-12-02: app-y/search remaining 30 of 30.',
+    });
+    const deps = fakeDeps([digest]);
+    deps.judge = mock(async () => ({
+      status: 'ok' as const,
+      action: 'escalate_xo' as const,
+      reason: 'GitHub API quotas exhausted',
+      body: 'Search buckets are at cap.',
+      failures: [],
+    }));
+
+    await tickDutyOfficerClock(deps);
+
+    expect(deps.judge).not.toHaveBeenCalled();
+    expect(deps.createAuthenticatedMessage).not.toHaveBeenCalled();
+    expect(deps.postResult).toHaveBeenCalledWith(
+      expect.objectContaining({ id: digest.id, status: 'done', task_outcome: 'succeeded' })
+    );
+  });
+
+  test('a flagged quota digest escalates its low marker once without the judge', async () => {
+    const alert = 'GITHUB-QUOTA-LOW app-y/core (merge_manager, taskmaster).';
+    const digest = message({
+      id: 'quota-low',
+      sender: 'taskmaster',
+      sender_principal_id: 'system:taskmaster',
+      task_type: 'agent_message',
+      idempotency_key: 'tm:digest:2026-12-02',
+      subject_key: 'digest:2026-12-02',
+      body: `Taskmaster daily canary for 2026-12-02: ${'summary '.repeat(70)}app-y/core remaining 900 of 15000. ${alert}`,
+    });
+    const deps = fakeDeps([digest]);
+
+    await tickDutyOfficerClock(deps);
+
+    expect(deps.judge).not.toHaveBeenCalled();
+    expect(deps.createAuthenticatedMessage).toHaveBeenCalledTimes(1);
+    expect(deps.createAuthenticatedMessage).toHaveBeenCalledWith(
+      { kind: 'system', sender: 'dispatch' },
+      expect.objectContaining({
+        recipient: 'xo',
+        subject_key: digest.subject_key,
+        idempotency_key: 'do-clock-escalation:quota-low',
+        body: expect.stringContaining(alert),
+      })
+    );
+    expect(deps.postResult).toHaveBeenCalledWith(
+      expect.objectContaining({ id: digest.id, status: 'done', task_outcome: 'succeeded' })
+    );
+  });
+
   test('Taskmaster self-pause copies to xo then succeeds the source row', async () => {
     const queued = [
       message({
