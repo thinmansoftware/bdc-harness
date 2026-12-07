@@ -1018,6 +1018,7 @@ describe('WO-HARNESS-MERGE-MANAGER-RECOVERY-01', () => {
     // Every entry as it was at bdc-harness dev 0a3c2e30, except:
     // - bdc-harness dev docsOnly (WO-HARNESS-MERGE-MANAGER-RECOVERY-01)
     // - receiving-shipping-desk staging (bdc-xo#5853; staging does not install a Workroom build)
+    // - shopops-v2 staging unattended, main a hand merge (acting XO, 2026-12-07)
     expect(JSON.parse(JSON.stringify(DEFAULT_MERGE_REPO_POLICY))).toEqual({
       'thinmansoftware/bdc-harness': {
         dev: { unattended: true, docsOnly: 'merge' },
@@ -1049,6 +1050,10 @@ describe('WO-HARNESS-MERGE-MANAGER-RECOVERY-01', () => {
       },
       'thinmansoftware/comicstoreos-provisioner': {
         main: { unattended: true, docsOnly: 'skip' },
+      },
+      'thinmansoftware/shopops-v2': {
+        staging: { unattended: true, docsOnly: 'skip' },
+        main: { unattended: false, docsOnly: 'skip' },
       },
     });
     // production_bases_match_merge_policy (m09-promotion-gate.test.ts) still holds.

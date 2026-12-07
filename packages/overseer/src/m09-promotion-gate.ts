@@ -5,6 +5,7 @@ export const COVERED_PRODUCTION_BASES: Readonly<Record<string, readonly string[]
   'thinmansoftware/lspro-react': ['main', 'release/ce'],
   'thinmansoftware/bdc-harness': ['main'],
   'thinmansoftware/bdc-shopify-app': ['main'],
+  'thinmansoftware/shopops-v2': ['main'],
 });
 export interface PromotionInput {
   repository: string;
