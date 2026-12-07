@@ -843,7 +843,8 @@ describe('duty officer clock', () => {
     const first = createTickDeps();
     await tickDutyOfficerClock(first);
     const prior = registeredDetector(first);
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    // runs + the detector-issue lookup + the report-issue lookup (WO-HARNESS-SECURITY-DETECTOR-ALARM-LOOKUP-01).
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
     expect(writeTokenProvider).toHaveBeenCalledTimes(1);
     expect(prior.verdict).toBe('observation_error');
     expect(prior.last_error).toBe('app_auth_missing');
@@ -852,7 +853,7 @@ describe('duty officer clock', () => {
     tickTime += 30_000;
     const second = createTickDeps();
     await tickDutyOfficerClock(second);
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
     expect(writeTokenProvider).toHaveBeenCalledTimes(1);
     expect(registeredDetector(second)).toEqual({
       ...prior,
@@ -863,7 +864,7 @@ describe('duty officer clock', () => {
     tickTime = start + errorBackoff + 1;
     const third = createTickDeps();
     await tickDutyOfficerClock(third);
-    expect(fetchImpl).toHaveBeenCalledTimes(4);
+    expect(fetchImpl).toHaveBeenCalledTimes(6);
     expect(writeTokenProvider).toHaveBeenCalledTimes(2);
     expect(registeredDetector(third).verdict).toBe('observation_error');
     expect(registeredDetector(third).last_run_at).toBe(new Date(tickTime).toISOString());
