@@ -225,10 +225,21 @@ export type SeatAlertSend = (
 
 const cache = new Map<SeatId, { at: number; reading: SeatReading }>();
 const inflight = new Map<SeatId, Promise<SeatReading>>();
-const unknownAlertBucket = new Map<SeatId, number>();
+/** Dedupe key of the last unknown-seat alert sent per seat (hourly or daily). */
+const unknownAlertKey = new Map<SeatId, string>();
 let cutoffOverride: number | null = null;
 let invalidCutoffLogged = false;
 let invalidPushedMaxAgeLogged = false;
+
+const CURSOR_NO_CREDENTIAL_NOTE = 'no Cursor session credential in this environment';
+
+/**
+ * Note prefix for a seat that has never had a pushed reading and has no direct
+ * credential. alertUnknownSeat files this case at most once per UTC day.
+ */
+function noReadingSourcePrefix(seat: SeatId): string {
+  return `no reading source configured for ${seat}`;
+}
 
 const DEFAULT_PUSHED_READING_MAX_AGE_MINUTES = 30;
 const MIN_PUSHED_READING_MAX_AGE_MINUTES = 1;
@@ -564,7 +575,7 @@ async function probeCursor(deps?: SeatReadDeps): Promise<SeatReading> {
   const raw = envOf(deps, 'FUELGLASS_CURSOR_SESSION_TOKEN');
   const token = typeof raw === 'string' ? raw.trim() : '';
   if (!token) {
-    return unknownSeatReading('cursor', 'no Cursor session credential in this environment');
+    return unknownSeatReading('cursor', CURSOR_NO_CREDENTIAL_NOTE);
   }
   const cookie = cursorCookie(token);
   if ('error' in cookie) return unknownSeatReading('cursor', cookie.error);
@@ -676,10 +687,14 @@ async function loadProductionPushedReading(): Promise<PushedCursorReading | null
 
 /**
  * Cursor prefers a desktop-pushed reading. A fresh row is measured and does
- * not probe. A stale row is UNKNOWN. No row falls through to the direct probe.
- * A loader failure logs once per call and falls through to the direct probe.
+ * not probe. A stale row is UNKNOWN. No row ('absent') falls through to the
+ * direct probe. A loader failure logs once per call and falls through to the
+ * direct probe ('failed'). The table keeps one upserted row per seat and never
+ * deletes it, so 'absent' means no reading has ever been pushed.
  */
-async function cursorFromPushedReading(deps?: SeatReadDeps): Promise<SeatReading | null> {
+async function cursorFromPushedReading(
+  deps?: SeatReadDeps
+): Promise<SeatReading | 'absent' | 'failed'> {
   const loader = deps?.loadPushedReading ?? loadProductionPushedReading;
   let row: PushedCursorReading | null;
   try {
@@ -689,9 +704,9 @@ async function cursorFromPushedReading(deps?: SeatReadDeps): Promise<SeatReading
       { error: err instanceof Error ? err.message : String(err) },
       'fuelglass.pushed_reading_read_failed'
     );
-    return null;
+    return 'failed';
   }
-  if (!row) return null;
+  if (!row) return 'absent';
   return seatReadingFromPushed(row, deps);
 }
 
@@ -728,8 +743,21 @@ export async function readSeat(seat: SeatId, deps?: SeatReadDeps): Promise<SeatR
   // written into the cache; only a direct probe (no pushed row) is.
   if (seat === 'cursor') {
     const pushed = await cursorFromPushedReading(deps);
-    if (pushed) return pushed;
+    if (pushed !== 'absent' && pushed !== 'failed') return pushed;
+    const probed = await readSeatViaProbe(seat, deps);
+    // Never pushed and no credential: say so, so the alert is filed daily.
+    if (pushed === 'absent' && probed.note === CURSOR_NO_CREDENTIAL_NOTE) {
+      return {
+        ...probed,
+        note: `${noReadingSourcePrefix('cursor')}: no pushed reading has ever been stored and ${CURSOR_NO_CREDENTIAL_NOTE}`,
+      };
+    }
+    return probed;
   }
+  return readSeatViaProbe(seat, deps);
+}
+
+async function readSeatViaProbe(seat: SeatId, deps?: SeatReadDeps): Promise<SeatReading> {
   const now = nowMs(deps);
   const hit = cache.get(seat);
   if (hit && now - hit.at < CACHE_TTL_MS) return hit.reading;
@@ -794,7 +822,7 @@ export function invalidateSeatUsageCache(seat: SeatId): void {
 export function resetSeatUsageCacheForTests(): void {
   cache.clear();
   inflight.clear();
-  unknownAlertBucket.clear();
+  unknownAlertKey.clear();
   cutoffOverride = null;
   invalidCutoffLogged = false;
   invalidPushedMaxAgeLogged = false;
@@ -1122,7 +1150,11 @@ export interface SeatUnknownAlertContext {
  * stopped (a broken probe must not stop all work). At most one alert per seat
  * per UTC hour: an in-memory marker, plus a Dispatch idempotency key derived
  * from the seat and the hour bucket so a restart inside the same hour does not
- * send a second one. Never throws. Returns true when a message was enqueued.
+ * send a second one. A seat with no reading source at all (never pushed, no
+ * direct credential; the note starts with "no reading source configured for")
+ * is a standing configuration, not a breakage, so it is filed at most once
+ * per UTC day under `fuelglass-seat-unknown:<seat>:<yyyy-mm-dd>:never`.
+ * Never throws. Returns true when a message was enqueued.
  */
 export async function alertUnknownSeat(
   seat: SeatId,
@@ -1130,20 +1162,29 @@ export async function alertUnknownSeat(
   context: SeatUnknownAlertContext = {}
 ): Promise<boolean> {
   const bucket = Math.floor((context.now ?? Date.now()) / UNKNOWN_ALERT_WINDOW_MS);
-  if (unknownAlertBucket.get(seat) === bucket) return false;
-  unknownAlertBucket.set(seat, bucket);
   const hour = hourBucketLabel(bucket);
-  const key = `fuelglass-seat-unknown:${seat}:${hour}`;
+  const day = hour.slice(0, 10);
+  const noSource = note.startsWith(noReadingSourcePrefix(seat));
+  const key = noSource
+    ? `fuelglass-seat-unknown:${seat}:${day}:never`
+    : `fuelglass-seat-unknown:${seat}:${hour}`;
+  if (unknownAlertKey.get(seat) === key) return false;
+  unknownAlertKey.set(seat, key);
   const runLine =
     context.workflowRunId !== undefined
       ? `\nFirst affected run: ${context.workflowName ?? 'unknown workflow'} (${context.workflowRunId}).`
       : '';
-  const body =
-    `Fuelglass seat gate could not measure seat ${seat}\n` +
-    `The seat gate could not measure the ${seat} seat, so runs on it are proceeding without the usage cutoff.\n` +
-    `Note: ${note || 'UNKNOWN'}\n` +
-    `Hour (UTC): ${hour}. At most one alert per seat per hour.${runLine}\n` +
-    'Check: GET /api/fuelglass/seats';
+  const body = noSource
+    ? `Fuelglass seat gate: no reading source configured for ${seat}\n` +
+      `No usage reading has ever been pushed for the ${seat} seat and this environment holds no direct credential for it, so runs on it proceed without the usage cutoff.\n` +
+      `Note: ${note}\n` +
+      `Day (UTC): ${day}. At most one notice per seat per day while no source is configured.${runLine}\n` +
+      'Check: GET /api/fuelglass/seats'
+    : `Fuelglass seat gate could not measure seat ${seat}\n` +
+      `The seat gate could not measure the ${seat} seat, so runs on it are proceeding without the usage cutoff.\n` +
+      `Note: ${note || 'UNKNOWN'}\n` +
+      `Hour (UTC): ${hour}. At most one alert per seat per hour.${runLine}\n` +
+      'Check: GET /api/fuelglass/seats';
   try {
     await alertSend(
       { kind: 'system', sender: 'dispatch' },
@@ -1159,7 +1200,7 @@ export async function alertUnknownSeat(
     return true;
   } catch (err) {
     // Clear the marker so the next unmeasured run retries the alert.
-    unknownAlertBucket.delete(seat);
+    unknownAlertKey.delete(seat);
     warnLog(
       { seat, error: err instanceof Error ? err.message : String(err) },
       'fuelglass.seat_unknown_alert_failed'
