@@ -38,6 +38,12 @@ export const DEFAULT_MERGE_REPO_POLICY: MergeRepoPolicy = Object.freeze({
     staging: Object.freeze({ unattended: true, docsOnly: 'skip' }),
     master: Object.freeze({ unattended: false, docsOnly: 'skip' }),
   }),
+  // shopops-v2: staging is the non-production base the manager may merge; main is treated as
+  // production until ruled otherwise, so it stays a hand merge (acting XO, 2026-12-07, fence 352).
+  'thinmansoftware/shopops-v2': Object.freeze({
+    staging: Object.freeze({ unattended: true, docsOnly: 'skip' }),
+    main: Object.freeze({ unattended: false, docsOnly: 'skip' }),
+  }),
   // bdc-xo#5853: staging merges do not install a Workroom build.
   'thinmansoftware/receiving-shipping-desk': Object.freeze({
     staging: Object.freeze({ unattended: true, docsOnly: 'merge' }),

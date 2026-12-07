@@ -720,10 +720,14 @@ describe.serial('GitHub-derived candidates (merges by any path)', () => {
         [
           'acme/extra',
           'thinmansoftware/bdc-harness',
+          'thinmansoftware/bdc-shopify-app',
           'thinmansoftware/bdc-xo',
+          'thinmansoftware/comicstoreos-provisioner',
           'thinmansoftware/lspro-react',
+          'thinmansoftware/receiving-shipping-desk',
           'thinmansoftware/shopops',
           'thinmansoftware/shopops-storefront',
+          'thinmansoftware/shopops-v2',
         ].sort()
       );
       expect(postMergeSweepRepos(undefined).map(r => `${r.owner}/${r.repo}`)).not.toContain(
