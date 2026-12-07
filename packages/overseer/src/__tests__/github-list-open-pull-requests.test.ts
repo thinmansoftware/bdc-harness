@@ -40,7 +40,38 @@ interface FakePullRequest {
   head: { sha: string; ref?: string };
   base?: { ref?: string };
   body?: string | null;
+  labels?: { name?: string | null }[];
 }
+
+test('draft and held PRs skip review reads until the live listing releases them', async () => {
+  const calls: number[][] = [];
+  const pull = (number: number, extra: Partial<FakePullRequest>): FakePullRequest => ({
+    number,
+    title: `PR ${number}`,
+    state: 'open',
+    html_url: `https://github.com/thinmansoftware/bdc-harness/pull/${number}`,
+    head: { sha: 'head' },
+    ...extra,
+  });
+  const held = pull(2, { labels: [{ name: 'Merge-Hold' }] });
+  const octokit = octokitWith(
+    [pull(1, { draft: true }), held, pull(3, {})],
+    {},
+    {
+      graphqlDecisions: { 1: 'APPROVED', 2: 'APPROVED', 3: 'APPROVED' },
+      graphqlBatchLog: calls,
+    }
+  );
+  const list = createRealListOpenPullRequests(octokit);
+  const input = { owner: 'thinmansoftware', repo: 'bdc-harness' };
+  const before = await list(input);
+  expect(before.map(pr => pr.reviewDecision)).toEqual([null, null, 'APPROVED']);
+  expect(calls).toEqual([[3]]);
+  held.labels = [];
+  const after = await list(input);
+  expect(after.map(pr => pr.reviewDecision)).toEqual([null, 'APPROVED', 'APPROVED']);
+  expect(calls).toEqual([[3], [2, 3]]);
+});
 
 interface FakeReview {
   user: { login?: string | null } | null;
@@ -605,10 +636,40 @@ describe('createRealListOpenPullRequests', () => {
       headRef: 'test/reviewer-live-fire',
       headSha: 'abc123',
       reviewDecision: 'APPROVED',
+      labels: [],
       woId: 'WO-HARNESS-REVIEW-01',
       // No GraphQL client on this fake, so the conservative fallback resolved it.
       reviewDecisionFromFallback: true,
     });
+  });
+
+  // WO-HARNESS-EVIDENCE-GATE-NOT-GATED-AND-BASE-UNRUNNABLE-01: the listing carries label
+  // names so the merge manager can refuse a run:blocked PR.
+  test('the listing fills labels from the PR, including run:blocked', async () => {
+    const list = createRealListOpenPullRequests(
+      octokitWith(
+        [
+          {
+            number: 731,
+            title: 'blocked run PR',
+            state: 'open',
+            draft: false,
+            html_url: 'https://github.com/thinmansoftware/bdc-harness/pull/731',
+            head: { sha: 'abc731', ref: 'feat/blocked' },
+            base: { ref: 'dev' },
+            body: null,
+            labels: [{ name: 'run:blocked' }, { name: 'wo' }, { name: null }],
+          },
+        ],
+        { 731: [approval(GATE, 'abc731')] }
+      )
+    );
+    const [discovered] = await list({
+      owner: 'thinmansoftware',
+      repo: 'bdc-harness',
+      baseBranches: ['dev'],
+    });
+    expect(discovered?.labels).toEqual(['run:blocked', 'wo']);
   });
 
   // A PR on an unwatched base is still RETURNED so the caller counts it as

@@ -48,14 +48,25 @@ import * as db from '../db/conversations';
 import { createIsolationStore } from '../db/isolation-environments';
 import { toError } from '../utils/error';
 import { getCodebase } from '../db/codebases';
+import { currentWoRunAdmission, withWoRunAdmission } from '../db/wo-run-admissions';
 import { executeWorkflow } from '@archon/workflows/executor';
 import { parseDeclaredBaseBranch } from '@archon/workflows/reliability/run-authority';
+import {
+  decodeGitHubContentsJson,
+  parseRepairBaseStdout,
+  PROJECT_MAP_API_PATH,
+  repairBaseCommandArgs,
+  resolveRunBranchIdentity,
+  selectProjectMapBranchEntry,
+  type RunBranchIdentity,
+} from '@archon/workflows/reliability/run-branch-identity';
 import type { WorkflowDefinition } from '@archon/workflows/schemas/workflow';
 import type { ModelOverride } from '@archon/workflows/model-override';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createWorkflowDeps } from '../workflows/store-adapter';
 import { freezeWorkOrderSource } from '../workflows/work-order-source';
+import { assertFrozenSpecAllowedForCode } from '../workflows/cauldron-for-code';
 import {
   cleanupToMakeRoom,
   getWorktreeStatusBreakdown,
@@ -252,6 +263,9 @@ export interface WorkflowRoutingContext {
    */
   readonly isolationHints?: IsolationHints;
   readonly modelOverride?: ModelOverride;
+  readonly recoveryAdmission?: {
+    readonly check: (isolatedPath: string) => Promise<void>;
+  };
 }
 
 const execFileAsync = promisify(execFile);
@@ -274,6 +288,30 @@ async function originBranchExists(repoPath: string, branch: string): Promise<boo
   }
 }
 
+/** gh stdout, or undefined when the command or its output cannot be used. */
+async function readGhStdout(args: string[]): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync('gh', args, { timeout: 15000 });
+    return stdout;
+  } catch {
+    return undefined;
+  }
+}
+
+async function readRepairBaseRefName(prNumber: number, repo: string): Promise<string | undefined> {
+  const stdout = await readGhStdout(repairBaseCommandArgs(prNumber, repo));
+  return stdout === undefined ? undefined : parseRepairBaseStdout(stdout);
+}
+
+async function readProjectMapBranchEntry(
+  repo: string
+): Promise<{ cauldron_base?: string; base_branch?: string } | undefined> {
+  const stdout = await readGhStdout(['api', PROJECT_MAP_API_PATH]);
+  if (stdout === undefined) return undefined;
+  const decoded = decodeGitHubContentsJson(stdout);
+  return decoded === undefined ? undefined : selectProjectMapBranchEntry(decoded, repo);
+}
+
 /**
  * Dispatch a workflow to run in a background worker conversation (web platform only).
  * Creates a hidden worker conversation, sets up event bridging from worker to parent,
@@ -289,9 +327,21 @@ export async function dispatchBackgroundWorkflow(
     prBranch?: string;
   }
 ): Promise<void> {
+  if (workflow.name === 'bdc-feature-development-codex-only') {
+    await ctx.platform.sendMessage(
+      ctx.conversationId,
+      'Codex-only dispatch is not available yet; no background worker was started.'
+    );
+    return;
+  }
+
   const frozenSpecSource = workflow.run_authority?.required
     ? await freezeWorkOrderSource(workflow.run_authority, ctx.originalMessage)
     : undefined;
+  // Cauldron-for-code switch (bdc-xo#7161): classify the exact spec bytes this
+  // run is pinned to (WO id or issue fallback), before any worker conversation,
+  // worktree or run row exists.
+  if (frozenSpecSource) assertFrozenSpecAllowedForCode(frozenSpecSource);
 
   // Single base-lane authority (WO-HARNESS-BASE-LANE-AUTHORITY-01): resolve the WO's
   // declared "Base branch:" from the frozen spec BEFORE isolation is allocated so the
@@ -317,6 +367,8 @@ export async function dispatchBackgroundWorkflow(
   // 3. Resolve isolation for this worker (each background workflow gets its own worktree).
   // Isolation failure is fatal -- never run a workflow in a shared/parent worktree.
   let workerCwd: string;
+  let isolationBranch: string | undefined;
+  let targetRepo = workflow.target_repo?.trim() || undefined;
   if (ctx.codebaseId) {
     const codebase = await getCodebase(ctx.codebaseId);
     if (!codebase) {
@@ -361,6 +413,7 @@ export async function dispatchBackgroundWorkflow(
     } else {
       workerHints = { workflowType: 'thread', workflowId: workerPlatformId };
     }
+    if (!targetRepo && codebase.name.trim()) targetRepo = codebase.name.trim();
     const result = await validateAndResolveIsolation(
       workerConv,
       codebase,
@@ -369,6 +422,12 @@ export async function dispatchBackgroundWorkflow(
       workerHints
     );
     workerCwd = result.cwd;
+    if (ctx.recoveryAdmission) {
+      if (!result.env || workerCwd === ctx.cwd) throw new Error('recovery_isolation_missing');
+      await ctx.recoveryAdmission.check(workerCwd);
+    }
+    const resolvedBranch = result.env?.branch_name.trim();
+    if (resolvedBranch) isolationBranch = resolvedBranch;
     await db.updateConversation(workerConv.id, { cwd: workerCwd }).catch((e: unknown) => {
       getLog().warn(
         { err: toError(e), workerPlatformId },
@@ -422,40 +481,58 @@ export async function dispatchBackgroundWorkflow(
   // dispatch.
   const workflowDeps = createWorkflowDeps();
   let effectiveUserMessage = ctx.originalMessage;
-  try {
-    const { prepareDispatchWithEscalation } = await import('../escalation');
-    const workflowDb = await import('../db/workflows');
-    const workflowEventDb = await import('../db/workflow-events');
-    const linkerStore = {
-      listWorkflowRuns: workflowDb.listWorkflowRuns,
-      listWorkflowEvents: workflowEventDb.listWorkflowEvents,
-      updateWorkflowRun: workflowDb.updateWorkflowRun,
-    };
-    const prepared = await prepareDispatchWithEscalation(ctx.originalMessage, linkerStore);
-    effectiveUserMessage = prepared.userMessage;
-    if (prepared.link.escalatedRunIds.length > 0) {
-      getLog().info(
-        {
-          woId: prepared.link.woId,
-          escalatedRunIds: prepared.link.escalatedRunIds,
-          packetChars: prepared.link.packet.length,
-          workflowName: workflow.name,
-        },
-        'orchestrator.escalation_linked'
+  if (!ctx.recoveryAdmission)
+    try {
+      const { prepareDispatchWithEscalation } = await import('../escalation');
+      const workflowDb = await import('../db/workflows');
+      const workflowEventDb = await import('../db/workflow-events');
+      const linkerStore = {
+        listWorkflowRuns: workflowDb.listWorkflowRuns,
+        listWorkflowEvents: workflowEventDb.listWorkflowEvents,
+        updateWorkflowRun: workflowDb.updateWorkflowRun,
+      };
+      const prepared = await prepareDispatchWithEscalation(ctx.originalMessage, linkerStore);
+      effectiveUserMessage = prepared.userMessage;
+      if (prepared.link.escalatedRunIds.length > 0) {
+        getLog().info(
+          {
+            woId: prepared.link.woId,
+            escalatedRunIds: prepared.link.escalatedRunIds,
+            packetChars: prepared.link.packet.length,
+            workflowName: workflow.name,
+          },
+          'orchestrator.escalation_linked'
+        );
+      }
+    } catch (error) {
+      getLog().warn(
+        { err: toError(error), workflowName: workflow.name },
+        'orchestrator.escalation_link_failed'
       );
+      // Non-fatal: proceed with original message
     }
-  } catch (error) {
-    getLog().warn(
-      { err: toError(error), workflowName: workflow.name },
-      'orchestrator.escalation_link_failed'
-    );
-    // Non-fatal: proceed with original message
-  }
 
   // 8. Pre-create workflow run row so the UI can fetch it immediately.
   // Without this, navigating to the execution page before executeWorkflow's
   // async setup completes would 404 (row doesn't exist yet for 1-5 seconds).
   let preCreatedRun: Awaited<ReturnType<typeof workflowDeps.store.createWorkflowRun>> | undefined;
+  let branchIdentity: RunBranchIdentity = {};
+  try {
+    branchIdentity = await resolveRunBranchIdentity({
+      spec: frozenSpecSource?.specBytes,
+      isolationBranch,
+      targetRepo,
+      readers: {
+        readRepairBase: readRepairBaseRefName,
+        readProjectMap: readProjectMapBranchEntry,
+      },
+    });
+  } catch (error) {
+    getLog().warn(
+      { err: toError(error), workflowName: workflow.name },
+      'orchestrator.branch_identity_resolve_failed'
+    );
+  }
   try {
     preCreatedRun = await workflowDeps.store.createWorkflowRun({
       workflow_name: workflow.name,
@@ -466,17 +543,22 @@ export async function dispatchBackgroundWorkflow(
       metadata: {
         ...(ctx.issueContext ? { github_context: ctx.issueContext } : {}),
         ...(ctx.modelOverride ? { model_override: ctx.modelOverride } : {}),
+        ...branchIdentity,
       },
       parent_conversation_id: ctx.conversationDbId,
     });
   } catch (error) {
     const err = error as Error;
     getLog().error({ err, workflowName: workflow.name }, 'pre_create_workflow_run_failed');
+    if (ctx.recoveryAdmission)
+      throw new Error('recovery_successor_persistence_failed', { cause: err });
+    if (currentWoRunAdmission()) throw err;
     // Non-fatal: executeWorkflow will create its own row as fallback
   }
 
-  // 9. Fire-and-forget: run workflow in background
-  void (async (): Promise<void> => {
+  // 9. The pre-created row carries admission now. The executor may replace it
+  // with a resumed row and no longer needs the consumed reservation.
+  void withWoRunAdmission(undefined, async (): Promise<void> => {
     try {
       try {
         const result = await executeWorkflow(
@@ -578,7 +660,7 @@ export async function dispatchBackgroundWorkflow(
     } catch (outerError) {
       getLog().error({ err: toError(outerError) }, 'background_workflow_unhandled_error');
     }
-  })();
+  });
 }
 
 /**

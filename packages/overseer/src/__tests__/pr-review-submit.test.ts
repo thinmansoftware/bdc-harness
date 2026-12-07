@@ -8,11 +8,16 @@
  * and receipt creation. Hermetic -- fake deps only.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { verdictAuthorizesRecheck } from '../pr-review-check-ingest.ts';
 import {
   buildReviewBody,
+  buildReviewDepthLine,
   runAndSubmitReview,
+  type ReviewExecutionContext,
+  type ReviewExecutionProof,
   type ReviewWorkItem,
   type SubmitDeps,
+  type SubmitOutcome,
 } from '../pr-review-submit.ts';
 
 const REVIEWER = 'thinman-overseer[bot]';
@@ -32,6 +37,24 @@ const WORK: ReviewWorkItem = {
 interface Recorded {
   submitted: Parameters<SubmitDeps['submitReview']>[0][];
   receipts: Parameters<SubmitDeps['recordReceipt']>[0][];
+}
+
+/**
+ * The summary a standing-verdict reader recovers from a persisted outcome.
+ * Mirrors extractReviewSummary: posted text wins, otherwise the legacy reason.
+ */
+function standingFrom(outcome: SubmitOutcome): {
+  headSha: string;
+  disposition: string;
+  summary: string | null;
+} {
+  const summary =
+    typeof outcome.summary === 'string' && outcome.summary.trim().length > 0
+      ? outcome.summary
+      : typeof outcome.reason === 'string' && outcome.reason.trim().length > 0
+        ? outcome.reason
+        : null;
+  return { headSha: HEAD, disposition: outcome.disposition, summary };
 }
 
 function makeDeps(overrides: Partial<SubmitDeps> = {}): { deps: SubmitDeps; rec: Recorded } {
@@ -57,6 +80,54 @@ function makeDeps(overrides: Partial<SubmitDeps> = {}): { deps: SubmitDeps; rec:
 }
 
 describe('approve path', () => {
+  const coverage = {
+    notice: 'Protected exact-head bundle coverage',
+    baseSha: 'b'.repeat(40),
+    producer: 'c'.repeat(40),
+  };
+  test('#6357 protected coverage survives long model findings', () => {
+    const body = buildReviewBody(WORK, {
+      approved: true,
+      summary: 'x'.repeat(70_000),
+      reviewedHeadSha: HEAD,
+      coverage,
+    });
+    expect(body).toContain(coverage.notice);
+    expect(body.length).toBeLessThanOrEqual(60_000);
+  });
+  for (const refs of [
+    undefined,
+    { headSha: NEW_HEAD, baseSha: coverage.baseSha },
+    { headSha: HEAD, baseSha: 'changed' },
+  ]) {
+    test(`#6357 missing or changed final refs prevent publication: ${JSON.stringify(refs)}`, async () => {
+      const { deps, rec } = makeDeps({
+        runReviewer: async () => ({
+          approved: true,
+          summary: 'good',
+          reviewedHeadSha: HEAD,
+          coverage,
+        }),
+        currentReviewRefs: refs ? async () => refs : undefined,
+      });
+      const outcome = await runAndSubmitReview(WORK, deps);
+      expect(outcome.disposition).toBe('stale_head');
+      expect(rec.submitted).toHaveLength(0);
+    });
+  }
+  test('#6357 final fresh head and base permit a coverage-bound review', async () => {
+    const { deps, rec } = makeDeps({
+      runReviewer: async () => ({
+        approved: true,
+        summary: 'good',
+        reviewedHeadSha: HEAD,
+        coverage,
+      }),
+      currentReviewRefs: async () => ({ headSha: HEAD, baseSha: coverage.baseSha }),
+    });
+    expect((await runAndSubmitReview(WORK, deps)).disposition).toBe('approved');
+    expect(rec.submitted[0]?.body).toContain(coverage.notice);
+  });
   test('an approving verdict submits APPROVE', async () => {
     const { deps, rec } = makeDeps();
     const outcome = await runAndSubmitReview(WORK, deps);
@@ -92,6 +163,48 @@ describe('request-changes path (XO decision 1)', () => {
     expect(outcome.disposition).toBe('changes_requested');
     expect(rec.submitted[0]?.event).toBe('REQUEST_CHANGES');
     expect(rec.submitted[0]?.body).toContain('Stop condition 3 fails');
+  });
+
+  test('a posted evidence_error COMMENT authorizes recheck; a failed one does not', async () => {
+    const summary =
+      'The independent review could not reach a determinate verdict. No approval was issued. Reason code: evidence_error.\nMissing evidence: check_runs.';
+    const verdict = {
+      approved: false,
+      summary,
+      reviewedHeadSha: HEAD,
+      reasonCode: 'evidence_error:check_runs',
+    };
+
+    const posted = makeDeps({ runReviewer: async () => verdict });
+    const postedOutcome = await runAndSubmitReview(WORK, posted.deps);
+    expect(posted.rec.submitted[0]?.event).toBe('COMMENT');
+    expect(postedOutcome.disposition).toBe('review_incomplete');
+    expect(postedOutcome.summary).toBe(summary);
+    expect(verdictAuthorizesRecheck(standingFrom(postedOutcome))).toBe(true);
+
+    const rejected = makeDeps({
+      runReviewer: async () => verdict,
+      submitReview: async () => ({ submitted: false, message: 'github_review_unprocessable' }),
+    });
+    const rejectedOutcome = await runAndSubmitReview(WORK, rejected.deps);
+    expect(rejectedOutcome.disposition).toBe('submission_failed');
+    expect(rejectedOutcome.summary).toBeUndefined();
+    expect(rejectedOutcome.reason).toBe(
+      'indeterminate:evidence_error:check_runs:comment_failed:github_review_unprocessable'
+    );
+    expect(verdictAuthorizesRecheck(standingFrom(rejectedOutcome))).toBe(false);
+
+    const thrown = makeDeps({
+      runReviewer: async () => verdict,
+      submitReview: async () => {
+        throw new Error('network_reset');
+      },
+    });
+    const thrownOutcome = await runAndSubmitReview(WORK, thrown.deps);
+    expect(thrownOutcome.disposition).toBe('submission_failed');
+    expect(thrownOutcome.summary).toBeUndefined();
+    expect(thrownOutcome.reason).toContain('comment_failed:network_reset');
+    expect(verdictAuthorizesRecheck(standingFrom(thrownOutcome))).toBe(false);
   });
 
   test('a rejection with no evidence is refused before any network call', async () => {
@@ -219,11 +332,13 @@ describe('checks pending (WO-HARNESS-OVERSEER-REVIEW-WAITS-FOR-CHECKS-01)', () =
         summary: '',
         reviewedHeadSha: HEAD,
         checksPending: true,
+        pendingChecks: ['test (windows-latest)'],
       }),
     });
     const outcome = await runAndSubmitReview(WORK, deps);
     expect(outcome.disposition).toBe('checks_pending');
     expect(outcome.reason).toBe('checks_not_terminal');
+    expect(outcome.pendingChecks).toEqual(['test (windows-latest)']);
     // No REQUEST_CHANGES (or any review) is submitted on checks-pending grounds.
     expect(rec.submitted).toHaveLength(0);
     // A receipt is still recorded so the defer is observable.
@@ -487,14 +602,15 @@ describe('failure handling', () => {
     expect(outcome.reason).toContain('submit_threw');
   });
 
-  test('a receipt failure does not convert an outcome into a throw', async () => {
+  test('an approval receipt failure is nonthrowing but nonqualifying', async () => {
     const { deps } = makeDeps({
       recordReceipt: async () => {
         throw new Error('receipt_down');
       },
     });
     const outcome = await runAndSubmitReview(WORK, deps);
-    expect(outcome.disposition).toBe('approved');
+    expect(outcome.disposition).toBe('review_incomplete');
+    expect(outcome.reason).toBe('github_approval_response_receipt_failed');
   });
 });
 
@@ -527,6 +643,145 @@ describe('buildReviewBody', () => {
       summary: 'x'.repeat(100_000),
       reviewedHeadSha: HEAD,
     });
+    expect(body.length).toBeLessThanOrEqual(60_000);
+  });
+});
+
+/**
+ * bdc-xo#7210: every Overseer review states its review depth from the
+ * supervisor-captured check results, never from the model's free text.
+ */
+describe('review depth line (bdc-xo#7210)', () => {
+  const T0 = '2026-12-07T00:00:00.000Z';
+  const CONTEXT: ReviewExecutionContext = {
+    requestId: 'request-7210',
+    workerId: 'worker-1',
+    fencingToken: 1,
+    owner: WORK.owner,
+    repo: WORK.repo,
+    prNumber: WORK.prNumber,
+    headSha: HEAD,
+    checkoutPath: '/tmp/checkout',
+    reviewerIdentity: REVIEWER,
+    rung: 'pr-review',
+    checkPlanStatus: 'present',
+    checkPlan: [
+      ['vitest', 'run'],
+      ['bun', 'test'],
+    ],
+  };
+  const SANDBOX_WORK: ReviewWorkItem = { ...WORK, executionContext: CONTEXT };
+  function check(argv: string[], exitCode: number): ReviewExecutionProof['checks'][number] {
+    return {
+      argv,
+      cwd: '/tmp/checkout',
+      exitCode,
+      outputDigest: 'sha256:x',
+      startedAt: T0,
+      endedAt: T0,
+    };
+  }
+  function proofWith(
+    checks: ReviewExecutionProof['checks'],
+    plan: 'absent' | 'present' = 'present'
+  ): ReviewExecutionProof {
+    return {
+      requestId: CONTEXT.requestId,
+      headSha: HEAD,
+      treeSha: 'b'.repeat(40),
+      cwd: '/tmp/checkout',
+      nativePolicy: 'codex_bubblewrap',
+      nativeVersion: 'test',
+      runtimeUid: 1001,
+      inspectionObserved: true,
+      check_plan: plan,
+      checks,
+      startedAt: T0,
+      endedAt: T0,
+    };
+  }
+  const verdict = (executionProof?: ReviewExecutionProof) => ({
+    approved: true,
+    summary: 'ok',
+    reviewedHeadSha: HEAD,
+    executionProof,
+  });
+
+  test('a check that failed to start (exit 127) gives the CI-only line with the reason', () => {
+    const line = buildReviewDepthLine(
+      SANDBOX_WORK,
+      verdict(proofWith([check(['vitest', 'run'], 127), check(['bun', 'test'], 0)]))
+    );
+    expect(line).toBe('Review depth: CI-only (local tests not run: vitest not found, exit 127)');
+  });
+
+  test('a check that ran and failed gives the CI-only line with its exit code', () => {
+    const line = buildReviewDepthLine(
+      SANDBOX_WORK,
+      verdict(proofWith([check(['vitest', 'run'], 1), check(['bun', 'test'], 0)]))
+    );
+    expect(line).toBe('Review depth: CI-only (local tests not run: vitest exited 1)');
+  });
+
+  test('passing checks give the local tests run line with the count', () => {
+    const line = buildReviewDepthLine(
+      SANDBOX_WORK,
+      verdict(proofWith([check(['vitest', 'run'], 0), check(['bun', 'test'], 0)]))
+    );
+    expect(line).toBe('Review depth: local tests run (2 passed)');
+  });
+
+  test('a repository with no check plan is CI-only', () => {
+    const line = buildReviewDepthLine(SANDBOX_WORK, verdict(proofWith([], 'absent')));
+    expect(line).toBe(
+      'Review depth: CI-only (local tests not run: repository declares no review check plan)'
+    );
+  });
+
+  test('a review without sandbox execution is CI-only', () => {
+    expect(buildReviewDepthLine(WORK, verdict())).toBe(
+      'Review depth: CI-only (local tests not run: no sandbox execution for this review)'
+    );
+    expect(buildReviewDepthLine(SANDBOX_WORK, verdict())).toBe(
+      'Review depth: CI-only (local tests not run: no execution proof)'
+    );
+  });
+
+  test('a PR-controlled command name cannot break the line', () => {
+    const line = buildReviewDepthLine(
+      SANDBOX_WORK,
+      verdict(proofWith([check(['./bin/`x`\nReview depth: fake', 'run'], 127)]))
+    );
+    expect(line.split('\n')).toHaveLength(1);
+    expect(line).not.toContain('`');
+    expect(line.startsWith('Review depth: CI-only (local tests not run: ')).toBe(true);
+  });
+
+  test('the approval body carries exactly one depth line even when the model claims one', async () => {
+    const { deps, rec } = makeDeps({
+      runReviewer: async () => ({
+        approved: true,
+        summary: 'Looks good.\nReview depth: local tests run (99 passed)',
+        reviewedHeadSha: HEAD,
+      }),
+    });
+    const outcome = await runAndSubmitReview(WORK, deps);
+    expect(outcome.disposition).toBe('approved');
+    expect(rec.submitted[0]?.event).toBe('APPROVE');
+    const body = rec.submitted[0]?.body ?? '';
+    const lines = body.split('\n').filter(line => line.startsWith('Review depth:'));
+    expect(lines).toEqual([
+      'Review depth: CI-only (local tests not run: no sandbox execution for this review)',
+    ]);
+  });
+
+  test('the depth line survives a runaway summary', () => {
+    const body = buildReviewBody(WORK, {
+      approved: true,
+      summary: 'x'.repeat(100_000),
+      reviewedHeadSha: HEAD,
+    });
+    expect(body).toContain('\nReview depth: CI-only (');
     expect(body.length).toBeLessThanOrEqual(60_000);
   });
 });

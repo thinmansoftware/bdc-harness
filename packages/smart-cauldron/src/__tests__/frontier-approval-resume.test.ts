@@ -10,7 +10,7 @@
  * All tests use CascadeDeps injection -- no live API calls.
  */
 
-import { describe, test, expect, afterAll } from 'bun:test';
+import { describe, test, expect, afterAll, afterEach, beforeEach } from 'bun:test';
 import { mkdtemp, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -25,6 +25,18 @@ import {
 } from '../frontier-approval.js';
 import type { CascadeRunRecord, FireResult, PollResult, GateVerdict } from '../types.js';
 import type { AcquireWoLockResult } from '../wo-lock.js';
+import { closeClaudeTier } from './claude-tier-closed.js';
+
+// claude is live again (WO-HARNESS-CLAUDE-LANE-REOPEN-95-01); these frontier-gate tests pin it
+// closed so a codex climb reaches frontier as they intend.
+let restoreClaudeTier: (() => void) | null = null;
+beforeEach(() => {
+  restoreClaudeTier = closeClaudeTier();
+});
+afterEach(() => {
+  restoreClaudeTier?.();
+  restoreClaudeTier = null;
+});
 
 const FABLE_WORKFLOW = 'bdc-feature-development-fable';
 
@@ -103,6 +115,7 @@ async function producePausedRecord(
     judge: () => makeFailVerdict('validator: needs_revision'),
     escalate: async () => undefined,
     findWoClaim: async () => null,
+    listOpenWoPullRequests: async () => [],
   };
   const opts: RunCascadeOptions = {
     woId,
@@ -138,6 +151,7 @@ describe('frontier-approval resume (Test 2: approve fires exactly once)', () => 
           poll: async () => makePassPoll(),
           judge: () => makePassVerdict(),
           findWoClaim: async () => null,
+          listOpenWoPullRequests: async () => [],
         },
       })
     ).rejects.toThrow('authority_conflict');
@@ -167,6 +181,7 @@ describe('frontier-approval resume (Test 2: approve fires exactly once)', () => 
         poll: async () => makePassPoll(),
         judge: () => makePassVerdict(),
         findWoClaim: async () => null,
+        listOpenWoPullRequests: async () => [],
       },
     });
     expect(messages).toHaveLength(1);
@@ -195,6 +210,7 @@ describe('frontier-approval resume (Test 2: approve fires exactly once)', () => 
       judge: () => makePassVerdict(),
       escalate: async () => undefined,
       findWoClaim: async () => null,
+      listOpenWoPullRequests: async () => [],
     };
 
     // First approve: claim wins, then resume fires the frontier tier once.
@@ -211,7 +227,7 @@ describe('frontier-approval resume (Test 2: approve fires exactly once)', () => 
     expect(resumed.winningTier).toBe('frontier');
     expect(firedWorkflows).toEqual([FABLE_WORKFLOW]);
     // The resumed fire carried the preserved informed-climb context.
-    expect(fireMessages[0]).toContain('Prior tier: claude');
+    expect(fireMessages[0]).toContain('Prior tier: codex');
     // A distinct resumed cascadeId (not the paused one).
     expect(resumed.cascadeId).not.toBe(paused.cascadeId);
 
@@ -273,6 +289,7 @@ describe('frontier-approval reject + direct-entry bypass (Test 3)', () => {
       judge: () => makePassVerdict(),
       escalate: async () => undefined,
       findWoClaim: async () => null,
+      listOpenWoPullRequests: async () => [],
     };
 
     const record = await runCascade({
@@ -311,6 +328,7 @@ describe('frontier-approval resume dead-end guard (Test 2 failure mode: zero fir
       judge: () => makePassVerdict(),
       escalate: async () => undefined,
       findWoClaim: async () => null,
+      listOpenWoPullRequests: async () => [],
       acquireWoLock: async (woId, project, cascadeId): Promise<AcquireWoLockResult> => ({
         acquired: false,
         path: `${outDir}/wo-locks/stub.json`,
@@ -350,5 +368,57 @@ describe('frontier-approval resume dead-end guard (Test 2 failure mode: zero fir
     await releaseFrontierClaim(paused.cascadeId, outDir);
     const retry = await claimFrontierResolution(paused.cascadeId, 'approved', outDir);
     expect(retry.claimed).toBe(true);
+  });
+});
+
+describe('frontier-approval resume honors the Cauldron-for-code switch (bdc-xo#7161)', () => {
+  let savedSwitch: string | undefined;
+  beforeEach(() => {
+    savedSwitch = process.env.CAULDRON_FOR_CODE;
+  });
+  afterEach(() => {
+    if (savedSwitch === undefined) delete process.env.CAULDRON_FOR_CODE;
+    else process.env.CAULDRON_FOR_CODE = savedSwitch;
+  });
+
+  test('switch off + code WO: refused before the claim moves; not marked approved', async () => {
+    const outDir = await makeOutDir();
+    process.env.CAULDRON_FOR_CODE = 'on';
+    const paused = await producePausedRecord(outDir, 'WO-FRONTIER-SWITCH-01');
+    delete process.env.CAULDRON_FOR_CODE;
+
+    let fires = 0;
+    let claimMoves = 0;
+    const resumed = await resumeFrontierTier(paused, {
+      outDir,
+      beforeDispatch: async () => {
+        claimMoves += 1;
+        return true;
+      },
+      deps: {
+        readWoSpec: async () => 'WO Class: CODE\n',
+        fire: async () => {
+          fires += 1;
+          return makeFireOk('must-not-fire');
+        },
+        poll: async () => makePassPoll(),
+        judge: () => makePassVerdict(),
+        findWoClaim: async () => null,
+        listOpenWoPullRequests: async () => [],
+      },
+    });
+
+    expect(resumed.status).toBe('refused');
+    expect(resumed.attempts).toEqual([]);
+    expect(resumed.refusalReason).toEqual({
+      reason: 'cauldron-for-code-off',
+      switchName: 'CAULDRON_FOR_CODE',
+      classSources: ['caller:code', 'spec:code'],
+    });
+    expect(fires).toBe(0);
+    expect(claimMoves).toBe(0);
+    const after = await readCascadeRecordById(paused.cascadeId, outDir);
+    expect(after?.status).toBe('pending-frontier-approval');
+    expect(after?.frontierApproval?.resolution ?? null).toBeNull();
   });
 });

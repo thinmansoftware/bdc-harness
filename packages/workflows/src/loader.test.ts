@@ -3,6 +3,17 @@ import { mkdir, writeFile, rm } from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
 
+// dag-executor.test.ts may already have cached a logger bridge in this process.
+// Point that bridge at this file's mockLogger before each test so warn
+// assertions observe this mock. Absent when this file runs alone.
+const WORKFLOW_TEST_LOGGER_SLOT = '__archonWorkflowTestLoggerSlot';
+
+function adoptWorkflowTestLogger(logger: object): void {
+  const bag = globalThis as unknown as Record<string, { current: object } | undefined>;
+  const slot = bag[WORKFLOW_TEST_LOGGER_SLOT];
+  if (slot) slot.current = logger;
+}
+
 const isWindows = process.platform === 'win32';
 
 // Inline mock logger to suppress noisy output during tests
@@ -25,7 +36,13 @@ const mockLogger = {
 const realArchonPaths = await import('@archon/paths');
 mock.module('@archon/paths', () => ({
   ...realArchonPaths,
-  createLogger: mock(() => mockLogger),
+  createLogger: mock(() => {
+    const bag = globalThis as unknown as Record<string, { bridge?: typeof mockLogger } | undefined>;
+    const bridge = bag[WORKFLOW_TEST_LOGGER_SLOT]?.bridge;
+    // Same object dag-executor.test.ts caches, so this file's beforeEach
+    // can retarget warn() without a production logger-cache reset.
+    return bridge ?? mockLogger;
+  }),
 }));
 
 // Bootstrap provider registry (needed by isRegisteredProvider checks at load time)
@@ -42,6 +59,10 @@ import { discoverWorkflows } from './workflow-discovery';
 import { getLoaderErrors, parseWorkflow } from './loader';
 import { isBashNode, isCancelNode, isLoopNode } from './schemas';
 import * as bundledDefaults from './defaults/bundled-defaults';
+
+beforeEach(() => {
+  adoptWorkflowTestLogger(mockLogger);
+});
 
 describe('Workflow Loader', () => {
   let testDir: string;
@@ -1268,6 +1289,248 @@ nodes:
     });
   });
 
+  describe('bundled filename shadow warnings', () => {
+    let homeDir: string;
+    let isBinaryBuildSpy: Mock<typeof bundledDefaults.isBinaryBuild>;
+    const originalArchonHome = process.env.ARCHON_HOME;
+    const originalArchonDocker = process.env.ARCHON_DOCKER;
+    const sourceBundledPath = join(realArchonPaths.getDefaultWorkflowsPath(), 'archon-assist.yaml');
+
+    function workflowYaml(name: string, description: string): string {
+      return `name: ${name}\ndescription: ${description}\nnodes:\n  - id: step\n    command: step\n`;
+    }
+
+    function shadowWarnings(event: string): Array<Record<string, unknown>> {
+      return mockLogger.warn.mock.calls
+        .filter(call => call[1] === event)
+        .map(call => call[0] as Record<string, unknown>);
+    }
+
+    async function writeWorkflow(
+      filePath: string,
+      name: string,
+      description: string
+    ): Promise<void> {
+      await mkdir(join(filePath, '..'), { recursive: true });
+      await writeFile(filePath, workflowYaml(name, description));
+    }
+
+    beforeEach(async () => {
+      homeDir = join(tmpdir(), `shadow-home-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+      await mkdir(homeDir, { recursive: true });
+      process.env.ARCHON_HOME = homeDir;
+      delete process.env.ARCHON_DOCKER;
+      const { resetLegacyHomeWarningForTests } = await import('./workflow-discovery');
+      resetLegacyHomeWarningForTests();
+      isBinaryBuildSpy = spyOn(bundledDefaults, 'isBinaryBuild');
+      isBinaryBuildSpy.mockReturnValue(false);
+      mockLogger.warn.mockClear();
+    });
+
+    afterEach(async () => {
+      isBinaryBuildSpy.mockRestore();
+      if (originalArchonHome === undefined) {
+        delete process.env.ARCHON_HOME;
+      } else {
+        process.env.ARCHON_HOME = originalArchonHome;
+      }
+      if (originalArchonDocker === undefined) {
+        delete process.env.ARCHON_DOCKER;
+      } else {
+        process.env.ARCHON_DOCKER = originalArchonDocker;
+      }
+      try {
+        await rm(homeDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    });
+
+    it('warns when only a home file shadows a bundled filename', async () => {
+      const homeFile = join(homeDir, 'workflows', 'archon-assist.yaml');
+      await writeWorkflow(homeFile, 'home-assist', 'Home override');
+
+      const result = await discoverWorkflows(testDir, { loadDefaults: true });
+      const winner = result.workflows.find(item => item.workflow.name === 'home-assist');
+
+      expect(winner?.source).toBe('global');
+      expect(shadowWarnings('repo_workflow_shadows_bundled_default_by_filename')).toHaveLength(0);
+      expect(shadowWarnings('home_workflow_overrides_bundled')).toEqual([
+        {
+          filename: 'archon-assist.yaml',
+          workflowName: 'home-assist',
+          source: 'global',
+          effectivePath: homeFile,
+          bundledPath: sourceBundledPath,
+        },
+      ]);
+    });
+
+    it('warns when only a project file shadows a bundled filename', async () => {
+      const repoFile = join(testDir, '.archon', 'workflows', 'archon-assist.yaml');
+      await writeWorkflow(repoFile, 'repo-assist', 'Repo override');
+
+      const result = await discoverWorkflows(testDir, { loadDefaults: true });
+      const winner = result.workflows.find(item => item.workflow.name === 'repo-assist');
+
+      expect(winner?.source).toBe('project');
+      expect(shadowWarnings('home_workflow_overrides_bundled')).toHaveLength(0);
+      expect(shadowWarnings('repo_workflow_shadows_bundled_default_by_filename')).toEqual([
+        {
+          filename: 'archon-assist.yaml',
+          workflowName: 'repo-assist',
+          source: 'project',
+          effectivePath: repoFile,
+          bundledPath: sourceBundledPath,
+        },
+      ]);
+    });
+
+    it('lets the repo win a three-way collision and records both real paths', async () => {
+      const homeFile = join(homeDir, 'workflows', 'archon-assist.yaml');
+      const repoFile = join(testDir, '.archon', 'workflows', 'archon-assist.yaml');
+      await writeWorkflow(homeFile, 'home-assist', 'Home override');
+      await writeWorkflow(repoFile, 'repo-assist', 'Repo override');
+
+      const result = await discoverWorkflows(testDir, { loadDefaults: true });
+      const winner = result.workflows.find(
+        item => item.workflow.name === 'repo-assist' || item.workflow.name === 'home-assist'
+      );
+
+      expect(winner?.workflow.name).toBe('repo-assist');
+      expect(winner?.source).toBe('project');
+      expect(shadowWarnings('home_workflow_overrides_bundled')).toEqual([
+        {
+          filename: 'archon-assist.yaml',
+          workflowName: 'home-assist',
+          source: 'global',
+          effectivePath: homeFile,
+          bundledPath: sourceBundledPath,
+        },
+      ]);
+      expect(shadowWarnings('repo_workflow_shadows_bundled_default_by_filename')).toEqual([
+        {
+          filename: 'archon-assist.yaml',
+          workflowName: 'repo-assist',
+          source: 'project',
+          effectivePath: repoFile,
+          bundledPath: sourceBundledPath,
+        },
+      ]);
+    });
+
+    it('records the embedded bundled marker when a binary default is shadowed', async () => {
+      isBinaryBuildSpy.mockReturnValue(true);
+      const repoFile = join(testDir, '.archon', 'workflows', 'archon-assist.yaml');
+      await writeWorkflow(repoFile, 'binary-repo-assist', 'Binary repo override');
+
+      const result = await discoverWorkflows(testDir, { loadDefaults: true });
+      const winner = result.workflows.find(item => item.workflow.name === 'binary-repo-assist');
+
+      expect(winner?.source).toBe('project');
+      expect(shadowWarnings('repo_workflow_shadows_bundled_default_by_filename')).toEqual([
+        {
+          filename: 'archon-assist.yaml',
+          workflowName: 'binary-repo-assist',
+          source: 'project',
+          effectivePath: repoFile,
+          bundledPath: 'bundled:archon-assist.yaml',
+        },
+      ]);
+    });
+
+    it('includes grouping directories for home and project shadow paths', async () => {
+      const homeFile = join(homeDir, 'workflows', 'grouping', 'archon-assist.yaml');
+      const repoFile = join(testDir, '.archon', 'workflows', 'grouping', 'archon-assist.yaml');
+      await writeWorkflow(homeFile, 'grouped-home-assist', 'Grouped home override');
+      await writeWorkflow(repoFile, 'grouped-repo-assist', 'Grouped repo override');
+
+      const result = await discoverWorkflows(testDir, { loadDefaults: true });
+      const winner = result.workflows.find(item => item.workflow.name === 'grouped-repo-assist');
+
+      expect(winner?.source).toBe('project');
+      expect(winner?.workflow.name).toBe('grouped-repo-assist');
+      expect(shadowWarnings('home_workflow_overrides_bundled')).toEqual([
+        {
+          filename: 'archon-assist.yaml',
+          workflowName: 'grouped-home-assist',
+          source: 'global',
+          effectivePath: homeFile,
+          bundledPath: sourceBundledPath,
+        },
+      ]);
+      expect(shadowWarnings('repo_workflow_shadows_bundled_default_by_filename')).toEqual([
+        {
+          filename: 'archon-assist.yaml',
+          workflowName: 'grouped-repo-assist',
+          source: 'project',
+          effectivePath: repoFile,
+          bundledPath: sourceBundledPath,
+        },
+      ]);
+    });
+
+    it('keeps bundled provenance when repo defaults rediscover a bundled file', async () => {
+      const repoFile = join(testDir, '.archon', 'workflows', 'defaults', 'archon-assist.yaml');
+      await writeWorkflow(repoFile, 'defaults-assist', 'Rediscovered default');
+
+      const result = await discoverWorkflows(testDir, { loadDefaults: true });
+      const winner = result.workflows.find(item => item.workflow.name === 'defaults-assist');
+
+      expect(winner?.source).toBe('bundled');
+      expect(winner?.workflow.description).toBe('Rediscovered default');
+      expect(shadowWarnings('home_workflow_overrides_bundled')).toHaveLength(0);
+      expect(shadowWarnings('repo_workflow_shadows_bundled_default_by_filename')).toHaveLength(0);
+    });
+
+    it('warns when repo defaults win a bundled filename after a home override', async () => {
+      const homeFile = join(homeDir, 'workflows', 'archon-assist.yaml');
+      const repoFile = join(testDir, '.archon', 'workflows', 'defaults', 'archon-assist.yaml');
+      await writeWorkflow(homeFile, 'home-assist', 'Home override');
+      await writeWorkflow(repoFile, 'defaults-assist', 'Rediscovered after home');
+
+      const result = await discoverWorkflows(testDir, { loadDefaults: true });
+      const winner = result.workflows.find(item => item.workflow.name === 'defaults-assist');
+
+      expect(winner?.source).toBe('project');
+      expect(winner?.workflow.description).toBe('Rediscovered after home');
+      expect(shadowWarnings('home_workflow_overrides_bundled')).toEqual([
+        {
+          filename: 'archon-assist.yaml',
+          workflowName: 'home-assist',
+          source: 'global',
+          effectivePath: homeFile,
+          bundledPath: sourceBundledPath,
+        },
+      ]);
+      expect(shadowWarnings('repo_workflow_shadows_bundled_default_by_filename')).toEqual([
+        {
+          filename: 'archon-assist.yaml',
+          workflowName: 'defaults-assist',
+          source: 'project',
+          effectivePath: repoFile,
+          bundledPath: sourceBundledPath,
+        },
+      ]);
+    });
+
+    it('does not warn for an unrelated custom filename', async () => {
+      const homeFile = join(homeDir, 'workflows', 'custom-home.yaml');
+      const repoFile = join(testDir, '.archon', 'workflows', 'custom-repo.yaml');
+      await writeWorkflow(homeFile, 'custom-home', 'Unrelated home workflow');
+      await writeWorkflow(repoFile, 'custom-repo', 'Unrelated repo workflow');
+
+      const result = await discoverWorkflows(testDir, { loadDefaults: true });
+      const home = result.workflows.find(item => item.workflow.name === 'custom-home');
+      const repo = result.workflows.find(item => item.workflow.name === 'custom-repo');
+
+      expect(home?.source).toBe('global');
+      expect(repo?.source).toBe('project');
+      expect(shadowWarnings('home_workflow_overrides_bundled')).toHaveLength(0);
+      expect(shadowWarnings('repo_workflow_shadows_bundled_default_by_filename')).toHaveLength(0);
+    });
+  });
+
   describe('error accumulation', () => {
     it('should return errors for YAML missing name', async () => {
       const workflowDir = join(testDir, '.archon', 'workflows');
@@ -1651,6 +1914,58 @@ description: Invalid wall timeout
 nodes:
   - id: implement
     wall_timeout_ms: 10
+    loop:
+      prompt: "do something"
+      until: COMPLETE
+      max_iterations: 1
+`
+      );
+
+      const result = await discoverWorkflows(testDir, { loadDefaults: false });
+      expect(result.errors).toHaveLength(1);
+      expect(result.errors[0].error).toMatch(/wall_timeout_ms.*60000.*3600000/i);
+    });
+
+    it('should parse wall_timeout_ms at the schema maximum', async () => {
+      const workflowDir = join(testDir, '.archon', 'workflows');
+      await mkdir(workflowDir, { recursive: true });
+
+      await writeFile(
+        join(workflowDir, 'wall-timeout-max.yaml'),
+        `
+name: wall-timeout-max
+description: Loop node at the wall timeout cap
+nodes:
+  - id: implement
+    wall_timeout_ms: 3600000
+    loop:
+      prompt: "do something slow"
+      until: COMPLETE
+      max_iterations: 1
+`
+      );
+
+      const result = await discoverWorkflows(testDir, { loadDefaults: false });
+      expect(result.errors).toHaveLength(0);
+      const wf = result.workflows.find(w => w.workflow.name === 'wall-timeout-max')?.workflow;
+      expect(wf).toBeDefined();
+      if (!wf) throw new Error('wall-timeout-max workflow was not discovered');
+      expect(wf.nodes).toBeDefined();
+      expect(wf.nodes[0].wall_timeout_ms).toBe(3600000);
+    });
+
+    it('should reject wall_timeout_ms above the schema maximum', async () => {
+      const workflowDir = join(testDir, '.archon', 'workflows');
+      await mkdir(workflowDir, { recursive: true });
+
+      await writeFile(
+        join(workflowDir, 'bad-wall-timeout-max.yaml'),
+        `
+name: bad-wall-timeout-max
+description: Wall timeout above the schema cap
+nodes:
+  - id: implement
+    wall_timeout_ms: 3600001
     loop:
       prompt: "do something"
       until: COMPLETE

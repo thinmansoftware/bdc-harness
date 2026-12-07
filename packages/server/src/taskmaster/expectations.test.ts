@@ -1,4 +1,11 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { randomUUID } from 'crypto';
+import { getDatabase } from '@archon/core/db/connection';
+import {
+  createAuthenticatedMessage,
+  getMessage,
+  type DispatchMessage,
+} from '@archon/core/db/dispatch';
 import {
   checkEvidence,
   checkExpectations,
@@ -8,6 +15,7 @@ import {
   type EvidenceSpec,
 } from './expectations';
 import type { TmExpectation } from '@archon/core/db/taskmaster';
+import type { CascadeRunRecord } from '@archon/smart-cauldron/types';
 
 const base: TmExpectation = {
   id: 'expectation-1',
@@ -25,6 +33,102 @@ const base: TmExpectation = {
   created_at: new Date(0).toISOString(),
   updated_at: new Date(0).toISOString(),
 };
+
+describe('internal cascade completion evidence', () => {
+  const evidence = {
+    kind: 'cascade_workflow_completed',
+    cascadeId: 'cascade-exact',
+    woId: 'WO-TEST-01',
+    project: 'bdc-harness',
+  };
+  const makeRecord = (runIds: (string | null)[]): CascadeRunRecord => ({
+    ...evidence,
+    request: { woClass: 'CODE', tags: [], entryOverride: null, dryRun: false },
+    createdAt: new Date(0).toISOString(),
+    status: 'running',
+    winningTier: null,
+    attempts: runIds.map(runId => ({
+      sourceEventId: `event-${runId}`,
+      sourceEventAt: new Date(0).toISOString(),
+      tier: 'codex',
+      workflowName: 'bound',
+      runId,
+      outcome: 'running',
+      gateFailReason: null,
+      infraErrorReason: null,
+      servedModelId: null,
+      costUsd: null,
+      startedAt: new Date(0).toISOString(),
+      completedAt: null,
+    })),
+    totalCostUsd: null,
+    telemetry: { entryTier: 'codex', climbed: false, climbCount: 0, wonCheap: false },
+  });
+  for (const scenario of [
+    'later-completed',
+    'pending-discovery',
+    'missing-record',
+    'failed-with-PR',
+  ] as const) {
+    test(`${scenario} uses exact completion proof without false absence on UNKNOWN`, async () => {
+      const marks: string[] = [];
+      const record =
+        scenario === 'missing-record'
+          ? null
+          : makeRecord(
+              scenario === 'pending-discovery' ? [null] : ['first-actual', 'later-actual']
+            );
+      await checkExpectations(new Date(1), {
+        listDueExpectations: async () => [
+          {
+            ...base,
+            evidence_json: JSON.stringify(evidence),
+            due_at:
+              scenario === 'failed-with-PR'
+                ? new Date(1000).toISOString()
+                : new Date(0).toISOString(),
+            on_absence: 'give_up',
+            max_retries: 0,
+          },
+        ],
+        readCascade: async () => record,
+        query: async <T>(_sql: string, params: unknown[] = []) => ({
+          rows: [
+            {
+              id: params[0],
+              workflow_name: 'bound',
+              status:
+                scenario === 'later-completed' && params[0] === 'later-actual'
+                  ? 'completed'
+                  : 'failed',
+              metadata: '{"prUrl":"https://github.com/synthetic/test/pull/1"}',
+            },
+          ] as T[],
+        }),
+        markMet: async (_id, pointer) => {
+          marks.push(`met:${pointer}`);
+          return true;
+        },
+        markFailed: async () => {
+          marks.push('failed');
+          return true;
+        },
+        markGivenUp: async () => {
+          marks.push('given_up');
+          return true;
+        },
+      });
+      expect(marks).toEqual(scenario === 'later-completed' ? ['met:workflow:later-actual'] : []);
+    });
+  }
+
+  test('internal completion escalation describes its exact scope', () => {
+    const body = renderEscalationBody({ ...base, evidence_json: JSON.stringify(evidence) });
+    expect(body).toContain('cascade-exact');
+    expect(body).toContain('WO-TEST-01');
+    expect(body).toContain('bdc-harness');
+  });
+});
 
 describe('expectation evidence', () => {
   test('issue_comment_exists returns the comment URL pointer', async () => {
@@ -1315,5 +1419,429 @@ describe('escalation reaches a human (bdc-xo#2007)', () => {
     const body = renderEscalationBody({ ...base, evidence_json: 'not json' });
     expect(body).toContain('unparseable evidence spec');
     expect(body).toContain('EXHAUSTED');
+  });
+});
+
+/**
+ * WO-HARNESS-XO-MAILBOX-LIFECYCLE-01 (bdc-xo#5180): the expectation retry and
+ * the EXHAUSTED send ask the dispatch DAL to collapse repeats. Decisions D1
+ * (a suppressed retry still spends its attempt) and D2 (EXHAUSTED carries the
+ * subject of the chased item) of bdc-xo#5180 comment 7082526569.
+ */
+describe('mailbox lifecycle: Taskmaster repeat collapse', () => {
+  const chased = {
+    id: 'original',
+    correlation_id: 'c1',
+    idempotency_key: 'tm:nudge:original',
+    task_type: 'agent_message',
+    recipient: 'xo',
+    body: 'work',
+    priority: 'normal',
+    subject_key: 'gh:thinmansoftware/bdc-xo#1538' as string | null,
+  };
+
+  test('D1: a suppressed retry still spends its attempt and the expectation reaches EXHAUSTED', async () => {
+    let row = { ...base };
+    const sends: { key: string; collapse: unknown }[] = [];
+    const deps = {
+      listDueExpectations: async () => (row.status === 'escalated' ? [] : [row]),
+      checkEvidence: async () => ({ ok: false, pointer: null }),
+      markFailed: async () => true,
+      // Every retry is suppressed by the open, unread original, so no row ever
+      // carries a retry key; the suppressing row is the attempt's effect.
+      findEffectByIdempotencyKey: async () => null,
+      findRepeatSuppressor: async () => ({ id: 'original' }),
+      getMessage: async () => chased as never,
+      createTask: async (_context: never, data: Record<string, unknown>) => {
+        sends.push({ key: String(data.idempotency_key), collapse: data.collapse_repeats });
+        return { id: 'original', idempotency_key: chased.idempotency_key } as never;
+      },
+      claimRedispatchAttempt: async (_id: string, expected: number) => {
+        if (row.retries !== expected || row.retries >= row.max_retries) return null;
+        row = { ...row, retries: row.retries + 1, status: 'failed' };
+        return row.retries;
+      },
+      claimRecoveryReplay: async () => true,
+      claimEscalation: async () => true,
+      markEscalated: async () => {
+        row = { ...row, status: 'escalated' };
+        return true;
+      },
+      retryDelayMs: 0,
+    };
+    for (let tick = 0; tick < 4; tick += 1) await checkExpectations(new Date(), deps as never);
+    expect(sends.map(send => send.key)).toEqual([
+      'tm:expectation:expectation-1:retry:1',
+      'tm:expectation:expectation-1:retry:2',
+      'tm:expectation:expectation-1:escalate',
+    ]);
+    expect(sends.every(send => send.collapse === true)).toBe(true);
+  });
+
+  test('D2: the EXHAUSTED send carries the chased subject_key and asks for collapse', async () => {
+    const cases: { original: typeof chased | null; subject: string | undefined }[] = [
+      { original: chased, subject: 'gh:thinmansoftware/bdc-xo#1538' },
+      { original: { ...chased, subject_key: null }, subject: undefined },
+      { original: null, subject: undefined },
+    ];
+    for (const item of cases) {
+      const sent: Record<string, unknown>[] = [];
+      await checkExpectations(new Date(), {
+        listDueExpectations: async () => [
+          { ...base, id: 'exp-d2', on_absence: 'escalate', max_retries: 0 },
+        ],
+        checkEvidence: async () => ({ ok: false, pointer: null }),
+        markFailed: async () => true,
+        claimEscalation: async () => true,
+        markEscalated: async () => true,
+        getMessage: async () => item.original as never,
+        createTask: async (_context: never, data: Record<string, unknown>) => {
+          sent.push(data);
+          return { id: 'd' } as never;
+        },
+      } as never);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]?.subject_key ?? undefined).toBe(item.subject);
+      expect(sent[0]?.collapse_repeats).toBe(true);
+      expect(sent[0]?.recipient).toBe('xo');
+      if (item.subject) expect(sent[0]?.repeat_reason).toBe('expectation:exp-d2:exhausted');
+    }
+  });
+});
+
+describe('Test 6: EXHAUSTED rows collapse per chased subject (real database)', () => {
+  let priorCooldown: string | undefined;
+  const run = randomUUID().slice(0, 8);
+
+  beforeEach(() => {
+    priorCooldown = process.env.DISPATCH_REPEAT_COOLDOWN_HOURS;
+    process.env.DISPATCH_REPEAT_COOLDOWN_HOURS = '24';
+  });
+
+  afterEach(() => {
+    if (priorCooldown === undefined) delete process.env.DISPATCH_REPEAT_COOLDOWN_HOURS;
+    else process.env.DISPATCH_REPEAT_COOLDOWN_HOURS = priorCooldown;
+  });
+
+  async function chasedOriginal(key: string, subject: string | null): Promise<DispatchMessage> {
+    // Sent to an owner mailbox other than xo, as an expectation's nudge is.
+    return createAuthenticatedMessage(
+      { kind: 'system', sender: 'taskmaster' },
+      {
+        correlation_id: `tm-t6-${run}-${key}`,
+        idempotency_key: `t6-original-${run}-${key}`,
+        task_type: 'agent_message',
+        recipient: 'astra',
+        body: `nudge ${key}`,
+        ...(subject ? { subject_key: subject, repeat_reason: 'tm:nudge:follow-up' } : {}),
+      }
+    );
+  }
+
+  async function exhaust(expectationId: string, dispatchRef: string): Promise<DispatchMessage> {
+    await checkExpectations(new Date(), {
+      listDueExpectations: async () => [
+        {
+          ...base,
+          id: expectationId,
+          dispatch_ref: dispatchRef,
+          on_absence: 'escalate',
+          max_retries: 0,
+          status: 'escalating',
+        },
+      ],
+      checkEvidence: async () => ({ ok: false, pointer: null }),
+      markEscalated: async () => true,
+    });
+    const found = await getDatabase().query<{ id: string }>(
+      'SELECT id FROM agent_dispatch_messages WHERE idempotency_key = $1',
+      [`tm:expectation:${expectationId}:escalate`]
+    );
+    const message = await getMessage(found.rows[0]?.id ?? 'missing');
+    if (!message) throw new Error(`exhausted row missing for ${expectationId}`);
+    return message;
+  }
+
+  async function backdate(id: string, hoursAgo: number): Promise<void> {
+    await getDatabase().query('UPDATE agent_dispatch_messages SET created_at = $2 WHERE id = $1', [
+      id,
+      new Date(Date.now() - hoursAgo * 3_600_000).toISOString(),
+    ]);
+  }
+
+  test('two expectations exhausting on one subject leave one open row that names the folded one', async () => {
+    const subject = `gh:thinmansoftware/bdc-xo#${String(100_000 + Math.floor(Math.random() * 800_000))}`;
+    const originalA = await chasedOriginal('a', subject);
+    const originalB = await chasedOriginal('b', subject);
+    const older = await exhaust(`t6-${run}-a`, originalA.id);
+    expect(older.subject_key).toBe(subject);
+    await backdate(older.id, 30);
+    const newer = await exhaust(`t6-${run}-b`, originalB.id);
+
+    const open = await getDatabase().query<{ id: string }>(
+      `SELECT id FROM agent_dispatch_messages
+       WHERE recipient = 'xo' AND sender_principal_id = 'system:taskmaster' AND subject_key = $1
+         AND status = 'queued' AND acknowledged_at IS NULL AND addressed_at IS NULL
+         AND route_disposition IS NULL AND body LIKE 'Taskmaster expectation EXHAUSTED%'`,
+      [subject]
+    );
+    expect(open.rows.map(row => row.id)).toEqual([newer.id]);
+    const folded = await getMessage(older.id);
+    expect(folded?.status).toBe('done');
+    expect(folded?.route_disposition).toBe('superseded');
+    expect(JSON.parse(folded?.result_body ?? '{}')).toEqual({
+      reason: 'repeat',
+      superseded_by: newer.id,
+    });
+    expect(
+      newer.body.endsWith(`\nFolded in: 1 earlier open notice(s) for this subject (${older.id}).`)
+    ).toBe(true);
+  });
+
+  test('an EXHAUSTED row whose chased item has no subject_key is not collapsed with another expectation', async () => {
+    const originalC = await chasedOriginal('c', null);
+    const originalD = await chasedOriginal('d', null);
+    const first = await exhaust(`t6-${run}-c`, originalC.id);
+    await backdate(first.id, 30);
+    const second = await exhaust(`t6-${run}-d`, originalD.id);
+    expect(first.subject_key).toBeNull();
+    expect(second.subject_key).toBeNull();
+    expect((await getMessage(first.id))?.status).toBe('queued');
+    expect((await getMessage(first.id))?.route_disposition).toBeNull();
+    expect(second.body).not.toContain('Folded in:');
+  });
+});
+
+describe('PR expectations use complete REST discovery', () => {
+  const spec: EvidenceSpec = {
+    kind: 'pr_opened',
+    repo: 'x/y',
+    head_branch: 'fix/expected',
+    title_prefix: 'fix(expected):',
+  };
+  function row(number: number, override: Record<string, unknown> = {}) {
+    return {
+      number,
+      state: 'open',
+      title: 'unrelated',
+      html_url: `https://github.com/x/y/pull/${number}`,
+      head: { ref: 'other' },
+      ...override,
+    };
+  }
+  function fixture(pages: unknown[]) {
+    const seen: string[] = [];
+    const fetcher = (async (input: string | URL | Request) => {
+      const url = String(input);
+      seen.push(url);
+      if (url.includes('/search/'))
+        return new Response(JSON.stringify({ message: 'Search exhausted' }), { status: 403 });
+      const page = Number(new URL(url).searchParams.get('page'));
+      const value = page <= pages.length ? pages[page - 1] : [];
+      if (value instanceof Error) throw value;
+      if (value instanceof Response) return value;
+      return new Response(JSON.stringify(value), {
+        headers:
+          Array.isArray(value) && value.length === 100
+            ? {
+                link: `<https://api.github.com/repos/x/y/pulls?state=open&per_page=100&sort=created&direction=asc&page=${page + 1}>; rel="next"`,
+              }
+            : {},
+      });
+    }) as typeof fetch;
+    return { seen, fetch: fetcher };
+  }
+  test('later matching branch and title provides a pointer without Search', async () => {
+    const f = fixture([
+      Array.from({ length: 100 }, (_, i) => row(i + 1)),
+      [row(101, { title: 'fix(expected): done', head: { ref: 'fix/expected' } })],
+    ]);
+    expect(await checkEvidence(spec, f)).toEqual({
+      ok: true,
+      pointer: 'https://github.com/x/y/pull/101',
+    });
+    expect(f.seen.some(url => url.includes('/search/'))).toBe(false);
+    expect(f.seen).toHaveLength(2);
+  });
+  test('both supplied predicates must match; prefix alone or branch alone is insufficient', async () => {
+    const f = fixture([
+      [row(1, { title: 'fix(expected): title only' }), row(2, { head: { ref: 'fix/expected' } })],
+    ]);
+    expect(await checkEvidence(spec, f)).toEqual({ ok: false, pointer: null });
+    expect(f.seen.some(url => url.includes('/search/'))).toBe(false);
+  });
+  test.each(['head', 'prefix', 'any'])('%s-only contract remains usable', async mode => {
+    const evidence: EvidenceSpec =
+      mode === 'head'
+        ? { kind: 'pr_opened', repo: 'x/y', head_branch: 'other' }
+        : mode === 'prefix'
+          ? { kind: 'pr_opened', repo: 'x/y', title_prefix: 'unrelated' }
+          : { kind: 'pr_opened', repo: 'x/y' };
+    const f = fixture([[row(1)]]);
+    expect(await checkEvidence(evidence, f)).toEqual({
+      ok: true,
+      pointer: 'https://github.com/x/y/pull/1',
+    });
+  });
+  test.each([
+    'null',
+    'object',
+    'number',
+    'state',
+    'title',
+    'html_url',
+    'head',
+    'HTTP',
+    'JSON',
+    'late-error',
+    'cap',
+  ])('%s cannot become absence', async mode => {
+    const full = Array.from({ length: 100 }, (_, i) => row(i + 1));
+    const pages: unknown[] =
+      mode === 'null'
+        ? [null]
+        : mode === 'object'
+          ? [{}]
+          : mode === 'HTTP'
+            ? [new Response('{}', { status: 403 })]
+            : mode === 'JSON'
+              ? [new Response('bad-json')]
+              : mode === 'late-error'
+                ? [full, new Error('later page unavailable')]
+                : mode === 'cap'
+                  ? Array.from({ length: 100 }, () => full)
+                  : [[{ ...row(1), [mode]: undefined }]];
+    const f = fixture(pages);
+    await expect(checkEvidence(spec, f)).rejects.toThrow();
+    expect(f.seen.some(url => url.includes('/search/'))).toBe(false);
+  });
+  test('fork head with exact branch matches without narrowing the owner', async () => {
+    const f = fixture([
+      [
+        row(1, {
+          title: 'fix(expected): from fork',
+          head: { ref: 'fix/expected', user: { login: 'other-owner' } },
+        }),
+      ],
+    ]);
+    expect((await checkEvidence(spec, f)).ok).toBe(true);
+    expect(new URL(f.seen[0]!).searchParams.has('head')).toBe(false);
+  });
+  test('branch prefix is not an exact branch', async () => {
+    const f = fixture([
+      [row(1, { title: 'fix(expected): longer', head: { ref: 'fix/expected-more' } })],
+    ]);
+    expect((await checkEvidence(spec, f)).ok).toBe(false);
+  });
+  test.each([
+    'https://foreign.example/repos/x/y/pulls?state=open',
+    'https://api.github.com/repos/other/repo/pulls?state=open',
+    'https://api.github.com/repos/x/y/pulls?state=closed',
+    'https://api.github.com/repos/x/y/pulls?state=open&per_page=100&sort=created&direction=asc&page=1',
+  ])('invalid or cyclic next link %s is unknown before another authenticated read', async next => {
+    const f = fixture([
+      new Response(JSON.stringify([row(1)]), { headers: { link: `<${next}>; rel="next"` } }),
+    ]);
+    await expect(checkEvidence(spec, f)).rejects.toThrow('pagination_invalid');
+    expect(f.seen).toHaveLength(1);
+  });
+  test.each(['extra-filter', 'duplicate-key', 'multiple-next', 'reordered-cycle'])(
+    '%s pagination cannot authorize absence or side effects',
+    async mode => {
+      const root =
+        'https://api.github.com/repos/x/y/pulls?state=open&per_page=100&sort=created&direction=asc&page=2';
+      const link =
+        mode === 'extra-filter'
+          ? `<${root}&head=other>; rel="next"`
+          : mode === 'duplicate-key'
+            ? `<${root}&state=all>; rel="next"`
+            : mode === 'multiple-next'
+              ? `<${root}>; rel="next", <${root}&head=other>; rel="next"`
+              : '<https://api.github.com/repos/x/y/pulls?page=1&direction=asc&sort=created&per_page=100&state=open>; rel="next"';
+      const make = () => fixture([new Response('[]', { headers: { link } })]);
+      const f = make();
+      await expect(checkEvidence(spec, f)).rejects.toThrow('pagination_invalid');
+      expect(f.seen).toHaveLength(1);
+      const effects: string[] = [];
+      await checkExpectations(new Date(), {
+        ...make(),
+        listDueExpectations: async () => [{ ...base, evidence_json: JSON.stringify(spec) }],
+        markMet: async () => {
+          effects.push('met');
+          return true;
+        },
+        markFailed: async () => {
+          effects.push('failed');
+          return true;
+        },
+        claimRedispatchAttempt: async () => {
+          effects.push('retry');
+          return null;
+        },
+        markGivenUp: async () => {
+          effects.push('give_up');
+          return true;
+        },
+        claimEscalation: async () => {
+          effects.push('escalate');
+          return true;
+        },
+      });
+      expect(effects).toEqual([]);
+    }
+  );
+  test('malformed pagination does not prove completion', async () => {
+    const f = fixture([new Response('[]', { headers: { link: 'malformed-header' } })]);
+    await expect(checkEvidence(spec, f)).rejects.toThrow('pagination_invalid');
+  });
+  test('short page with unquoted next relation is followed', async () => {
+    const next =
+      'https://api.github.com/repos/x/y/pulls?state=open&per_page=100&sort=created&direction=asc&page=2';
+    const f = fixture([
+      new Response(JSON.stringify([row(1)]), { headers: { link: `<${next}>; rel=next` } }),
+      [row(2, { title: 'fix(expected): done', head: { ref: 'fix/expected' } })],
+    ]);
+    expect((await checkEvidence(spec, f)).pointer).toBe('https://github.com/x/y/pull/2');
+  });
+  test.each([
+    { kind: 'pr_opened', repo: '../outside' },
+    { kind: 'pr_opened', repo: 'x/y', head_branch: 'owner:branch' },
+  ] as const)('unrecognized scope remains unknown', async evidence => {
+    const f = fixture([[]]);
+    await expect(checkEvidence(evidence, f)).rejects.toThrow('scope_unknown');
+    expect(f.seen).toEqual([]);
+  });
+  test('conflicting duplicate identity is unknown', async () => {
+    const f = fixture([[row(1), row(1, { title: 'changed' })]]);
+    await expect(checkEvidence(spec, f)).rejects.toThrow();
+  });
+  test('unknown probe leaves due supervision active without redispatch or escalation', async () => {
+    const f = fixture([{}]);
+    const effects: string[] = [];
+    await checkExpectations(new Date(), {
+      ...f,
+      listDueExpectations: async () => [{ ...base, evidence_json: JSON.stringify(spec) }],
+      markMet: async () => {
+        effects.push('met');
+        return true;
+      },
+      markFailed: async () => {
+        effects.push('failed');
+        return true;
+      },
+      claimRedispatchAttempt: async () => {
+        effects.push('retry');
+        return null;
+      },
+      markGivenUp: async () => {
+        effects.push('give_up');
+        return true;
+      },
+      claimEscalation: async () => {
+        effects.push('escalate');
+        return true;
+      },
+    });
+    expect(effects).toEqual([]);
   });
 });

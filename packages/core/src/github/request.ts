@@ -7,9 +7,22 @@ import {
 import {
   assertPersistedGitHubPoolAvailable,
   flushGitHubApiMeter,
+  normalizeGitHubEndpoint,
   observationFromResponse,
   recordGitHubApiCall,
 } from './metering';
+import { createGitHubConditionalFetch } from './conditional-get';
+
+const conditionalFetches = new WeakMap<typeof fetch, typeof fetch>();
+
+function conditionalFetch(fetchImpl: typeof fetch): typeof fetch {
+  let conditional = conditionalFetches.get(fetchImpl);
+  if (!conditional) {
+    conditional = createGitHubConditionalFetch(fetchImpl);
+    conditionalFetches.set(fetchImpl, conditional);
+  }
+  return conditional;
+}
 
 export interface ServiceGitHubRequestOptions {
   service: GitHubService;
@@ -20,6 +33,9 @@ export interface ServiceGitHubRequestOptions {
   resource?: string;
   permissionFallback?: boolean;
   fallbackToken?: string;
+  conditionalGet?: boolean;
+  /** Only noncritical polling callers may spend from the unreserved budget. */
+  reserveCore?: boolean;
 }
 
 export function isAppPermissionDenied(response: Response, body: string): boolean {
@@ -32,16 +48,27 @@ export async function serviceGitHubFetch(options: ServiceGitHubRequestOptions): 
   const resource =
     options.resource ??
     (path === '/graphql' ? 'graphql' : path.startsWith('/search/') ? 'search' : 'core');
-  await assertPersistedGitHubPoolAvailable(identity.poolId, [resource]);
+  const reserveCore =
+    options.reserveCore === true && (options.init?.method ?? 'GET').toUpperCase() === 'GET';
+  await assertPersistedGitHubPoolAvailable(
+    identity.poolId,
+    [resource],
+    undefined,
+    undefined,
+    reserveCore
+  );
   const token = await getServiceGitHubToken(identity, { fetch: options.fetch });
   const headers = new Headers(options.init?.headers);
   if (token) headers.set('authorization', `Bearer ${token}`);
   if (!headers.has('accept')) headers.set('accept', 'application/vnd.github+json');
-  const response = await (options.fetch ?? fetch)(options.url, { ...options.init, headers });
+  const fetchImpl = options.fetch ?? fetch;
+  const request = options.conditionalGet ? conditionalFetch(fetchImpl) : fetchImpl;
+  const response = await request(options.url, { ...options.init, headers });
   const observation = observationFromResponse(options.service, identity.poolId, response, {
     permissionFallback: options.permissionFallback,
   });
   if (!response.headers.has('x-ratelimit-resource')) observation.resource = resource;
+  observation.endpoint = normalizeGitHubEndpoint(options.init?.method, String(options.url));
   recordGitHubApiCall(observation);
   if (observation.rateLimited) await flushGitHubApiMeter();
   return response;

@@ -9,9 +9,15 @@ import {
   type DispatchMailboxResult,
   type DispatchMessage,
 } from '@archon/core/db/dispatch';
+import { serviceGitHubFetchWithPermissionFallback } from '@archon/core/github/request';
+import { GitHubCoreQuotaReservedError } from '@archon/core/github/metering';
 import { createLogger, getArchonHome } from '@archon/paths';
+import { parseGithubSubject, type DutyOfficerStaleIssue } from './duty-officer-clock';
 import {
   classifyInboxMessage,
+  isDutyOfficerEscalation,
+  type DutyOfficerDuplicateProof,
+  type DutyOfficerSubjectEvidence,
   type InboxClass,
   type InboxClassification,
   type InboxMessage,
@@ -67,6 +73,7 @@ export interface Digest {
   counts_by_rule: Record<string, number>;
   actionable: Record<string, unknown>[];
   nudges: Record<string, unknown>[];
+  duty_officer_duplicate_review: (DutyOfficerDuplicateProof & { id: string })[];
   disposal_plan: { id: string; recipient: string; rule_id: string; reason: string }[];
   disposal_results: { id: string; ok: boolean; reason: string | null }[];
   alerts: AlertRow[];
@@ -108,6 +115,7 @@ export interface InboxReaderDeps {
   atomicWrite?: (path: string, contents: string) => Promise<void>;
   readText?: (path: string) => Promise<string>;
   appendText?: (path: string, contents: string) => Promise<void>;
+  readDutyOfficerSubject?: (issue: DutyOfficerStaleIssue) => Promise<DutyOfficerSubjectEvidence>;
   log?: {
     info: (data: unknown, message?: string) => void;
     warn: (data: unknown, message?: string) => void;
@@ -219,6 +227,14 @@ function markdown(digest: Digest): string {
   lines.push('', '## Nudges', '');
   for (const nudge of digest.nudges) {
     lines.push(`- ${nudge.collapse_key} x${nudge.count} (newest ${nudge.newest_created_at})`);
+  }
+  lines.push('', '## XO duplicate review', '');
+  for (const item of digest.duty_officer_duplicate_review) {
+    if (item.evidence === 'newer_comment') {
+      lines.push(`- ${item.id} ${item.subject_key} newer_comment ${item.comment_created_at}`);
+    } else {
+      lines.push(`- ${item.id} ${item.subject_key} closed`);
+    }
   }
   return `${lines.join('\n')}\n`;
 }
@@ -399,6 +415,123 @@ async function listAllRecipients(
   return { pages, cursors: Object.fromEntries(nextCursors) };
 }
 
+const COMMENT_PAGE_CAP = 20;
+
+function dutyOfficerGithubTimeoutMs(): number {
+  return Math.max(1_000, Number(process.env.DUTY_OFFICER_GITHUB_TIMEOUT_MS) || 15_000);
+}
+
+function parseNextLink(header: string | null): string | null {
+  if (!header) return null;
+  for (const part of header.split(',')) {
+    const match = /<([^>]+)>;\s*rel="next"/.exec(part.trim());
+    if (match) return match[1];
+  }
+  return null;
+}
+
+function absentDutyOfficerProof(): DutyOfficerSubjectEvidence {
+  return { ok: false };
+}
+
+async function githubGet(
+  url: string,
+  fetchImpl?: (url: string) => Promise<Response>
+): Promise<Response> {
+  const response = fetchImpl
+    ? await fetchImpl(url)
+    : await serviceGitHubFetchWithPermissionFallback({
+        service: 'duty_officer',
+        url,
+        conditionalGet: true,
+        reserveCore: true,
+        init: {
+          headers: {
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'bdc-harness-inbox-reader',
+            'X-GitHub-Api-Version': '2022-11-28',
+          },
+          signal: AbortSignal.timeout(dutyOfficerGithubTimeoutMs()),
+        },
+      });
+  if (!response.ok) throw new Error(`duty_officer_github_http_${response.status}`);
+  return response;
+}
+
+export async function readDutyOfficerSubjectDefault(
+  issue: DutyOfficerStaleIssue,
+  fetchImpl?: (url: string) => Promise<Response>
+): Promise<DutyOfficerSubjectEvidence> {
+  const issueUrl = `https://api.github.com/repos/${encodeURIComponent(issue.owner)}/${encodeURIComponent(issue.repo)}/issues/${issue.number}`;
+  const response = await githubGet(issueUrl, fetchImpl);
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    return absentDutyOfficerProof();
+  }
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+    return absentDutyOfficerProof();
+  }
+  const state = (payload as { state?: unknown; pull_request?: unknown }).state;
+  // A closed issue is proof by itself, including when it also has pull_request.
+  if (state === 'closed') return { ok: true, state: 'closed', comments: [] };
+  if (state !== 'open') return absentDutyOfficerProof();
+
+  let url: string | null = `${issueUrl}/comments?per_page=100`;
+  const comments: { body: string; created_at: string }[] = [];
+  for (let pageNumber = 1; url !== null; pageNumber += 1) {
+    if (pageNumber > COMMENT_PAGE_CAP) return absentDutyOfficerProof();
+    const pageResponse = await githubGet(url, fetchImpl);
+    let page: unknown;
+    try {
+      page = await pageResponse.json();
+    } catch {
+      return absentDutyOfficerProof();
+    }
+    if (!Array.isArray(page)) return absentDutyOfficerProof();
+    for (const raw of page) {
+      if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+        return absentDutyOfficerProof();
+      }
+      const comment = raw as { body?: unknown; created_at?: unknown };
+      // A missing body cannot be checked for Duty Officer markers. Coercing it
+      // to '' would let that comment prove a newer human reply.
+      if (typeof comment.body !== 'string' || typeof comment.created_at !== 'string') {
+        return absentDutyOfficerProof();
+      }
+      comments.push({ body: comment.body, created_at: comment.created_at });
+    }
+    // An empty page can still carry a next Link. Page length does not end the read.
+    const next = parseNextLink(pageResponse.headers.get('link'));
+    if (next !== null && pageNumber >= COMMENT_PAGE_CAP) return absentDutyOfficerProof();
+    url = next;
+  }
+  return { ok: true, state: 'open', comments };
+}
+
+/** Used by the clock. Explicit operator runs can still request fresh proof. */
+export function createDutyOfficerSubjectPoller(
+  read = readDutyOfficerSubjectDefault,
+  now = Date.now
+): typeof readDutyOfficerSubjectDefault {
+  const nextPoll = new Map<string, number>();
+  return async (issue, fetchImpl) => {
+    const key = `${issue.owner.toLowerCase()}/${issue.repo.toLowerCase()}#${issue.number}`;
+    if ((nextPoll.get(key) ?? 0) > now()) return absentDutyOfficerProof();
+    const evidence = await read(issue, fetchImpl);
+    if (evidence.ok) {
+      nextPoll.delete(key);
+      if (nextPoll.size >= 2048) {
+        const oldest = nextPoll.keys().next().value;
+        if (oldest !== undefined) nextPoll.delete(oldest);
+      }
+      nextPoll.set(key, now() + 20 * 60_000);
+    }
+    return evidence;
+  };
+}
+
 export async function runInboxReader(
   deps: InboxReaderDeps = {},
   config = resolveInboxReaderConfig(process.env)
@@ -419,6 +552,39 @@ export async function runInboxReader(
   const register = deps.registerWorker ?? registerWorker;
   const heartbeat = deps.heartbeatWorker ?? heartbeatWorker;
   const logger = deps.log ?? realLog;
+  const readSubject = deps.readDutyOfficerSubject ?? readDutyOfficerSubjectDefault;
+  const evidenceCache = new Map<string, DutyOfficerSubjectEvidence>();
+  let coreReserved = false;
+  const evidenceFor = async (issue: DutyOfficerStaleIssue): Promise<DutyOfficerSubjectEvidence> => {
+    const key = `${issue.owner.toLowerCase()}/${issue.repo.toLowerCase()}#${issue.number}`;
+    const cached = evidenceCache.get(key);
+    if (cached) return cached;
+    if (coreReserved) return absentDutyOfficerProof();
+    let evidence: DutyOfficerSubjectEvidence;
+    try {
+      evidence = await readSubject(issue);
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : 'Error';
+      coreReserved = error instanceof GitHubCoreQuotaReservedError;
+      if (coreReserved) logger.info({}, 'duty_officer_subject_reads_deferred_for_core_quota');
+      else {
+        logger.warn(
+          { owner: issue.owner, repo: issue.repo, number: issue.number, errorName },
+          'duty_officer_subject_lookup_failed'
+        );
+      }
+      evidence = { ok: false };
+    }
+    if (!evidence.ok) evidence = { ok: false };
+    evidenceCache.set(key, evidence);
+    return evidence;
+  };
+  const classifyListedMessage = async (message: InboxMessage): Promise<InboxClassification> => {
+    if (!isDutyOfficerEscalation(message)) return classifyInboxMessage(message);
+    const issue = parseGithubSubject(message.subject_key);
+    if (!issue) return classifyInboxMessage(message);
+    return classifyInboxMessage(message, await evidenceFor(issue));
+  };
   const errors: string[] = [];
   let skippedRace = 0;
   let digest: Digest | null = null;
@@ -464,7 +630,7 @@ export async function runInboxReader(
           counts[recipient].skipped += 1;
           continue;
         }
-        const result = classifyInboxMessage(message);
+        const result = await classifyListedMessage(message);
         classified.push({ message, result });
         counts[recipient][result.class] += 1;
         countsByRule[result.rule_id] = (countsByRule[result.rule_id] ?? 0) + 1;
@@ -472,6 +638,7 @@ export async function runInboxReader(
     }
     const actionable: Digest['actionable'] = [];
     const plan: Digest['disposal_plan'] = [];
+    const dutyOfficerReview: Digest['duty_officer_duplicate_review'] = [];
     const nudgeMap = new Map<
       string,
       { recipient: string; collapse_key: string; ids: string[]; dates: string[] }
@@ -505,11 +672,20 @@ export async function runInboxReader(
         group.dates.push(message.created_at);
         nudgeMap.set(key, group);
       }
+      const dutyOfficerDuplicate = result.rule_id === 'info_duty_officer_duplicate';
+      if (dutyOfficerDuplicate && message.acknowledged_at === null && result.duty_officer_proof) {
+        dutyOfficerReview.push({
+          id: message.id,
+          subject_key: result.duty_officer_proof.subject_key,
+          evidence: result.duty_officer_proof.evidence,
+          comment_created_at: result.duty_officer_proof.comment_created_at,
+        });
+      }
       if (message.acknowledged_at !== null) {
         counts[message.recipient].acked_open += 1;
       } else if (started.getTime() - Date.parse(message.created_at) < config.minAgeMs) {
         counts[message.recipient].too_young += 1;
-      } else {
+      } else if (!dutyOfficerDuplicate) {
         const number = result.rule_id.startsWith('info_review')
           ? 'R1'
           : result.rule_id.startsWith('info_submit')
@@ -518,7 +694,9 @@ export async function runInboxReader(
               ? 'R3'
               : result.rule_id.startsWith('nudge_taskmaster')
                 ? 'R4'
-                : 'R5';
+                : result.rule_id === 'info_merge_notice'
+                  ? 'R6'
+                  : 'R5';
         plan.push({
           id: message.id,
           recipient: message.recipient,
@@ -599,6 +777,7 @@ export async function runInboxReader(
       counts_by_rule: countsByRule,
       actionable,
       nudges,
+      duty_officer_duplicate_review: dutyOfficerReview,
       disposal_plan: plan,
       disposal_results: [],
       alerts: [...alerts],
@@ -767,12 +946,13 @@ export function startInboxReader(deps: InboxReaderDeps = {}): void {
   if (timer !== undefined) return;
   const config = resolveInboxReaderConfig(process.env);
   if (config.intervalMs === 0) return;
+  const readDutyOfficerSubject = deps.readDutyOfficerSubject ?? createDutyOfficerSubjectPoller();
   let inFlight = false;
   const tick = async (): Promise<void> => {
     if (inFlight) return;
     inFlight = true;
     try {
-      await runInboxReader(deps, config);
+      await runInboxReader({ ...deps, readDutyOfficerSubject }, config);
     } finally {
       inFlight = false;
     }

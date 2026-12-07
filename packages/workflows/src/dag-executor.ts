@@ -6,8 +6,9 @@
  * Captures all assistant output regardless of streaming mode for $node_id.output substitution.
  */
 import { existsSync } from 'fs';
-import { chmod, mkdir, readFile, unlink, writeFile } from 'fs/promises';
+import { chmod, mkdir, readFile, rm, unlink, writeFile } from 'fs/promises';
 import { randomUUID } from 'crypto';
+import { isDeepStrictEqual } from 'util';
 import { tmpdir } from 'os';
 import {
   isAbsolute,
@@ -18,6 +19,7 @@ import {
 } from 'path';
 import { execFileAsync } from '@archon/git';
 import { discoverScriptsForCwd } from './script-discovery';
+import { LANE_SCRIPTS_ENV, materializeLaneScripts, scriptUsesLaneScripts } from './lane-scripts';
 import { resolveModelForNode, type ModelOverride } from './model-override';
 import type {
   IWorkflowPlatform,
@@ -37,6 +39,15 @@ import {
   getRegisteredProviders,
   isRegisteredProvider,
   resolveProviderId,
+  isOpenRouterRoute,
+  isCustomerRepo,
+  normalizeRepoSlug,
+  scanDiffForOpenRouter,
+  serializeOpenRouterRequestContent,
+  formatHitLocation,
+  OPENROUTER_TOOL_LOOP_PROVIDER_ID,
+  type ScanResult,
+  type ScanHit,
 } from '@archon/providers';
 import type {
   DagNode,
@@ -53,8 +64,10 @@ import type {
   EffortLevel,
   ThinkingConfig,
   SandboxSettings,
+  UnattendedQuestionsMode,
 } from './schemas';
 import { deriveNodeExecutionRequirements } from './schemas/dag-node';
+import type { IdleHandoffMode } from './schemas/workflow';
 import {
   isBashNode,
   isLoopNode,
@@ -66,7 +79,7 @@ import {
 } from './schemas';
 import { collectRuntimeEvidence, renderManifestV2 } from './reliability/evidence-collector';
 import { formatToolCall } from './utils/tool-formatter';
-import { createLogger } from '@archon/paths';
+import { createLogger, laneEnv } from '@archon/paths';
 import { getWorkflowEventEmitter, buildGateResultField } from './event-emitter';
 import type { GateResult } from './event-emitter';
 import type { IWorkflowStore } from './store';
@@ -107,6 +120,7 @@ import {
   resolveAgentPersona,
   InfrastructureClassBlock,
   isPaperworkNode,
+  isAdvisoryNode,
   hasPushArtifact,
 } from './executor-shared';
 import {
@@ -115,7 +129,7 @@ import {
   selectQuotaExhaustionRoute,
 } from './node-failover';
 import { loadAgentRegistry, resolveAgent } from './agents/registry';
-import type { AgentRegistry } from './agents/registry';
+import type { AgentRegistry, AgentPersona } from './agents/registry';
 import { loadContext } from '@archon/persona-context-loader';
 import { deriveEntryRung, computeFrontierCost } from './model-rates';
 import {
@@ -133,7 +147,19 @@ import type {
   RunOutcome,
   TerminalWorkflowPersistence,
 } from './reliability/types';
-import { withRunLease } from './run-lease';
+import { runLeaseGapSeconds, withRunLease } from './run-lease';
+import { DEFAULT_CLAUDE_FAILOVER_MODEL, isReviewNode } from './reliability/seat-node-failover';
+import {
+  NODE_TOKEN_ENV,
+  describeNodeTeardown,
+  endNodeProcessTree,
+  finalizeRunTeardown,
+  isTerminalRunStatus,
+} from './run-teardown';
+import {
+  isCodexOnlyV2ProviderId,
+  type CodexOnlyV2ProviderId,
+} from './reliability/dispatch-binding';
 
 function cancellationPersistence(
   runId: string,
@@ -166,10 +192,11 @@ async function persistCancellation(
   reason: string
 ): Promise<boolean> {
   try {
-    await deps.store.cancelWorkflowRun(
-      workflowRun.id,
-      cancellationPersistence(workflowRun.id, reason, nodeId)
-    );
+    const teardownMetadataForCancel = await finalizeRunTeardown(deps.store, workflowRun);
+    await deps.store.cancelWorkflowRun(workflowRun.id, {
+      ...cancellationPersistence(workflowRun.id, reason, nodeId),
+      metadata: teardownMetadataForCancel,
+    });
     return true;
   } catch (error) {
     const failedAt = new Date().toISOString();
@@ -444,6 +471,131 @@ async function writePlanReviewEscalationPacket(
   return packetPath;
 }
 
+// ---------------------------------------------------------------------------
+// WO-HARNESS-JUNE-SHAPE-LANE-REBUILD-01 (bdc-xo#6687): two opt-in engine keys.
+//
+// unattended_questions: report -- a non-interactive loop node that escalates or
+//   terminal-blocks completes with output exactly UNATTENDED_QUESTION_OUTPUT and
+//   its question in $ARTIFACTS_DIR/questions/<node id>.md. A lane detects it with:
+//     when: "$<node id>.output == 'UNATTENDED_QUESTION=true'"
+//   (and the opposite branch with `!=`).
+//
+// idle_handoff: overseer -- an AI step or loop step whose idle timer fires records
+//   the workflow event `idle_handoff_overseer` and completes with output exactly
+//   IDLE_HANDOFF_OUTPUT. No node_failed is written for the timeout. A lane detects it with:
+//     when: "$<node id>.output == 'IDLE_HANDOFF=true'"
+//   For "any step of the run ended idle", OR the atoms:
+//     when: "$a.output == 'IDLE_HANDOFF=true' || $b.output == 'IDLE_HANDOFF=true'"
+//
+// The output is the whole string (not a line inside a longer text) because the
+// `when:` evaluator compares the full output with `==`; the details live in the
+// event data and the questions file. Neither key adds a limit, timer or retry.
+// ---------------------------------------------------------------------------
+export const UNATTENDED_QUESTION_OUTPUT = 'UNATTENDED_QUESTION=true';
+export const IDLE_HANDOFF_OUTPUT = 'IDLE_HANDOFF=true';
+const IDLE_HANDOFF_LAST_OUTPUT_LINES = 200;
+
+function lastLines(text: string, count: number): string {
+  const lines = text.split('\n');
+  return lines.length <= count ? text : lines.slice(-count).join('\n');
+}
+
+async function writeUnattendedQuestionFile(
+  artifactsDir: string,
+  workflowRun: WorkflowRun,
+  nodeId: string,
+  details: {
+    iteration: number;
+    source: string;
+    question: string;
+    reason: string;
+    rawOutput: string;
+  }
+): Promise<string> {
+  const dir = join(artifactsDir, 'questions');
+  const path = join(dir, `${sanitizeArtifactKey(nodeId)}.md`);
+  const body = [
+    `# Unattended question from ${nodeId}`,
+    '',
+    `- run: ${workflowRun.id}`,
+    `- workflow: ${workflowRun.workflow_name}`,
+    `- node: ${nodeId}`,
+    `- iteration: ${String(details.iteration)}`,
+    `- source: ${details.source}`,
+    '',
+    '## Question',
+    '',
+    details.question,
+    '',
+    '## Reason',
+    '',
+    details.reason,
+    '',
+    '## Node output',
+    '',
+    '```',
+    details.rawOutput,
+    '```',
+    '',
+  ].join('\n');
+  await mkdir(dir, { recursive: true });
+  await writeFile(path, body, 'utf8');
+  return path;
+}
+
+async function recordIdleHandoffEvent(
+  deps: WorkflowDeps,
+  workflowRun: WorkflowRun,
+  nodeId: string,
+  artifactsDir: string | undefined,
+  details: {
+    kind: 'step' | 'loop';
+    idleMs: number;
+    lastOutput: string;
+    iteration?: number;
+    reason?: string;
+  }
+): Promise<void> {
+  getLog().warn(
+    { nodeId, workflowRunId: workflowRun.id, idleMs: details.idleMs, kind: details.kind },
+    'dag.idle_handoff_overseer'
+  );
+  const evidence = {
+    step_id: nodeId,
+    step_kind: details.kind,
+    idle_ms: details.idleMs,
+    last_output: lastLines(details.lastOutput, IDLE_HANDOFF_LAST_OUTPUT_LINES),
+    ...(details.iteration !== undefined ? { iteration: details.iteration } : {}),
+    ...(details.reason !== undefined ? { reason: details.reason } : {}),
+  };
+  if (artifactsDir) {
+    const dir = join(artifactsDir, 'idle-handoffs');
+    try {
+      await mkdir(dir, { recursive: true });
+      await writeFile(
+        join(dir, encodeURIComponent(nodeId) + '.json'),
+        JSON.stringify(evidence),
+        'utf8'
+      );
+    } catch (err) {
+      getLog().warn({ err, nodeId }, 'idle_handoff_artifact_write_failed');
+    }
+  }
+  await deps.store
+    .createWorkflowEvent({
+      workflow_run_id: workflowRun.id,
+      event_type: 'idle_handoff_overseer',
+      step_name: nodeId,
+      data: evidence,
+    })
+    .catch((err: Error) => {
+      getLog().error(
+        { err, workflowRunId: workflowRun.id, eventType: 'idle_handoff_overseer' },
+        'workflow_event_persist_failed'
+      );
+    });
+}
+
 function hasUnapprovedFailedPlanReviewAncestor(
   node: DagNode,
   allNodes: readonly DagNode[],
@@ -547,6 +699,10 @@ interface WorkflowLevelOptions {
   // failover_provider/failover_model. Control-plane only -- never sent to the SDK.
   failoverProvider?: string;
   failoverModel?: string;
+  // WO-HARNESS-JUNE-SHAPE-LANE-REBUILD-01: opt-in engine keys, control-plane only.
+  // See UNATTENDED_QUESTION_OUTPUT and IDLE_HANDOFF_OUTPUT below.
+  unattendedQuestions?: UnattendedQuestionsMode;
+  idleHandoff?: IdleHandoffMode;
 }
 
 /**
@@ -576,17 +732,430 @@ function resolveFailoverTarget(
   };
 }
 
+function buildApprovalRejectionNode(node: ApprovalNode, prompt: string): PromptNode {
+  return {
+    id: `${node.id}:on_reject`,
+    prompt,
+    ...(node.depends_on ? { depends_on: node.depends_on } : {}),
+    ...(node.idle_timeout ? { idle_timeout: node.idle_timeout } : {}),
+  };
+}
+
+/**
+ * Nodes built by buildFailoverNode for a cross-provider failover dispatch. The
+ * persona binding sites (resolveNodeProviderAndModel and executeLoopNode) treat
+ * a node in this set like a per-node binding override: the primary persona's
+ * model pin is dropped so the dispatch runs on the failover_model (or the
+ * failover provider's configured default), never on the primary pin. Without
+ * this, resolveAgentPersona passed a Claude pin such as claude-fable-5 or sonnet
+ * straight through to OpenRouter on a Kimi review failover and the recovery
+ * route failed with an incompatible model id (Overseer, bdc-harness PR 1494
+ * round 1; WO-HARNESS-PERSONA-MODEL-DECLARED-01). The persona's instructions and
+ * tool list are kept.
+ */
+const failoverDispatchNodes = new WeakSet();
+
+/** True when the node is a cross-provider failover clone from buildFailoverNode. */
+function isFailoverDispatchNode(node: object): boolean {
+  return failoverDispatchNodes.has(node);
+}
+
 /** Clone an AI node for a provider failover without retaining an incompatible persona. */
 function buildFailoverNode(
   node: DagNode,
   target: { provider: string; model: string | undefined; agent?: string }
 ): DagNode {
-  return {
+  const clone = {
     ...node,
     provider: target.provider,
     model: target.model,
     ...(target.agent !== undefined ? { agent: target.agent, persona: undefined } : {}),
   } as DagNode;
+  failoverDispatchNodes.add(clone);
+  return clone;
+}
+
+// ---------------------------------------------------------------------------
+// OpenRouter review fence (WO-HARNESS-OPENROUTER-REVIEW-DIFF-SCAN-01)
+//
+// Before any diff/prompt from a customer repository reaches an OpenRouter
+// review seat, scan the transmitted content (repository diff + outgoing
+// prompt) for secrets and customer data. On any hit -- or a scan that cannot
+// run -- reroute that review to the node's non-OpenRouter failover (else
+// codex-native-strict). On a clean scan, pin the OpenRouter request to
+// no-training / zero-retention providers. One openrouter_diff_scan event is
+// recorded per decision. The pure scan + classifiers live in
+// @archon/providers/openrouter-review-fence; this is the executor-side gate.
+// ---------------------------------------------------------------------------
+
+/** Non-OpenRouter review seat used when a node declares no usable failover. */
+const CODEX_STRICT_FALLBACK_PROVIDER = 'codex-native-strict';
+
+/**
+ * Repository-diff scan results, cached by `${runId}:${headSha}`. The repo diff
+ * is identical for every node in a run at a fixed HEAD, so it is scanned once;
+ * the outgoing PROMPT is scanned on every request and never cached (a prompt
+ * verdict is never reused for another node, iteration or retry) -- spec Test 10.
+ */
+const openRouterDiffScanCache = new Map<string, ScanResult>();
+
+/** Test hook: drop the cached repository-diff scan results. */
+export function clearOpenRouterDiffScanCache(): void {
+  openRouterDiffScanCache.clear();
+}
+
+/** Git probes used by the gate; overridable in tests. */
+interface FenceGitProbes {
+  resolveRemote: (cwd: string) => Promise<string | null>;
+  resolveHeadSha: (cwd: string) => Promise<string>;
+  resolveDiff: (cwd: string, baseBranch: string) => Promise<string>;
+}
+
+async function defaultResolveRemote(cwd: string): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync('git', ['-C', cwd, 'remote', 'get-url', 'origin'], {
+      timeout: 10_000,
+    });
+    return stdout.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+async function defaultResolveHeadSha(cwd: string): Promise<string> {
+  const { stdout } = await execFileAsync('git', ['-C', cwd, 'rev-parse', 'HEAD'], {
+    timeout: 10_000,
+  });
+  return stdout.trim();
+}
+
+async function defaultResolveDiff(cwd: string, baseBranch: string): Promise<string> {
+  let base = baseBranch;
+  try {
+    const { stdout } = await execFileAsync('git', ['-C', cwd, 'merge-base', baseBranch, 'HEAD'], {
+      timeout: 15_000,
+    });
+    base = stdout.trim() || baseBranch;
+  } catch {
+    base = baseBranch;
+  }
+  const { stdout } = await execFileAsync('git', ['-C', cwd, 'diff', `${base}..HEAD`], {
+    timeout: 30_000,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  return stdout;
+}
+
+/** Parse OPENROUTER_FENCE_TENANT_SLUGS (comma list) into trimmed, non-empty slugs. */
+function parseTenantSlugsFromEnv(): string[] {
+  return (process.env.OPENROUTER_FENCE_TENANT_SLUGS ?? '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+/** Persist one openrouter_diff_scan event. Awaited so the decision is durable
+ *  before the (possibly rerouted) request is dispatched. */
+async function emitOpenRouterDiffScanEvent(
+  deps: WorkflowDeps,
+  runId: string,
+  nodeId: string,
+  data: Record<string, unknown>
+): Promise<void> {
+  try {
+    await deps.store.createWorkflowEvent({
+      workflow_run_id: runId,
+      event_type: 'openrouter_diff_scan',
+      step_name: nodeId,
+      data,
+    });
+  } catch (err) {
+    getLog().error(
+      { err: err as Error, workflowRunId: runId, eventType: 'openrouter_diff_scan' },
+      'workflow_event_persist_failed'
+    );
+  }
+}
+
+export interface OpenRouterFenceDecision {
+  /** True when this was an OpenRouter route on a customer repo (gate ran). */
+  applicable: boolean;
+  /** True when the route was moved off OpenRouter. */
+  rerouted: boolean;
+  routedProvider: string;
+  routedModel: string | undefined;
+  /** True when the route stays on OpenRouter and must carry the privacy pin. */
+  privacyPin: boolean;
+  verdict: ScanResult['verdict'] | 'skipped';
+  reason: string;
+  hitKinds: string[];
+  hitLocations: string[];
+}
+
+export interface OpenRouterFenceParams {
+  deps: WorkflowDeps;
+  workflowRun: WorkflowRun;
+  nodeId: string;
+  cwd: string;
+  baseBranch: string;
+  provider: string;
+  model: string | undefined;
+  failoverTarget: { provider: string; model: string | undefined; agent: string | undefined } | null;
+  finalPrompt: string;
+  /** The system / persona prompt transmitted to OpenRouter alongside
+   *  finalPrompt. Scanned together with finalPrompt so customer data carried in
+   *  a persona/system prompt cannot bypass the fence. Undefined when the route
+   *  carries no system prompt. */
+  systemPrompt?: string;
+  /** The structured-output format of the request. GlmProvider appends the
+   *  serialized schema to the transmitted user message, so it is part of the
+   *  scanned outgoing content. */
+  outputFormat?: SendQueryOptions['outputFormat'];
+  /** Overrides the env slug list (tests). */
+  tenantSlugs?: readonly string[];
+  /** Overrides the git probes (tests). */
+  gitProbes?: Partial<FenceGitProbes>;
+  /** Overrides the scanner (tests) -- counts diff vs prompt invocations. */
+  scanText?: (text: string, mode: 'diff' | 'prompt') => Promise<ScanResult>;
+  /** Default true; set false to compute the decision without recording an event. */
+  emitEvent?: boolean;
+}
+
+/**
+ * Resolve the repository identity the fence keys on, as an owner/repo slug.
+ * Order: (1) trusted run metadata -- the harness-registered codebase of this
+ * run (repository_url, else a name already in owner/repo form); (2) the
+ * checkout's git origin. Returns null when neither yields a slug; the caller
+ * fails closed on null.
+ */
+export async function resolveFenceRepoIdentity(
+  deps: WorkflowDeps,
+  workflowRun: WorkflowRun,
+  cwd: string,
+  probes: Pick<FenceGitProbes, 'resolveRemote'>
+): Promise<string | null> {
+  const codebaseId = workflowRun.codebase_id;
+  if (codebaseId) {
+    try {
+      const codebase = await deps.store.getCodebase(codebaseId);
+      const fromMetadata =
+        normalizeRepoSlug(codebase?.repository_url) ?? normalizeRepoSlug(codebase?.name);
+      if (fromMetadata) return fromMetadata;
+    } catch {
+      // fall through to the origin lookup
+    }
+  }
+  const remote = await probes.resolveRemote(cwd).catch(() => null);
+  return normalizeRepoSlug(remote);
+}
+
+/**
+ * Run the review fence for a single (possibly rerouted) node/iteration entry.
+ * Returns a decision the caller applies: reroute the provider/model (and drop
+ * the OpenRouter persona), or keep OpenRouter and set the privacy pin.
+ */
+export async function applyOpenRouterReviewFence(
+  params: OpenRouterFenceParams
+): Promise<OpenRouterFenceDecision> {
+  const {
+    deps,
+    workflowRun,
+    nodeId,
+    cwd,
+    baseBranch,
+    provider,
+    model,
+    failoverTarget,
+    finalPrompt,
+  } = params;
+
+  const notApplicable: OpenRouterFenceDecision = {
+    applicable: false,
+    rerouted: false,
+    routedProvider: provider,
+    routedModel: model,
+    privacyPin: false,
+    verdict: 'skipped',
+    reason: '',
+    hitKinds: [],
+    hitLocations: [],
+  };
+
+  if (!isOpenRouterRoute(provider, model)) return notApplicable;
+
+  const probes: FenceGitProbes = {
+    resolveRemote: defaultResolveRemote,
+    resolveHeadSha: defaultResolveHeadSha,
+    resolveDiff: defaultResolveDiff,
+    ...params.gitProbes,
+  };
+
+  // Repository identity -- FAIL CLOSED (Overseer 45ebb830). Trusted run
+  // metadata first (the codebase registered in the harness for this run), the
+  // checkout's git origin only as a fallback. An OpenRouter route whose repo
+  // identity cannot be resolved is treated as scan_unavailable and rerouted;
+  // rerouting a non-customer repo with unresolvable identity is the accepted
+  // cost (XO decision 2026-11-03).
+  const identity = await resolveFenceRepoIdentity(deps, workflowRun, cwd, probes);
+  if (identity !== null && !isCustomerRepo(identity)) return notApplicable;
+  const identityUnresolved = identity === null;
+  const repoSlug = identity ?? '<unresolved>';
+
+  const tenantSlugs = params.tenantSlugs ?? parseTenantSlugsFromEnv();
+  const scanText =
+    params.scanText ??
+    ((text: string, mode: 'diff' | 'prompt'): Promise<ScanResult> =>
+      scanDiffForOpenRouter(text, { mode, tenantSlugs, cwd }));
+
+  let verdict: ScanResult['verdict'] = 'clean';
+  let reason = '';
+  const hits: ScanHit[] = [];
+
+  if (identityUnresolved) {
+    // Cannot tell whether this is a customer repo -> cannot prove the request
+    // is safe to send. Reroute and record the decision.
+    verdict = 'scan_unavailable';
+    reason = 'repo_identity_unresolved';
+  } else if (resolveProviderId(provider) === OPENROUTER_TOOL_LOOP_PROVIDER_ID) {
+    // The tool-loop seat reads files under cwd and sends tool results to
+    // OpenRouter AFTER this gate runs, so no pre-send scan can cover what it
+    // transmits. Always reroute on a customer repo.
+    verdict = 'scan_unavailable';
+    reason = 'repo_read_unscannable';
+  } else if (tenantSlugs.length === 0) {
+    // Fail closed: cannot prove the change is slug-free without the slug list.
+    verdict = 'scan_unavailable';
+    reason = 'tenant_slugs_unset';
+  } else {
+    // (a) Repository diff -- cached by run id + HEAD sha.
+    let diffResult: ScanResult;
+    try {
+      const headSha = await probes.resolveHeadSha(cwd);
+      const cacheKey = `${workflowRun.id}:${headSha}`;
+      const cached = openRouterDiffScanCache.get(cacheKey);
+      if (cached) {
+        diffResult = cached;
+      } else {
+        const diffText = await probes.resolveDiff(cwd, baseBranch);
+        diffResult = await scanText(diffText, 'diff');
+        openRouterDiffScanCache.set(cacheKey, diffResult);
+      }
+    } catch {
+      diffResult = { verdict: 'scan_unavailable', hits: [], reason: 'repo_diff_unavailable' };
+    }
+
+    // (b) Outgoing request -- the COMPLETE serialized request content, built by
+    // the same function GlmProvider uses to build what it sends: the system /
+    // persona prompt, the user prompt, and the JSON instruction + serialized
+    // outputFormat.schema appended to the user message. Scanning anything less
+    // would let customer data in a persona or schema reach OpenRouter unseen.
+    // Scanned every request, never cached.
+    const outgoingContent = serializeOpenRouterRequestContent(finalPrompt, {
+      systemPrompt: params.systemPrompt,
+      outputFormat: params.outputFormat,
+    });
+    let promptResult: ScanResult;
+    try {
+      promptResult = await scanText(outgoingContent, 'prompt');
+    } catch {
+      promptResult = { verdict: 'scan_unavailable', hits: [], reason: 'prompt_scan_failed' };
+    }
+
+    hits.push(...diffResult.hits, ...promptResult.hits);
+    if (diffResult.verdict === 'scan_unavailable' || promptResult.verdict === 'scan_unavailable') {
+      verdict = 'scan_unavailable';
+      reason =
+        diffResult.verdict === 'scan_unavailable'
+          ? (diffResult.reason ?? 'scan_unavailable')
+          : (promptResult.reason ?? 'scan_unavailable');
+    } else if (diffResult.verdict === 'hit' || promptResult.verdict === 'hit') {
+      verdict = 'hit';
+      reason = 'customer_data';
+    } else {
+      verdict = 'clean';
+    }
+  }
+
+  const hitKinds = [...new Set(hits.map(h => h.kind))];
+  const hitLocations = hits.map(formatHitLocation);
+
+  let rerouted = false;
+  let routedProvider = provider;
+  let routedModel = model;
+  let privacyPin = false;
+
+  if (verdict === 'clean') {
+    privacyPin = true;
+  } else {
+    rerouted = true;
+    if (failoverTarget && !isOpenRouterRoute(failoverTarget.provider, failoverTarget.model)) {
+      routedProvider = failoverTarget.provider;
+      routedModel = failoverTarget.model;
+    } else {
+      routedProvider = CODEX_STRICT_FALLBACK_PROVIDER;
+      routedModel = undefined;
+    }
+  }
+
+  if (params.emitEvent !== false) {
+    await emitOpenRouterDiffScanEvent(deps, workflowRun.id, nodeId, {
+      repo: repoSlug,
+      node_id: nodeId,
+      original_provider: provider,
+      routed_provider: routedProvider,
+      verdict,
+      reason,
+      hit_kinds: hitKinds,
+      hit_locations: hitLocations,
+    });
+  }
+
+  return {
+    applicable: true,
+    rerouted,
+    routedProvider,
+    routedModel,
+    privacyPin,
+    verdict,
+    reason,
+    hitKinds,
+    hitLocations,
+  };
+}
+
+/**
+ * Resolve the non-OpenRouter reroute target after an OpenRouter request was
+ * refused for having no zdr / data_collection:deny endpoint, and record an
+ * openrouter_diff_scan event (reason openrouter_no_private_endpoint). The
+ * request is NEVER retried without the pin -- the provider already failed
+ * closed; this only chooses where the review goes instead.
+ */
+export async function emitNoPrivateEndpointReroute(params: {
+  deps: WorkflowDeps;
+  workflowRun: WorkflowRun;
+  nodeId: string;
+  provider: string;
+  repo: string;
+  failoverTarget: { provider: string; model: string | undefined; agent: string | undefined } | null;
+}): Promise<{ routedProvider: string; routedModel: string | undefined }> {
+  const { failoverTarget } = params;
+  let routedProvider = CODEX_STRICT_FALLBACK_PROVIDER;
+  let routedModel: string | undefined;
+  if (failoverTarget && !isOpenRouterRoute(failoverTarget.provider, failoverTarget.model)) {
+    routedProvider = failoverTarget.provider;
+    routedModel = failoverTarget.model;
+  }
+  await emitOpenRouterDiffScanEvent(params.deps, params.workflowRun.id, params.nodeId, {
+    repo: params.repo,
+    node_id: params.nodeId,
+    original_provider: params.provider,
+    routed_provider: routedProvider,
+    verdict: 'scan_unavailable',
+    reason: 'openrouter_no_private_endpoint',
+    hit_kinds: [],
+    hit_locations: [],
+  });
+  return { routedProvider, routedModel };
 }
 
 /**
@@ -1266,6 +1835,22 @@ async function safeSendMessage(
 }
 
 /**
+ * First error line naming a repair failure (`repair_target_`, `repair_gate_closed:`
+ * or `ERROR:`), else the first non-empty line. Used for repair_failure_reason.
+ */
+export function repairFailureReason(errorText: string): string {
+  const lines = errorText
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => line.length > 0);
+  for (const line of lines) {
+    const idx = line.search(/repair_target_|repair_gate_closed:|ERROR:/);
+    if (idx >= 0) return line.slice(idx);
+  }
+  return lines[0] ?? 'unknown';
+}
+
+/**
  * Single-quote a string for safe inline shell use.
  * Replaces each ' with '\'' (end quote, literal single-quote, re-open quote).
  */
@@ -1662,6 +2247,19 @@ export function substituteNodeOutputRefs(
     const wrap = (val: string): string =>
       escapedForBash && !swallowQuotes ? `${leadingQuote}${val}${trailingQuote}` : val;
 
+    // Reserved token $_run.output.failed_nodes (WO-HARNESS-JUNE-SHAPE-LANE-REBUILD-01,
+    // Correction E amendment rule 1b, bdc-xo#6451 comment 7191042669): the ids of the
+    // nodes recorded failed so far in this run, sorted and comma-separated, or '' when
+    // none. A step that must judge "no node of the run failed" reads it. Step ids that
+    // start with "_" are not used by any workflow, so the name cannot collide.
+    if (nodeId === '_run' && field === 'failed_nodes') {
+      const failed = [...nodeOutputs.entries()]
+        .filter(([, out]) => out.state === 'failed')
+        .map(([id]) => id)
+        .sort()
+        .join(',');
+      return escapedForBash ? wrap(shellQuote(failed)) : failed;
+    }
     const nodeOutput = nodeOutputs.get(nodeId);
     if (!nodeOutput) {
       getLog().warn({ nodeId, match }, 'dag_node_output_ref_unknown_node');
@@ -1697,6 +2295,528 @@ export function substituteNodeOutputRefs(
 // buildSDKHooksFromYAML moved to @archon/providers/src/claude/provider.ts
 // loadMcpConfig moved to @archon/providers/src/claude/provider.ts
 
+/** The existing DAG execution input, shared with invocation binding preparation. */
+export type DagBindingWorkflow = {
+  name: string;
+  nodes: readonly DagNode[];
+  inputs?: Record<string, { default: string }>;
+  interactive?: boolean;
+  // WO-HARNESS-NODE-PROVIDER-FAILOVER-01: workflow-root failover defaults
+  // (snake_case YAML field names on WorkflowDefinition).
+  failover_provider?: string;
+  failover_model?: string;
+  // WO-HARNESS-JUNE-SHAPE-LANE-REBUILD-01: opt-in workflow-root engine keys.
+  unattended_questions?: 'report';
+  idle_handoff?: 'overseer';
+} & WorkflowLevelOptions;
+
+interface DagNodeBindingInput {
+  node: DagNode;
+  workflowProvider: string;
+  workflowModel: string | undefined;
+  config: WorkflowConfig;
+  workflowLevelOptions?: WorkflowLevelOptions;
+  modelOverride?: ModelOverride;
+  // Selected loop failovers already own a provider/model pair; never reapply overrides.
+  kind: 'prompt' | 'loop' | 'selected-loop';
+  // Ordinary loops capture options before the awaited persona-registry read.
+  loopOptions?: SendQueryOptions;
+  nodeBindingOverridden?: boolean;
+  /** Preparation remains conservative about loop persona pins. */
+  preparation?: boolean;
+  // Ordinary prompt/command fields are captured before awaiting the registry.
+  promptFields?: {
+    systemPrompt: string | undefined;
+    allowedTools: string[] | undefined;
+  };
+}
+
+interface DagBindingBase {
+  declaredProvider: string;
+  provider: string;
+  model: string | undefined;
+  assistantModels: Record<string, string | undefined>;
+}
+
+function resolveDagBindingBase(input: DagNodeBindingInput): DagBindingBase {
+  const { node, workflowProvider, workflowModel, config, modelOverride } = input;
+  const assistantModels =
+    input.kind === 'selected-loop'
+      ? {}
+      : Object.fromEntries(
+          Object.entries(config.assistants).map(([providerId, assistant]) => [
+            providerId,
+            assistant?.model as string | undefined,
+          ])
+        );
+  const resolved =
+    input.kind === 'selected-loop'
+      ? { provider: workflowProvider, model: workflowModel }
+      : resolveModelForNode({
+          nodeId: node.id,
+          nodeProvider: node.provider,
+          nodeModel: node.model,
+          workflowProvider,
+          workflowModel,
+          assistantModels,
+          modelOverride,
+        });
+  // Selected-loop pairs were checked by the caller's existing dispatch path.
+  if (input.kind !== 'selected-loop' && !isRegisteredProvider(resolved.provider)) {
+    throw new Error(
+      `Node '${node.id}': unknown provider '${resolved.provider}'. Registered: ${getRegisteredProviders()
+        .map(p => p.id)
+        .join(', ')}`
+    );
+  }
+  return { declaredProvider: node.provider ?? workflowProvider, ...resolved, assistantModels };
+}
+
+interface DagBindingResult {
+  base: DagBindingBase;
+  provider: string;
+  factoryProvider: string;
+  model: string | undefined;
+  declaredModelId: string | undefined;
+  options: SendQueryOptions;
+  persona: AgentPersona | undefined;
+}
+
+// Computation only apart from the existing resolver's diagnostic logs.
+// No provider, context, platform, execution-store or filesystem work occurs here.
+function finishDagPersonaBinding(
+  input: DagNodeBindingInput,
+  base: DagBindingBase,
+  persona: AgentPersona | undefined
+): DagBindingResult {
+  const { node, config } = input;
+  const { provider, model } = base;
+  if (input.kind !== 'prompt') {
+    const options =
+      input.loopOptions ??
+      buildLoopNodeOptions(node as LoopNode, provider, model, config, input.workflowLevelOptions);
+    if (persona) {
+      const personaForLoop =
+        !input.preparation &&
+        (input.nodeBindingOverridden ||
+          input.modelOverride?.nodes?.[node.id] ||
+          isFailoverDispatchNode(node))
+          ? {
+              ...persona,
+              model:
+                provider === 'claude'
+                  ? (options.model ??
+                    persona.model ??
+                    (isReviewNode(node) ? undefined : DEFAULT_CLAUDE_FAILOVER_MODEL))
+                  : undefined,
+            }
+          : persona;
+      const resolution = resolveAgentPersona(personaForLoop, options.model, provider);
+      // Keep the explicit undefined model property produced by ordinary Codex personas.
+      options.model = resolution.model;
+      options.systemPrompt = options.systemPrompt
+        ? `${resolution.systemPrompt}\n\n${options.systemPrompt}`
+        : resolution.systemPrompt;
+    }
+    return {
+      base,
+      provider: resolveProviderId(provider),
+      factoryProvider: provider,
+      model: options.model,
+      declaredModelId: model,
+      options,
+      persona,
+    };
+  }
+  const promptBinding = resolveDagPromptPersonaBinding(input, base, persona);
+  return completeDagPromptBinding(input, base, promptBinding, promptBinding.systemPrompt);
+}
+
+interface DagPromptPersonaBinding {
+  model: string | undefined;
+  systemPrompt: string | undefined;
+  allowedTools: string[] | undefined;
+  persona: AgentPersona | undefined;
+}
+
+function resolveDagPromptPersonaBinding(
+  input: DagNodeBindingInput,
+  base: DagBindingBase,
+  persona: AgentPersona | undefined
+): DagPromptPersonaBinding {
+  const { node, workflowProvider, workflowModel, modelOverride } = input;
+  const { provider, model, assistantModels } = base;
+  let effectiveModel = model;
+  const promptFields = input.promptFields ?? {
+    systemPrompt: node.systemPrompt,
+    allowedTools: node.allowed_tools,
+  };
+  let effectiveSystemPrompt = promptFields.systemPrompt;
+  let effectiveAllowedTools = promptFields.allowedTools;
+  if (persona) {
+    // A per-node override owns the binding completely. It must not be rejected
+    // because the persona pins a different provider's model, or because a
+    // Claude-targeted override is paired with a persona that has no model.
+    // Retain the persona prompt/tools while replacing its model binding with
+    // the override for Claude (whose persona resolver requires a model) and
+    // removing it for providers whose persona resolver does not.
+    const nodeBindingOverride = modelOverride?.nodes?.[node.id];
+    const bindingReplacesPersonaModel =
+      nodeBindingOverride !== undefined || isFailoverDispatchNode(node);
+    const personaForResolution = bindingReplacesPersonaModel
+      ? {
+          ...persona,
+          model:
+            provider === 'claude'
+              ? (model ??
+                assistantModels[provider] ??
+                persona.model ??
+                (isReviewNode(node) ? undefined : DEFAULT_CLAUDE_FAILOVER_MODEL))
+              : undefined,
+        }
+      : persona;
+    const personaResolution = resolveAgentPersona(personaForResolution, effectiveModel, provider);
+    effectiveModel = resolveModelForNode({
+      nodeId: node.id,
+      nodeProvider: node.provider,
+      nodeModel: node.model,
+      personaModel: personaResolution.model,
+      workflowProvider,
+      workflowModel,
+      assistantModels,
+      modelOverride,
+    }).model;
+    if (effectiveModel === undefined && bindingReplacesPersonaModel && provider === 'claude')
+      effectiveModel = personaResolution.model;
+    // Prepend agent system prompt (agent role comes before node task)
+    effectiveSystemPrompt = effectiveSystemPrompt
+      ? `${personaResolution.systemPrompt}\n\n${effectiveSystemPrompt}`
+      : personaResolution.systemPrompt;
+    // Agent tools only apply when node doesn't already restrict tools
+    if (personaResolution.allowedTools && !effectiveAllowedTools) {
+      effectiveAllowedTools = personaResolution.allowedTools;
+    }
+  }
+
+  return {
+    model: effectiveModel,
+    systemPrompt: effectiveSystemPrompt,
+    allowedTools: effectiveAllowedTools,
+    persona,
+  };
+}
+
+// Ordinary execution calls this after awaited context loading. Keep live option,
+// assistant and declared-telemetry reads here, after persona/model selection.
+function completeDagPromptBinding(
+  input: DagNodeBindingInput,
+  base: DagBindingBase,
+  personaBinding: DagPromptPersonaBinding,
+  effectiveSystemPrompt: string | undefined
+): DagBindingResult {
+  const { node, config, modelOverride } = input;
+  const workflowLevelOptions = input.workflowLevelOptions ?? {};
+  const { provider, model } = base;
+  const { model: effectiveModel, allowedTools: effectiveAllowedTools, persona } = personaBinding;
+  // Build universal base options
+  const baseOptions: SendQueryOptions = {};
+  if (effectiveModel) baseOptions.model = effectiveModel;
+  if (config.envVars && Object.keys(config.envVars).length > 0) {
+    baseOptions.env = config.envVars;
+  }
+  if (effectiveSystemPrompt !== undefined) baseOptions.systemPrompt = effectiveSystemPrompt;
+  if (node.maxBudgetUsd !== undefined) baseOptions.maxBudgetUsd = node.maxBudgetUsd;
+  const fb = node.fallbackModel ?? workflowLevelOptions.fallbackModel;
+  if (fb) baseOptions.fallbackModel = fb;
+  if (node.output_format) {
+    baseOptions.outputFormat = { type: 'json_schema', schema: node.output_format };
+  }
+
+  // Build raw nodeConfig -- provider translates internally
+  const nodeConfig: NodeConfig = {
+    mcp: node.mcp,
+    hooks: node.hooks,
+    skills: node.skills,
+    agents: node.agents,
+    allowed_tools: effectiveAllowedTools,
+    denied_tools: node.denied_tools,
+    effort: node.effort ?? workflowLevelOptions.effort,
+    thinking: node.thinking ?? workflowLevelOptions.thinking,
+    sandbox: node.sandbox ?? workflowLevelOptions.sandbox,
+    betas: node.betas ?? workflowLevelOptions.betas,
+    output_format: node.output_format,
+    maxBudgetUsd: node.maxBudgetUsd,
+    systemPrompt: effectiveSystemPrompt,
+    fallbackModel: fb,
+  };
+
+  // Assistant config stays keyed by the id as written (assistants.grok still applies).
+  const assistantConfig = config.assistants[provider] ?? {};
+  const canonicalProvider = resolveProviderId(provider);
+
+  const options: SendQueryOptions = {
+    ...baseOptions,
+    nodeConfig,
+    assistantConfig,
+  };
+
+  return {
+    base,
+    provider: canonicalProvider,
+    factoryProvider: canonicalProvider,
+    model: effectiveModel,
+    options,
+    persona,
+    declaredModelId: modelOverride?.nodes?.[node.id]?.model ?? model,
+  };
+}
+
+function dagWorkflowLevelOptions(workflow: DagBindingWorkflow): WorkflowLevelOptions {
+  return {
+    effort: workflow.effort,
+    thinking: workflow.thinking,
+    fallbackModel: workflow.fallbackModel,
+    betas: workflow.betas,
+    sandbox: workflow.sandbox,
+    // WO-HARNESS-NODE-PROVIDER-FAILOVER-01: workflow-level failover defaults.
+    failoverProvider: workflow.failover_provider,
+    failoverModel: workflow.failover_model,
+    // WO-HARNESS-JUNE-SHAPE-LANE-REBUILD-01: opt-in, absent means today's behavior.
+    ...(workflow.unattended_questions === 'report' ? { unattendedQuestions: 'report' } : {}),
+    ...(workflow.idle_handoff === 'overseer' ? { idleHandoff: 'overseer' } : {}),
+  };
+}
+
+declare const preparedDagBindingsBrand: unique symbol;
+/** Opaque invocation-owned binding handle, never an admission or dispatch authority. */
+export interface PreparedDagBindings {
+  readonly [preparedDagBindingsBrand]: true;
+}
+
+type DagBindingRole = 'primary' | 'availability' | 'quota' | 'approval-rejection';
+interface PreparedDagBindingState {
+  identityPolicy: 'codex-only-v2' | undefined;
+  inputs: {
+    cwd: string;
+    workflow: DagBindingWorkflow;
+    workflowProvider: string;
+    workflowModel: string | undefined;
+    config: WorkflowConfig;
+    modelOverride: ModelOverride | undefined;
+  };
+  registry: AgentRegistry;
+  // Owner index is independent of synthetic IDs, which can collide with real node IDs.
+  bindings: Map<number, Map<DagBindingRole, DagBindingResult>>;
+}
+const preparedDagBindingStates = new WeakMap<PreparedDagBindings, PreparedDagBindingState>();
+
+function assertPreparedCodexProvider(provider: string | undefined): void {
+  if (provider !== undefined && provider !== 'codex') {
+    throw new Error('prepared_dag_bindings: restricted bindings require exact logical codex');
+  }
+}
+
+export async function prepareDagBindings(
+  cwd: string,
+  workflow: DagBindingWorkflow,
+  workflowProvider: string,
+  workflowModel: string | undefined,
+  config: WorkflowConfig,
+  modelOverride?: ModelOverride,
+  identityPolicy?: 'codex-only-v2'
+): Promise<PreparedDagBindings> {
+  if (identityPolicy !== undefined && identityPolicy !== 'codex-only-v2') {
+    throw new Error('prepared_dag_bindings: invalid identity_policy');
+  }
+  const inputs = structuredClone({
+    cwd,
+    workflow,
+    workflowProvider,
+    workflowModel,
+    config,
+    modelOverride,
+  });
+  const assertProvider = (provider: unknown): void => {
+    if (identityPolicy === 'codex-only-v2') {
+      if (provider !== undefined && !isCodexOnlyV2ProviderId(provider)) {
+        throw new Error('prepared_dag_bindings: v2 requires literal Codex provider identity');
+      }
+    } else {
+      assertPreparedCodexProvider(provider as string | undefined);
+    }
+  };
+  assertProvider(inputs.workflowProvider);
+  assertProvider(inputs.workflow.failover_provider);
+  assertProvider(inputs.modelOverride?.workflow?.provider);
+  if (identityPolicy === 'codex-only-v2') {
+    // The public execution shape omits the raw root provider; do not lose its declaration.
+    assertProvider((inputs.workflow as DagBindingWorkflow & { provider?: unknown }).provider);
+    for (const node of inputs.workflow.nodes) {
+      assertProvider(node.provider);
+      assertProvider(node.failover_provider);
+    }
+    for (const override of Object.values(inputs.modelOverride?.nodes ?? {})) {
+      assertProvider(override.provider);
+    }
+  }
+  const registry = structuredClone(await loadAgentRegistry(join(cwd, '.archon', 'agents')));
+  const state: PreparedDagBindingState = { identityPolicy, inputs, registry, bindings: new Map() };
+  const defaults = dagWorkflowLevelOptions(inputs.workflow);
+  for (const [index, owner] of inputs.workflow.nodes.entries()) {
+    const records = new Map<DagBindingRole, DagBindingResult>();
+    state.bindings.set(index, records);
+    const prepare = (
+      node: DagNode,
+      role: DagBindingRole,
+      selected?: { provider: string; model: string | undefined }
+    ): DagBindingResult => {
+      const input: DagNodeBindingInput = {
+        node,
+        workflowProvider: selected?.provider ?? inputs.workflowProvider,
+        workflowModel: selected ? selected.model : inputs.workflowModel,
+        config: inputs.config,
+        modelOverride: inputs.modelOverride,
+        workflowLevelOptions: defaults,
+        preparation: true,
+        kind: selected ? 'selected-loop' : isLoopNode(node) ? 'loop' : 'prompt',
+      };
+      assertProvider(node.provider);
+      assertProvider(node.failover_provider);
+      assertProvider(input.modelOverride?.nodes?.[node.id]?.provider);
+      const base = resolveDagBindingBase(input);
+      assertProvider(base.declaredProvider);
+      assertProvider(base.provider);
+      const ref = node as { agent?: string; persona?: string };
+      const agentName = ref.agent ?? ref.persona;
+      if (agentName && !registry.has(agentName)) {
+        throw new Error(`prepared_dag_bindings: agent_not_found for node '${node.id}'`);
+      }
+      const persona = agentName ? resolveAgent(agentName, registry) : undefined;
+      const result = finishDagPersonaBinding(input, base, persona);
+      assertProvider(result.provider);
+      assertProvider(result.factoryProvider);
+      records.set(role, result);
+      return result;
+    };
+    if (isApprovalNode(owner)) {
+      if (owner.approval.on_reject)
+        prepare(
+          buildApprovalRejectionNode(owner, owner.approval.on_reject.prompt),
+          'approval-rejection'
+        );
+      continue;
+    }
+    if (isBashNode(owner) || isCancelNode(owner) || isScriptNode(owner) || isEvidenceNode(owner))
+      continue;
+    const primary = prepare(owner, 'primary');
+    const availability = resolveFailoverTarget(owner, defaults);
+    const quota = selectQuotaExhaustionRoute(primary.factoryProvider, owner, defaults);
+    for (const [role, target] of [
+      ['availability', availability],
+      ['quota', quota.kind === 'failover' ? { ...quota, agent: owner.failover_agent } : null],
+    ] as const) {
+      if (!target) continue;
+      const selected = isLoopNode(owner)
+        ? {
+            provider: target.provider,
+            model:
+              target.model ??
+              (inputs.config.assistants[target.provider]?.model as string | undefined),
+          }
+        : undefined;
+      prepare(
+        buildFailoverNode(owner, selected ? { ...target, ...selected } : target),
+        role,
+        selected
+      );
+    }
+  }
+  const handle = Object.freeze({}) as PreparedDagBindings;
+  preparedDagBindingStates.set(handle, state);
+  return handle;
+}
+
+export type PreparedDagModelEvidence =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'undefined' }
+  | { readonly kind: 'value'; readonly value: string };
+
+export interface PreparedDagBindingEvidence {
+  readonly ownerIndex: number;
+  readonly ownerNodeId: string;
+  readonly role: 'primary' | 'availability' | 'quota' | 'approval-rejection';
+  readonly declaredProvider: CodexOnlyV2ProviderId;
+  readonly effectiveProvider: CodexOnlyV2ProviderId;
+  readonly canonicalProvider: CodexOnlyV2ProviderId;
+  readonly factoryRequestedProvider: CodexOnlyV2ProviderId;
+  readonly logicalProvider: 'codex';
+  readonly requiredTransport: 'codex-native-strict';
+  readonly prePersonaModel: PreparedDagModelEvidence;
+  readonly resolvedModel: PreparedDagModelEvidence;
+  readonly declaredModel: PreparedDagModelEvidence;
+  readonly requestModel: PreparedDagModelEvidence;
+}
+
+function preparedDagModelEvidence(record: object, key: string): PreparedDagModelEvidence {
+  if (!Object.hasOwn(record, key)) return Object.freeze({ kind: 'absent' });
+  const value = (record as Record<string, unknown>)[key];
+  if (value === undefined) return Object.freeze({ kind: 'undefined' });
+  if (typeof value !== 'string') {
+    throw new Error('prepared_dag_bindings: evidence model must be a string or undefined');
+  }
+  return Object.freeze({ kind: 'value', value });
+}
+
+function preparedDagEvidenceProvider(provider: string): CodexOnlyV2ProviderId {
+  if (!isCodexOnlyV2ProviderId(provider)) {
+    throw new Error('prepared_dag_bindings: evidence requires literal Codex provider identity');
+  }
+  return provider;
+}
+
+/** Captured binding evidence only; requiredTransport is a future enforcement requirement. */
+export function describePreparedDagBindings(
+  handle: PreparedDagBindings
+): readonly PreparedDagBindingEvidence[] {
+  const state = preparedDagBindingStates.get(handle);
+  if (state?.identityPolicy !== 'codex-only-v2') {
+    throw new Error('prepared_dag_bindings: evidence requires a recognized v2 handle');
+  }
+  const rows: PreparedDagBindingEvidence[] = [];
+  const roles: readonly DagBindingRole[] = [
+    'primary',
+    'availability',
+    'quota',
+    'approval-rejection',
+  ];
+  for (const [ownerIndex, records] of [...state.bindings.entries()].sort(
+    ([left], [right]) => left - right
+  )) {
+    for (const role of roles) {
+      const result = records.get(role);
+      if (!result) continue;
+      rows.push(
+        Object.freeze({
+          ownerIndex,
+          ownerNodeId: state.inputs.workflow.nodes[ownerIndex].id,
+          role,
+          declaredProvider: preparedDagEvidenceProvider(result.base.declaredProvider),
+          effectiveProvider: preparedDagEvidenceProvider(result.base.provider),
+          canonicalProvider: preparedDagEvidenceProvider(result.provider),
+          factoryRequestedProvider: preparedDagEvidenceProvider(result.factoryProvider),
+          logicalProvider: 'codex',
+          requiredTransport: 'codex-native-strict',
+          prePersonaModel: preparedDagModelEvidence(result.base, 'model'),
+          resolvedModel: preparedDagModelEvidence(result, 'model'),
+          declaredModel: preparedDagModelEvidence(result, 'declaredModelId'),
+          requestModel: preparedDagModelEvidence(result.options, 'model'),
+        })
+      );
+    }
+  }
+  return Object.freeze(rows);
+}
+
 /**
  * Resolve per-node provider and model.
  * Node-level overrides take precedence over workflow defaults.
@@ -1715,7 +2835,8 @@ async function resolveNodeProviderAndModel(
   workflowRunId: string,
   cwd: string,
   workflowLevelOptions: WorkflowLevelOptions,
-  modelOverride?: ModelOverride
+  modelOverride?: ModelOverride,
+  preparedBinding?: DagBindingResult
 ): Promise<{
   provider: string;
   model: string | undefined;
@@ -1741,34 +2862,17 @@ async function resolveNodeProviderAndModel(
    */
   personaContextState: string;
 }> {
-  // Provider is explicit: node.provider ?? workflow.provider. Model never
-  // influences provider selection. Model strings pass through to the SDK.
-  const assistantModels = Object.fromEntries(
-    Object.entries(config.assistants).map(([providerId, assistant]) => [
-      providerId,
-      assistant?.model as string | undefined,
-    ])
-  );
-  const resolvedBinding = resolveModelForNode({
-    nodeId: node.id,
-    nodeProvider: node.provider,
-    nodeModel: node.model,
+  const bindingInput: DagNodeBindingInput = {
+    node,
     workflowProvider,
     workflowModel,
-    assistantModels,
+    config,
+    workflowLevelOptions,
     modelOverride,
-  });
-  const provider = resolvedBinding.provider;
-  if (!isRegisteredProvider(provider)) {
-    throw new Error(
-      `Node '${node.id}': unknown provider '${provider}'. ` +
-        `Registered: ${getRegisteredProviders()
-          .map(p => p.id)
-          .join(', ')}`
-    );
-  }
-
-  const model = resolvedBinding.model;
+    kind: 'prompt',
+  };
+  const base = preparedBinding?.base ?? resolveDagBindingBase(bindingInput);
+  const { provider } = base;
 
   // Get provider capabilities for capability warnings (static lookup, no instantiation)
   const caps = getProviderCapabilities(provider);
@@ -1839,124 +2943,71 @@ async function resolveNodeProviderAndModel(
   // The persona's model overrides the node-resolved model; its system prompt is
   // prepended to any node-level systemPrompt; its tools list (if present) is
   // used as allowed_tools (node-level allowed_tools take precedence if set).
-  let effectiveModel = model;
-  let effectiveSystemPrompt = node.systemPrompt;
-  let effectiveAllowedTools = node.allowed_tools;
-  // Persona wiki/oracle context-load state, forwarded to the contradiction dump.
-  let personaContextState = 'none';
-
+  if (!preparedBinding) {
+    bindingInput.promptFields = {
+      systemPrompt: node.systemPrompt,
+      allowedTools: node.allowed_tools,
+    };
+  }
   const nodeAgentRef = node as { agent?: string; persona?: string };
   const agentName = nodeAgentRef.agent ?? nodeAgentRef.persona;
-  if (agentName) {
-    const registry = await getAgentRegistry(cwd);
-    const persona = resolveAgent(agentName, registry);
-    if (persona) {
-      // A per-node override owns the binding completely. It must not be rejected
-      // because the persona pins a different provider's model, or because a
-      // Claude-targeted override is paired with a persona that has no model.
-      // Retain the persona prompt/tools while replacing its model binding with
-      // the override for Claude (whose persona resolver requires a model) and
-      // removing it for providers whose persona resolver does not.
-      const nodeBindingOverride = modelOverride?.nodes?.[node.id];
-      const personaForResolution = nodeBindingOverride
-        ? { ...persona, model: provider === 'claude' ? model : undefined }
-        : persona;
-      const personaResolution = resolveAgentPersona(personaForResolution, effectiveModel, provider);
-      effectiveModel = resolveModelForNode({
-        nodeId: node.id,
-        nodeProvider: node.provider,
-        nodeModel: node.model,
-        personaModel: personaResolution.model,
-        workflowProvider,
-        workflowModel,
-        assistantModels,
-        modelOverride,
-      }).model;
-      // Prepend agent system prompt (agent role comes before node task)
-      effectiveSystemPrompt = effectiveSystemPrompt
-        ? `${personaResolution.systemPrompt}\n\n${effectiveSystemPrompt}`
-        : personaResolution.systemPrompt;
-      // Agent tools only apply when node doesn't already restrict tools
-      if (personaResolution.allowedTools && !effectiveAllowedTools) {
-        effectiveAllowedTools = personaResolution.allowedTools;
-      }
-
-      // Load persona context (wiki + oracle) and prepend to system prompt.
-      // Paperwork/tail nodes (WO-HARNESS-PR-STATUS-TRUTH-AND-AUTOMERGE-01) run
-      // with a bare model -- skip the live wiki/oracle fetch entirely. Every
-      // failing tail node in the 2026-07-06 incident carried persona: xo and a
-      // context load; skipping it removes that failure surface. Model/system
-      // prompt/tools are still resolved above; only the context fetch is skipped.
-      if (persona.context) {
-        if (isPaperworkNode(node.id)) {
-          personaContextState = 'skipped';
-          getLog().debug({ nodeId: node.id, agentName }, 'dag.persona_context_skipped_paperwork');
-        } else {
-          const contextBlock = await loadContext(persona).catch((err: unknown) => {
-            getLog().warn({ agentName, err: (err as Error).message }, 'agent.context_load_failed');
-            personaContextState = 'failed';
-            return '';
-          });
-          if (contextBlock) {
-            personaContextState = 'loaded';
-            effectiveSystemPrompt = effectiveSystemPrompt
-              ? `${contextBlock}\n\n${effectiveSystemPrompt}`
-              : contextBlock;
-          } else if (personaContextState !== 'failed') {
-            personaContextState = 'empty';
-          }
+  const persona = preparedBinding
+    ? structuredClone(preparedBinding.persona)
+    : agentName
+      ? resolveAgent(agentName, await getAgentRegistry(cwd))
+      : undefined;
+  const preparedResult = preparedBinding ? structuredClone(preparedBinding) : undefined;
+  const promptBinding = preparedResult
+    ? undefined
+    : resolveDagPromptPersonaBinding(bindingInput, base, persona);
+  let effectiveSystemPrompt = preparedResult
+    ? preparedResult.options.systemPrompt
+    : promptBinding?.systemPrompt;
+  let personaContextState = 'none';
+  if (persona) {
+    // Load persona context (wiki + oracle) and prepend to system prompt.
+    // Paperwork/tail nodes (WO-HARNESS-PR-STATUS-TRUTH-AND-AUTOMERGE-01) run
+    // with a bare model -- skip the live wiki/oracle fetch entirely. Every
+    // failing tail node in the 2026-07-06 incident carried persona: xo and a
+    // context load; skipping it removes that failure surface. Model/system
+    // prompt/tools are still resolved above; only the context fetch is skipped.
+    if (persona.context) {
+      if (isPaperworkNode(node.id)) {
+        personaContextState = 'skipped';
+        getLog().debug({ nodeId: node.id, agentName }, 'dag.persona_context_skipped_paperwork');
+      } else {
+        const contextBlock = await loadContext(persona).catch((err: unknown) => {
+          getLog().warn({ agentName, err: (err as Error).message }, 'agent.context_load_failed');
+          personaContextState = 'failed';
+          return '';
+        });
+        if (contextBlock) {
+          personaContextState = 'loaded';
+          effectiveSystemPrompt = effectiveSystemPrompt
+            ? `${contextBlock}\n\n${effectiveSystemPrompt}`
+            : contextBlock;
+        } else if (personaContextState !== 'failed') {
+          personaContextState = 'empty';
         }
       }
     }
   }
-
-  // Build universal base options
-  const baseOptions: SendQueryOptions = {};
-  if (effectiveModel) baseOptions.model = effectiveModel;
-  if (config.envVars && Object.keys(config.envVars).length > 0) {
-    baseOptions.env = config.envVars;
+  let binding = preparedResult;
+  if (!binding) {
+    if (!promptBinding) throw new Error('dag_prompt_binding_missing');
+    binding = completeDagPromptBinding(bindingInput, base, promptBinding, effectiveSystemPrompt);
   }
-  if (effectiveSystemPrompt !== undefined) baseOptions.systemPrompt = effectiveSystemPrompt;
-  if (node.maxBudgetUsd !== undefined) baseOptions.maxBudgetUsd = node.maxBudgetUsd;
-  const fb = node.fallbackModel ?? workflowLevelOptions.fallbackModel;
-  if (fb) baseOptions.fallbackModel = fb;
-  if (node.output_format) {
-    baseOptions.outputFormat = { type: 'json_schema', schema: node.output_format };
+  const options = binding.options;
+  if (preparedResult) {
+    // Only decorate execution-local copies. Captured static bindings never change.
+    if (effectiveSystemPrompt !== undefined) options.systemPrompt = effectiveSystemPrompt;
+    if (options.nodeConfig) options.nodeConfig.systemPrompt = effectiveSystemPrompt;
   }
-
-  // Build raw nodeConfig -- provider translates internally
-  const nodeConfig: NodeConfig = {
-    mcp: node.mcp,
-    hooks: node.hooks,
-    skills: node.skills,
-    agents: node.agents,
-    allowed_tools: effectiveAllowedTools,
-    denied_tools: node.denied_tools,
-    effort: node.effort ?? workflowLevelOptions.effort,
-    thinking: node.thinking ?? workflowLevelOptions.thinking,
-    sandbox: node.sandbox ?? workflowLevelOptions.sandbox,
-    betas: node.betas ?? workflowLevelOptions.betas,
-    output_format: node.output_format,
-    maxBudgetUsd: node.maxBudgetUsd,
-    systemPrompt: effectiveSystemPrompt,
-    fallbackModel: fb,
-  };
-
-  // Assistant config stays keyed by the id as written (assistants.grok still applies).
-  const assistantConfig = config.assistants[provider] ?? {};
-  const canonicalProvider = resolveProviderId(provider);
-
-  const options: SendQueryOptions = {
-    ...baseOptions,
-    nodeConfig,
-    assistantConfig,
-  };
-
   return {
-    provider: canonicalProvider,
-    model: effectiveModel,
+    provider: binding.provider,
+    model: binding.model,
     options,
-    declaredModelId: modelOverride?.nodes?.[node.id]?.model ?? model,
+    declaredModelId: binding.declaredModelId,
     personaContextState,
   };
 }
@@ -2071,7 +3122,11 @@ async function executeNodeInternal(
   // Persona wiki/oracle context-load state from resolveNodeProviderAndModel,
   // dumped alongside the raw SDK message on a success-contradiction for
   // root-cause evidence (WO-HARNESS-PR-STATUS-TRUTH-AND-AUTOMERGE-01).
-  personaContextState = 'none'
+  personaContextState = 'none',
+  // Workflow-level failover defaults -- used by the OpenRouter review fence to
+  // resolve a node's non-OpenRouter reroute target (WO-HARNESS-OPENROUTER-
+  // REVIEW-DIFF-SCAN-01).
+  workflowLevelOptions: WorkflowLevelOptions = {}
 ): Promise<NodeExecutionResult> {
   const nodeStartTime = Date.now();
   const nodeContext: SendMessageContext = { workflowId: workflowRun.id, nodeName: node.id };
@@ -2178,6 +3233,52 @@ async function executeNodeInternal(
 
   // Substitute upstream node output references
   const finalPrompt = substituteNodeOutputRefs(substitutedPrompt, nodeOutputs);
+
+  // OpenRouter review fence (WO-HARNESS-OPENROUTER-REVIEW-DIFF-SCAN-01): on a
+  // customer-repo OpenRouter route, scan the repository diff + outgoing prompt
+  // before a provider is chosen. A hit (or a scan that cannot run) reroutes
+  // this node off OpenRouter to its non-OpenRouter failover (else
+  // codex-native-strict); a clean scan keeps OpenRouter and pins the request
+  // to no-training / zero-retention endpoints. Runs on EVERY entry, including
+  // an availability-failover re-dispatch onto an OpenRouter provider.
+  if (isOpenRouterRoute(provider, nodeOptions?.model)) {
+    const fenceDecision = await applyOpenRouterReviewFence({
+      deps,
+      workflowRun,
+      nodeId: node.id,
+      cwd,
+      baseBranch,
+      provider,
+      model: nodeOptions?.model,
+      failoverTarget: resolveFailoverTarget(node, workflowLevelOptions),
+      finalPrompt,
+      systemPrompt: nodeOptions?.systemPrompt,
+      outputFormat: nodeOptions?.outputFormat,
+    });
+    if (fenceDecision.applicable && fenceDecision.rerouted) {
+      getLog().warn(
+        {
+          nodeId: node.id,
+          from: provider,
+          to: fenceDecision.routedProvider,
+          verdict: fenceDecision.verdict,
+          reason: fenceDecision.reason,
+        },
+        'dag.openrouter_review_fence_rerouted'
+      );
+      provider = fenceDecision.routedProvider;
+      // Drop the model override and the OpenRouter persona system prompt the
+      // way buildFailoverNode does -- the reroute target is a different seat.
+      nodeOptions = {
+        ...nodeOptions,
+        model: fenceDecision.routedModel,
+        systemPrompt: undefined,
+        openrouterPrivacyPin: false,
+      };
+    } else if (fenceDecision.applicable && fenceDecision.privacyPin) {
+      nodeOptions = { ...nodeOptions, openrouterPrivacyPin: true };
+    }
+  }
 
   const aiClient = deps.getAgentProvider(provider);
   const streamingMode = platform.getStreamingMode();
@@ -2717,6 +3818,70 @@ async function executeNodeInternal(
       }
       const silenceReason: 'provider_never_started' | 'provider_silent' =
         nodeChunksSeen === 0 ? 'provider_never_started' : 'provider_silent';
+      // idle_handoff: overseer -- record the hand-off and complete the step in the
+      // IDLE_HANDOFF_OUTPUT state instead of writing node_failed for the timeout.
+      if (workflowLevelOptions.idleHandoff === 'overseer') {
+        await recordIdleHandoffEvent(deps, workflowRun, node.id, artifactsDir, {
+          kind: 'step',
+          idleMs: effectiveIdleTimeout,
+          lastOutput: nodeOutputText,
+          reason: silenceReason,
+        });
+        const idleDuration = Date.now() - nodeStartTime;
+        await logNodeComplete(logDir, workflowRun.id, node.id, node.command ?? '<inline>', {
+          durationMs: idleDuration,
+          tokens: nodeTokens,
+        });
+        await deps.store
+          .createWorkflowEvent({
+            workflow_run_id: workflowRun.id,
+            event_type: 'node_completed',
+            step_name: node.id,
+            data: {
+              duration_ms: idleDuration,
+              node_output: IDLE_HANDOFF_OUTPUT,
+              idle_handoff: true,
+              idle_timeout_ms: effectiveIdleTimeout,
+              reason: silenceReason,
+              ...(nodeCostUsd !== undefined ? { cost_usd: nodeCostUsd } : {}),
+              ...(nodeTokens ? { tokens: nodeTokens } : {}),
+              ...(declaredModelId !== undefined ? { declared_model_id: declaredModelId } : {}),
+              ...(nodeOptions?.model !== undefined
+                ? { requested_model_id: nodeOptions.model }
+                : {}),
+              ...(nodeServedModelId !== undefined ? { served_model_id: nodeServedModelId } : {}),
+              entry_rung: deriveEntryRung(provider, nodeOptions?.model),
+            },
+          })
+          .catch((err: Error) => {
+            getLog().error(
+              { err, workflowRunId: workflowRun.id, eventType: 'node_completed' },
+              'workflow_event_persist_failed'
+            );
+          });
+        emitter.emit({
+          type: 'node_completed',
+          runId: workflowRun.id,
+          nodeId: node.id,
+          nodeName: node.command ?? node.id,
+          duration: idleDuration,
+          ...(nodeCostUsd !== undefined ? { costUsd: nodeCostUsd } : {}),
+        });
+        await safeSendMessage(
+          platform,
+          conversationId,
+          `Node '${node.id}' went idle for ${String(effectiveIdleTimeout)}ms; handed to the Overseer (idle_handoff: overseer).`,
+          nodeContext
+        );
+        lastNodeCancelCheck.delete(`${workflowRun.id}:${node.id}`);
+        lastNodeActivityUpdate.delete(`${workflowRun.id}:${node.id}`);
+        return {
+          state: 'completed',
+          output: IDLE_HANDOFF_OUTPUT,
+          costUsd: nodeCostUsd,
+          ...(nodeTokens ? { tokens: nodeTokens } : {}),
+        };
+      }
       const progressError = `Node '${node.id}' ${silenceReason}: no provider output for ${String(effectiveIdleTimeout)}ms`;
       await safeSendMessage(
         platform,
@@ -3177,6 +4342,110 @@ async function executeNodeInternal(
 /** Default timeout for subprocess nodes (bash, script): 2 minutes */
 const SUBPROCESS_DEFAULT_TIMEOUT = 120_000;
 
+function recordedBaseBranchEnv(metadata: Record<string, unknown> | null | undefined): string {
+  const value = metadata?.base_branch;
+  if (typeof value !== 'string') return '';
+  return value.trim();
+}
+
+/** Persist only the bash event protocol's explicit allowlist. Best-effort always. */
+async function persistBashRunEvents(
+  deps: WorkflowDeps,
+  runId: string,
+  nodeId: string,
+  output: string
+): Promise<void> {
+  for (const line of output.split(/\r?\n/)) {
+    if (!line.startsWith('BDC_RUN_EVENT ')) continue;
+    try {
+      const value: unknown = JSON.parse(line.slice('BDC_RUN_EVENT '.length));
+      if (typeof value !== 'object' || value === null || Array.isArray(value)) continue;
+      const data = value as Record<string, unknown>;
+      // WO-HARNESS-JUNE-SHAPE-LANE-REBUILD-01 (Correction F, lane): a run whose question went
+      // back to the work order's author records run_outcome=returned_to_author. Allowlisted
+      // shape only: the outcome value, an optional positive issue number, the run id.
+      if (data.event_type === 'repair_handoff_overseer') {
+        const { round, head_sha: headSha, findings } = data;
+        if (
+          nodeId !== 'checkpoint-diff-repair' ||
+          round !== 3 ||
+          typeof headSha !== 'string' ||
+          !/^[0-9a-f]{40}$/.test(headSha) ||
+          !Array.isArray(findings) ||
+          !findings.every(finding => typeof finding === 'string')
+        )
+          continue;
+        await deps.store.createWorkflowEvent({
+          workflow_run_id: runId,
+          event_type: 'repair_handoff_overseer',
+          step_name: nodeId,
+          data: { round, head_sha: headSha, findings },
+        });
+        continue;
+      }
+      if (data.event_type === 'run_outcome') {
+        if (Buffer.byteLength(line, 'utf8') > 4096) continue;
+        const { outcome, issue, run_id: runIdField } = data;
+        if (outcome !== 'returned_to_author') continue;
+        if (
+          issue !== undefined &&
+          (typeof issue !== 'number' || !Number.isSafeInteger(issue) || issue <= 0)
+        )
+          continue;
+        if (typeof runIdField !== 'string' || runIdField.length === 0 || runIdField.length > 256)
+          continue;
+        await deps.store.createWorkflowEvent({
+          workflow_run_id: runId,
+          event_type: 'run_outcome',
+          step_name: nodeId,
+          data: {
+            event_type: 'run_outcome',
+            outcome,
+            run_id: runIdField,
+            ...(issue !== undefined ? { issue } : {}),
+          },
+        });
+        continue;
+      }
+      if (data.event_type !== 'duplicate_pr_suppressed' || Buffer.byteLength(line, 'utf8') > 4096)
+        continue;
+      const {
+        existing_pr: existingPr,
+        existing_pr_url: existingPrUrl,
+        kind,
+        salvage_branch: salvageBranch,
+      } = data;
+      if (
+        typeof existingPr !== 'number' ||
+        !Number.isSafeInteger(existingPr) ||
+        existingPr <= 0 ||
+        typeof existingPrUrl !== 'string' ||
+        existingPrUrl.length === 0 ||
+        existingPrUrl.length > 2048 ||
+        kind !== 'fallback' ||
+        typeof salvageBranch !== 'string' ||
+        salvageBranch.length === 0 ||
+        salvageBranch.length > 256
+      )
+        continue;
+      await deps.store.createWorkflowEvent({
+        workflow_run_id: runId,
+        event_type: 'duplicate_pr_suppressed',
+        step_name: nodeId,
+        data: {
+          event_type: 'duplicate_pr_suppressed',
+          existing_pr: existingPr,
+          existing_pr_url: existingPrUrl,
+          kind,
+          salvage_branch: salvageBranch,
+        },
+      });
+    } catch {
+      // Invalid JSON or unavailable event storage must never change node outcome.
+    }
+  }
+}
+
 /**
  * Execute a bash (shell script) DAG node.
  * Runs the script via a temp file, captures stdout as node output.
@@ -3244,13 +4513,17 @@ async function executeBashNode(
     : nodeRefResolved;
 
   const timeout = node.timeout ?? SUBPROCESS_DEFAULT_TIMEOUT;
+  const bashNodeToken = `${workflowRun.id}:${node.id}`;
   // Inject workflow inputs as INPUT_<NAME> env vars (belt-and-suspenders alongside template substitution).
   const inputEnvVars: Record<string, string> = resolvedInputs
     ? Object.fromEntries(
         Object.entries(resolvedInputs).map(([k, v]) => [`INPUT_${k.toUpperCase()}`, v])
       )
     : {};
-  const subprocessEnv: NodeJS.ProcessEnv = {
+  // laneEnv wraps the FULLY merged environment (including workflow and project envVars), so a
+  // personal GitHub token name or a fallback override added by configuration cannot reach a
+  // lane child (bdc-xo#5464).
+  const subprocessEnv: NodeJS.ProcessEnv = laneEnv({
     ...process.env,
     ARTIFACTS_DIR: artifactsDir,
     LOG_DIR: logDir,
@@ -3264,6 +4537,9 @@ async function executeBashNode(
     // recovery, and resolve-review-base all key off origin/$BASE_BRANCH, so a
     // lane-correct baseBranch here makes the whole tail lane-correct.
     BASE_BRANCH: baseBranch,
+    // Recorded run identity (WO-HARNESS-RUN-BRANCH-IDENTITY-01). Empty when the
+    // run has no base_branch, so open-pr fails closed instead of inventing one.
+    RECORDED_BASE_BRANCH: recordedBaseBranchEnv(workflowRun.metadata),
     // WORKFLOW_ID and WORKTREE_PATH as actual env vars (complement the $WORKFLOW_ID template token).
     WORKFLOW_ID: workflowRun.id,
     WORKTREE_PATH: cwd,
@@ -3273,12 +4549,20 @@ async function executeBashNode(
     ARCHON_NODE_OUT: join(artifactsDir || tmpdir(), 'node-out'),
     ...inputEnvVars,
     ...(envVars ?? {}),
-  };
+    // Node-specific ownership for timeout teardown: inherited by every descendant.
+    [NODE_TOKEN_ENV]: bashNodeToken,
+  });
 
   const safeNodeId = node.id.replace(/[^A-Za-z0-9._-]/g, '_');
   const safeRunId = workflowRun.id.replace(/[^A-Za-z0-9._-]/g, '_');
   const scriptDir = artifactsDir || tmpdir();
   const scriptFile = join(scriptDir, `node-${safeNodeId}-${safeRunId}.sh`);
+  // Bundled scripts/lane/*.sh (e.g. dprep.sh) for nodes that source them, so
+  // standalone CLI and source runs work without /app/scripts/lane/.
+  const laneScriptsDir = scriptUsesLaneScripts(finalScript)
+    ? join(scriptDir, `lane-scripts-${safeNodeId}-${safeRunId}`)
+    : undefined;
+  if (laneScriptsDir) subprocessEnv[LANE_SCRIPTS_ENV] = laneScriptsDir;
 
   try {
     let stdout = '';
@@ -3288,6 +4572,19 @@ async function executeBashNode(
         await mkdir(scriptDir, { recursive: true });
         await writeFile(scriptFile, finalScript, { mode: 0o600 });
         await chmod(scriptFile, 0o600);
+        if (laneScriptsDir) {
+          try {
+            await materializeLaneScripts(laneScriptsDir);
+          } catch (error) {
+            // Not fatal: the lane stub falls back to /app/scripts/lane/ and then
+            // logs that no dprep.sh was found, exactly like a failed install.
+            delete subprocessEnv.ARCHON_LANE_SCRIPTS_DIR;
+            getLog().warn(
+              { nodeId: node.id, err: (error as Error).message },
+              'lane_scripts_materialize_failed'
+            );
+          }
+        }
       } catch (error) {
         const err = error as Error & { code?: number | string };
         const details = err.message ? `: ${err.message}` : '';
@@ -3309,10 +4606,19 @@ async function executeBashNode(
       } catch {
         // Best-effort cleanup: deletion failures must not change node outcome.
       }
+      if (laneScriptsDir) {
+        try {
+          await rm(laneScriptsDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup, same as the node script file.
+        }
+      }
     }
 
     // Trim trailing newline from stdout (common shell behavior)
     const output = stdout.replace(/\n$/, '');
+
+    await persistBashRunEvents(deps, workflowRun.id, node.id, output);
 
     if (stderr.trim()) {
       getLog().warn({ nodeId: node.id, stderr: stderr.trim() }, 'bash_node_stderr');
@@ -3434,10 +4740,13 @@ async function executeBashNode(
     const err = error as Error & {
       killed?: boolean;
       code?: number | string;
+      stdout?: string;
       stderr?: string;
       scriptFile?: string;
       scriptPreparationFailed?: boolean;
     };
+    // A bash node may report an event before exiting nonzero.
+    await persistBashRunEvents(deps, workflowRun.id, node.id, err.stdout ?? '');
     const isTimeout = err.killed === true || (err.message ?? '').includes('timed out');
     const label = `Bash node '${node.id}'`;
     // Always run the formatter so logs get sanitized fields regardless of which
@@ -3449,6 +4758,13 @@ async function executeBashNode(
       errorMsg = `${label} failed: unable to prepare temporary script at ${err.scriptFile ?? scriptFile}`;
     } else if (isTimeout) {
       errorMsg = `${label} timed out after ${String(timeout)}ms`;
+      // Reap only this node's own processes (env token), never a concurrent node's.
+      const nodeTeardown = await endNodeProcessTree({
+        run: { id: workflowRun.id, working_path: cwd, started_at: workflowRun.started_at },
+        nodeStartMs: nodeStartTime,
+        nodeToken: bashNodeToken,
+      });
+      errorMsg += describeNodeTeardown(nodeTeardown);
     } else if (err.message?.includes('ENOENT')) {
       errorMsg = `${label} failed: bash executable not found in PATH`;
     } else if (err.message?.includes('EACCES')) {
@@ -3558,8 +4874,13 @@ async function executeScriptNode(
   const finalScript = substituteNodeOutputRefs(substitutedScript, nodeOutputs, false);
 
   const timeout = node.timeout ?? SUBPROCESS_DEFAULT_TIMEOUT;
-  const subprocessEnv =
-    envVars && Object.keys(envVars).length > 0 ? { ...process.env, ...envVars } : undefined;
+  const scriptNodeToken = `${workflowRun.id}:${node.id}`;
+  const subprocessEnv: NodeJS.ProcessEnv = laneEnv({
+    ...process.env,
+    ...(envVars ?? {}),
+    // Node-specific ownership for timeout teardown: inherited by every descendant.
+    [NODE_TOKEN_ENV]: scriptNodeToken,
+  });
 
   // Build the command and args based on runtime and inline vs named
   let cmd = '';
@@ -3797,6 +5118,12 @@ async function executeScriptNode(
     let errorMsg: string;
     if (isTimeout) {
       errorMsg = `${label} timed out after ${String(timeout)}ms`;
+      const nodeTeardown = await endNodeProcessTree({
+        run: { id: workflowRun.id, working_path: cwd, started_at: workflowRun.started_at },
+        nodeStartMs: nodeStartTime,
+        nodeToken: scriptNodeToken,
+      });
+      errorMsg += describeNodeTeardown(nodeTeardown);
     } else if (err.message?.includes('ENOENT')) {
       errorMsg = `${label} failed: '${cmd}' executable not found in PATH`;
     } else if (err.message?.includes('EACCES')) {
@@ -3899,7 +5226,9 @@ async function executeLoopNode(
   nodeOutputs: Map<string, NodeOutput>,
   config: WorkflowConfig,
   issueContext?: string,
-  workflowLevelOptions?: WorkflowLevelOptions
+  workflowLevelOptions?: WorkflowLevelOptions,
+  preparedBinding?: DagBindingResult,
+  nodeBindingOverridden = false
 ): Promise<NodeExecutionResult> {
   const loop = node.loop;
   const msgContext = { workflowId: workflowRun.id, nodeName: node.id };
@@ -3940,42 +5269,29 @@ async function executeLoopNode(
   // node's node_completed event represents its final iteration.
   let loopServedModelId: string | null | undefined;
   let loopServedMissingReason: string | undefined;
-  const resolvedOptions = buildLoopNodeOptions(
+  const loopInput: DagNodeBindingInput = {
     node,
     workflowProvider,
     workflowModel,
     config,
-    workflowLevelOptions
-  );
-
-  // Resolve agent persona for loop node (if `agent:` or `persona:` is declared).
-  // `persona:` is the human-facing alias for `agent:` -- both resolve identically.
-  // Applied to every iteration -- same semantics as prompt/command nodes:
-  // persona model overrides the loop-resolved model; persona system prompt is
-  // prepended to any node-level systemPrompt.
-  // Note: the loop path does NOT call loadContext (wiki + oracle) today;
-  // that pre-existing gap is tracked separately and is out of scope for the
-  // persona-alias WO (preserve current loop behavior identically).
+    workflowLevelOptions,
+    nodeBindingOverridden,
+    kind: 'selected-loop',
+    loopOptions: preparedBinding
+      ? undefined
+      : buildLoopNodeOptions(node, workflowProvider, workflowModel, config, workflowLevelOptions),
+  };
   const loopAgentRef = node as { agent?: string; persona?: string };
   const loopAgentName = loopAgentRef.agent ?? loopAgentRef.persona;
-  if (loopAgentName) {
-    const registry = await getAgentRegistry(cwd);
-    const persona = resolveAgent(loopAgentName, registry);
-    if (persona) {
-      // workflowProvider here is already the per-node provider (the outer
-      // dispatch resolves node.provider ?? workflowProvider before calling
-      // executeLoopNode), so a codex loop node is correctly recognized.
-      const personaResolution = resolveAgentPersona(
-        persona,
-        resolvedOptions.model,
-        workflowProvider
-      );
-      resolvedOptions.model = personaResolution.model;
-      resolvedOptions.systemPrompt = resolvedOptions.systemPrompt
-        ? `${personaResolution.systemPrompt}\n\n${resolvedOptions.systemPrompt}`
-        : personaResolution.systemPrompt;
-    }
-  }
+  const loopPersona = preparedBinding
+    ? undefined
+    : loopAgentName
+      ? resolveAgent(loopAgentName, await getAgentRegistry(cwd))
+      : undefined;
+  // No prompt override pass, persona tool inheritance or context loading on loops.
+  const resolvedOptions = preparedBinding
+    ? structuredClone(preparedBinding.options)
+    : finishDagPersonaBinding(loopInput, resolveDagBindingBase(loopInput), loopPersona).options;
 
   // Helper to log event store errors consistently
   const logEventStoreError = (err: Error, iteration: number): void => {
@@ -4017,6 +5333,153 @@ async function executeLoopNode(
   // output it stays true, so a resumed interactive loop or a reset fullOutput on the
   // next iteration cannot "un-detect" a signal the agent already emitted.
   let stickySignalDetected = false;
+
+  // WO-HARNESS-JUNE-SHAPE-LANE-REBUILD-01: opt-in end states (see
+  // UNATTENDED_QUESTION_OUTPUT / IDLE_HANDOFF_OUTPUT). Both write node_completed so
+  // resume treats the node as done and `when:` reads the exact output string.
+  const loopNodeStartedAt = Date.now();
+  const unattendedQuestionsReport =
+    workflowLevelOptions?.unattendedQuestions === 'report' && loop.interactive !== true;
+
+  const persistLoopNodeCompletedAs = async (
+    output: string,
+    extra: Record<string, unknown>
+  ): Promise<void> => {
+    await deps.store
+      .createWorkflowEvent({
+        workflow_run_id: workflowRun.id,
+        event_type: 'node_completed',
+        step_name: node.id,
+        data: {
+          duration_ms: Date.now() - loopNodeStartedAt,
+          node_output: output,
+          ...extra,
+          ...(loopTotalCostUsd !== undefined ? { cost_usd: loopTotalCostUsd } : {}),
+          ...(loopTotalTokens ? { tokens: loopTotalTokens } : {}),
+          entry_rung: deriveEntryRung(workflowProvider, workflowModel),
+          ...(loopTotalTokens ? { frontier_cost_usd: computeFrontierCost(loopTotalTokens) } : {}),
+          ...(workflowModel !== undefined ? { declared_model_id: workflowModel } : {}),
+          ...(resolvedOptions.model !== undefined
+            ? { requested_model_id: resolvedOptions.model }
+            : {}),
+          ...(loopServedModelId !== undefined ? { served_model_id: loopServedModelId } : {}),
+        },
+      })
+      .catch((err: Error) => {
+        getLog().error(
+          { err, workflowRunId: workflowRun.id, eventType: 'node_completed' },
+          'workflow_event_persist_failed'
+        );
+      });
+    getWorkflowEventEmitter().emit({
+      type: 'node_completed',
+      runId: workflowRun.id,
+      nodeId: node.id,
+      nodeName: node.id,
+      duration: Date.now() - loopNodeStartedAt,
+      ...(loopTotalCostUsd !== undefined ? { costUsd: loopTotalCostUsd } : {}),
+    });
+  };
+
+  // Returns undefined when the question file could not be written: the caller then
+  // takes today's failing path, so a question is never lost silently.
+  const completeWithUnattendedQuestion = async (
+    iteration: number,
+    source: string,
+    question: string,
+    reason: string,
+    rawOutput: string,
+    reasonData: Record<string, unknown>
+  ): Promise<NodeExecutionResult | undefined> => {
+    const questionsPath = await writeUnattendedQuestionFile(artifactsDir, workflowRun, node.id, {
+      iteration,
+      source,
+      question,
+      reason,
+      rawOutput,
+    }).catch((err: Error) => {
+      getLog().error(
+        { err, workflowRunId: workflowRun.id, nodeId: node.id, iteration },
+        'loop_node.unattended_question_write_failed'
+      );
+      return undefined;
+    });
+    if (!questionsPath) return undefined;
+
+    getLog().warn(
+      { nodeId: node.id, workflowRunId: workflowRun.id, iteration, source, questionsPath },
+      'loop_node.unattended_question_reported'
+    );
+    await deps.store
+      .createWorkflowEvent({
+        workflow_run_id: workflowRun.id,
+        event_type: 'workflow_artifact',
+        step_name: node.id,
+        data: {
+          artifact_type: 'file_created',
+          path: questionsPath,
+          nodeId: node.id,
+          reason: 'unattended_question',
+        },
+      })
+      .catch((err: Error) => {
+        getLog().error(
+          { err, workflowRunId: workflowRun.id, eventType: 'workflow_artifact' },
+          'workflow_event_persist_failed'
+        );
+      });
+    await persistLoopNodeCompletedAs(UNATTENDED_QUESTION_OUTPUT, {
+      unattended_question: true,
+      questions_path: questionsPath,
+      question_source: source,
+      iteration,
+      ...reasonData,
+    });
+    await safeSendMessage(
+      platform,
+      conversationId,
+      `Loop node '${node.id}' reported an unattended question at iteration ${String(iteration)}: ${question}`,
+      msgContext
+    );
+    return {
+      state: 'completed',
+      output: UNATTENDED_QUESTION_OUTPUT,
+      sessionId: currentSessionId,
+      costUsd: loopTotalCostUsd,
+      ...(loopTotalTokens ? { tokens: loopTotalTokens } : {}),
+    };
+  };
+
+  const completeWithIdleHandoff = async (
+    iteration: number,
+    idleMs: number,
+    lastOutput: string
+  ): Promise<NodeExecutionResult> => {
+    await recordIdleHandoffEvent(deps, workflowRun, node.id, artifactsDir, {
+      kind: 'loop',
+      iteration,
+      idleMs,
+      lastOutput,
+    });
+    await persistLoopNodeCompletedAs(IDLE_HANDOFF_OUTPUT, {
+      idle_handoff: true,
+      idle_timeout_ms: idleMs,
+      iteration,
+    });
+    await safeSendMessage(
+      platform,
+      conversationId,
+      `Loop '${node.id}' iteration ${String(iteration)} went idle for ${String(idleMs)}ms; handed to the Overseer (idle_handoff: overseer)`,
+      msgContext
+    );
+    return {
+      state: 'completed',
+      output: IDLE_HANDOFF_OUTPUT,
+      sessionId: currentSessionId,
+      costUsd: loopTotalCostUsd,
+      ...(loopTotalTokens ? { tokens: loopTotalTokens } : {}),
+    };
+  };
 
   // Within-run escalation binding (WO-HARNESS-REPAIR-NODE-ESCALATION-OVERRIDE-01 /
   // bdc-xo#1460). Once this loop (or a prior attempt in the same run) recorded
@@ -4104,6 +5567,25 @@ async function executeLoopNode(
             'workflow_event_persist_failed'
           );
         });
+    }
+
+    // unattended_questions: report -- the packet above is written as today; the
+    // question is also reported and the node completes instead of failing.
+    if (unattendedQuestionsReport) {
+      const reported = await completeWithUnattendedQuestion(
+        iteration,
+        source,
+        decisionText,
+        reason,
+        rawOutput || lastIterationOutput,
+        {
+          escalation_reason: reason,
+          escalation_source: source,
+          escalation_binding: source === 'prior_artifact' || source === 'post_completion_guard',
+          ...(packetPath ? { escalation_packet: packetPath } : {}),
+        }
+      );
+      if (reported) return reported;
     }
 
     await deps.store
@@ -4336,20 +5818,70 @@ async function executeLoopNode(
         );
         const finalPrompt = substituteNodeOutputRefs(substitutedPrompt, nodeOutputs);
 
+        // OpenRouter review fence, re-evaluated PER ITERATION (WO-HARNESS-
+        // OPENROUTER-REVIEW-DIFF-SCAN-01): the repository diff is cached by run
+        // id + HEAD sha, but THIS iteration's prompt is scanned fresh (never
+        // cached), so one iteration may pass while a later iteration whose
+        // prompt carries customer data is rerouted -- spec Test 10.
+        let iterationProvider = workflowProvider;
+        let iterationModel = resolvedOptions.model;
+        let iterationClient = aiClient;
         const iterationOptions: SendQueryOptions | undefined = {
           ...resolvedOptions,
           abortSignal: iterationAbortController.signal,
         };
+        if (isOpenRouterRoute(iterationProvider, iterationModel)) {
+          const fenceDecision = await applyOpenRouterReviewFence({
+            deps,
+            workflowRun,
+            nodeId: node.id,
+            cwd,
+            baseBranch,
+            provider: iterationProvider,
+            model: iterationModel,
+            failoverTarget: resolveFailoverTarget(node, workflowLevelOptions ?? {}),
+            finalPrompt,
+            systemPrompt: iterationOptions.systemPrompt,
+            outputFormat: iterationOptions.outputFormat,
+          });
+          if (fenceDecision.applicable && fenceDecision.rerouted) {
+            getLog().warn(
+              {
+                nodeId: node.id,
+                iteration: i,
+                from: iterationProvider,
+                to: fenceDecision.routedProvider,
+                verdict: fenceDecision.verdict,
+                reason: fenceDecision.reason,
+              },
+              'loop_node.openrouter_review_fence_rerouted'
+            );
+            iterationProvider = fenceDecision.routedProvider;
+            iterationModel = fenceDecision.routedModel;
+            iterationClient = deps.getAgentProvider(iterationProvider);
+            iterationOptions.model = iterationModel;
+            // Drop the OpenRouter persona system prompt -- different seat.
+            iterationOptions.systemPrompt = undefined;
+            iterationOptions.openrouterPrivacyPin = false;
+          } else if (fenceDecision.applicable && fenceDecision.privacyPin) {
+            iterationOptions.openrouterPrivacyPin = true;
+          }
+        }
 
         iterationAttempt = await beginProviderAttempt(
           deps,
           workflowRun,
           node,
-          workflowProvider,
-          resolvedOptions.model,
+          iterationProvider,
+          iterationModel,
           workflowModel
         );
-        const generator = aiClient.sendQuery(finalPrompt, cwd, resumeSessionId, iterationOptions);
+        const generator = iterationClient.sendQuery(
+          finalPrompt,
+          cwd,
+          resumeSessionId,
+          iterationOptions
+        );
         let lastToolStartedAt: { toolName: string; startedAt: number } | null = null;
 
         for await (const msg of withIdleTimeout(generator, effectiveIdleTimeout, () => {
@@ -4695,6 +6227,15 @@ async function executeLoopNode(
         });
         iterationAttemptCompleted = true;
       }
+      // idle_handoff: overseer -- no node_failed for the timeout; the step ends in
+      // the IDLE_HANDOFF_OUTPUT state for the lane's Overseer look. Re-runs nothing.
+      if (workflowLevelOptions?.idleHandoff === 'overseer') {
+        return await completeWithIdleHandoff(
+          i,
+          effectiveIdleTimeout,
+          fullOutput || lastIterationOutput
+        );
+      }
       const idleError = `Loop '${node.id}' iteration ${String(i)} exceeded idle timeout (${String(effectiveIdleTimeout)}ms)`;
       await safeSendMessage(platform, conversationId, idleError, msgContext);
       await persistLoopNodeFailed(idleError);
@@ -4815,7 +6356,7 @@ async function executeLoopNode(
           nodeOutputs,
           true // escapedForBash
         );
-        await execFileAsync('bash', ['-c', substitutedBash], { cwd });
+        await execFileAsync('bash', ['-c', substitutedBash], { cwd, env: laneEnv() });
         bashComplete = true; // exit 0 = complete
       } catch (e) {
         const bashErr = e as NodeJS.ErrnoException;
@@ -4941,6 +6482,47 @@ async function executeLoopNode(
         return undefined;
       });
 
+      const persistBlockedPreserveArtifact = async (): Promise<void> => {
+        if (!preserveDir) return;
+        await deps.store
+          .createWorkflowEvent({
+            workflow_run_id: workflowRun.id,
+            event_type: 'workflow_artifact',
+            step_name: node.id,
+            data: {
+              artifact_type: 'file_created',
+              path: preserveDir,
+              nodeId: node.id,
+              reason: 'terminal_blocked_work_preserve',
+              blocked_reason: blockedSignal.reason,
+            },
+          })
+          .catch((err: Error) => {
+            getLog().error(
+              { err, workflowRunId: workflowRun.id, eventType: 'workflow_artifact' },
+              'workflow_event_persist_failed'
+            );
+          });
+      };
+
+      // unattended_questions: report -- work is preserved as today; the blocker is
+      // reported as a question and the node completes instead of failing.
+      if (unattendedQuestionsReport) {
+        await persistBlockedPreserveArtifact();
+        const reported = await completeWithUnattendedQuestion(
+          i,
+          'terminal_blocked',
+          blockedSignal.reason,
+          blockedSignal.reason,
+          lastIterationOutput,
+          {
+            blocked_reason: blockedSignal.reason,
+            ...(preserveDir ? { preserved_work_dir: preserveDir } : {}),
+          }
+        );
+        if (reported) return reported;
+      }
+
       await deps.store
         .createWorkflowEvent({
           workflow_run_id: workflowRun.id,
@@ -4969,26 +6551,10 @@ async function executeLoopNode(
           );
         });
 
-      if (preserveDir) {
-        await deps.store
-          .createWorkflowEvent({
-            workflow_run_id: workflowRun.id,
-            event_type: 'workflow_artifact',
-            step_name: node.id,
-            data: {
-              artifact_type: 'file_created',
-              path: preserveDir,
-              nodeId: node.id,
-              reason: 'terminal_blocked_work_preserve',
-              blocked_reason: blockedSignal.reason,
-            },
-          })
-          .catch((err: Error) => {
-            getLog().error(
-              { err, workflowRunId: workflowRun.id, eventType: 'workflow_artifact' },
-              'workflow_event_persist_failed'
-            );
-          });
+      // In report mode this already ran above (the question path fell back here
+      // only because the question file could not be written).
+      if (!unattendedQuestionsReport) {
+        await persistBlockedPreserveArtifact();
       }
 
       await safeSendMessage(platform, conversationId, errorMsg, msgContext);
@@ -5191,7 +6757,8 @@ async function executeApprovalNode(
   workflowInteractive: boolean | undefined,
   configuredCommandFolder?: string,
   issueContext?: string,
-  modelOverride?: ModelOverride
+  modelOverride?: ModelOverride,
+  preparedBinding?: DagBindingResult
 ): Promise<NodeOutput> {
   const msgContext = { workflowId: workflowRun.id, nodeName: node.id };
 
@@ -5263,12 +6830,10 @@ async function executeApprovalNode(
     // execution view during an on_reject cycle. This is cosmetic-only -- the approval gate
     // still re-presents correctly and the human gate contract is preserved. A follow-up can
     // filter synthetic `:on_reject` IDs from the UI's nodeMap if needed.
-    const syntheticNode: PromptNode = {
-      id: `${node.id}:on_reject`,
-      prompt: substituteNodeOutputRefs(substitutedPrompt, nodeOutputs),
-      ...(node.depends_on ? { depends_on: node.depends_on } : {}),
-      ...(node.idle_timeout ? { idle_timeout: node.idle_timeout } : {}),
-    };
+    const syntheticNode = buildApprovalRejectionNode(
+      node,
+      substituteNodeOutputRefs(substitutedPrompt, nodeOutputs)
+    );
 
     const {
       provider,
@@ -5285,7 +6850,8 @@ async function executeApprovalNode(
       workflowRun.id,
       cwd,
       workflowLevelOptions,
-      modelOverride
+      modelOverride,
+      preparedBinding
     );
 
     const output = await executeNodeInternal(
@@ -5306,7 +6872,8 @@ async function executeApprovalNode(
       undefined, // fresh session
       configuredCommandFolder,
       issueContext,
-      personaContextState
+      personaContextState,
+      workflowLevelOptions
     );
 
     if (output.state === 'failed') {
@@ -5438,6 +7005,7 @@ async function executeEvidenceNode(
       const result = await execFileAsync(command, [...args], {
         cwd: commandCwd,
         timeout: 30000,
+        env: laneEnv(),
       });
       return { stdout: result.stdout, stderr: result.stderr };
     },
@@ -5497,16 +7065,7 @@ async function executeDagWorkflowInternal(
   platform: IWorkflowPlatform,
   conversationId: string,
   cwd: string,
-  workflow: {
-    name: string;
-    nodes: readonly DagNode[];
-    inputs?: Record<string, { default: string }>;
-    interactive?: boolean;
-    // WO-HARNESS-NODE-PROVIDER-FAILOVER-01: workflow-root failover defaults
-    // (snake_case YAML field names on WorkflowDefinition).
-    failover_provider?: string;
-    failover_model?: string;
-  } & WorkflowLevelOptions,
+  workflow: DagBindingWorkflow,
   workflowRun: WorkflowRun,
   workflowProvider: string,
   workflowModel: string | undefined,
@@ -5518,8 +7077,18 @@ async function executeDagWorkflowInternal(
   configuredCommandFolder?: string,
   issueContext?: string,
   priorCompletedNodes?: Map<string, string>,
-  modelOverride?: ModelOverride
+  modelOverride?: ModelOverride,
+  preparedBindings?: PreparedDagBindings
 ): Promise<string | undefined> {
+  const preparedState = preparedBindings
+    ? preparedDagBindingStates.get(preparedBindings)
+    : undefined;
+  const bindingFor = (node: DagNode, role: DagBindingRole): DagBindingResult | undefined => {
+    if (!preparedState) return undefined;
+    const binding = preparedState.bindings.get(workflow.nodes.indexOf(node))?.get(role);
+    if (!binding) throw new Error('prepared_dag_bindings: missing selected branch');
+    return binding;
+  };
   const dagStartTime = Date.now();
 
   // Resolve workflow inputs: extract defaults from the `inputs:` section.
@@ -5527,16 +7096,7 @@ async function executeDagWorkflowInternal(
   const resolvedInputs: Record<string, string> = workflow.inputs
     ? Object.fromEntries(Object.entries(workflow.inputs).map(([k, v]) => [k, v.default]))
     : {};
-  const workflowLevelOptions: WorkflowLevelOptions = {
-    effort: workflow.effort,
-    thinking: workflow.thinking,
-    fallbackModel: workflow.fallbackModel,
-    betas: workflow.betas,
-    sandbox: workflow.sandbox,
-    // WO-HARNESS-NODE-PROVIDER-FAILOVER-01: workflow-level failover defaults.
-    failoverProvider: workflow.failover_provider,
-    failoverModel: workflow.failover_model,
-  };
+  const workflowLevelOptions = dagWorkflowLevelOptions(workflow);
   const layers = buildTopologicalLayers(workflow.nodes);
   const nodeOutputs = new Map<string, NodeOutput>();
 
@@ -5600,9 +7160,11 @@ async function executeDagWorkflowInternal(
     });
   }
 
+  let runAbort: { nodeId: string; reason: string } | undefined;
   for (let layerIdx = 0; layerIdx < layers.length; layerIdx++) {
     if (deps.isRunLeaseValid?.() === false) {
       getLog().warn({ workflowRunId: workflowRun.id }, 'dag.run_lease_lost');
+      await writeRunLeaseLostEvent(deps, workflowRun.id, 'layer_boundary');
       return;
     }
     const layer = layers[layerIdx];
@@ -5837,28 +7399,19 @@ async function executeDagWorkflowInternal(
             // unknown provider so the outer catch below emits the standard
             // node_failed event + user-facing message -- the same path
             // resolveNodeProviderAndModel uses for non-loop nodes.
-            const loopBinding = resolveModelForNode({
-              nodeId: node.id,
-              nodeProvider: node.provider,
-              nodeModel: node.model,
-              workflowProvider,
-              workflowModel,
-              assistantModels: Object.fromEntries(
-                Object.entries(config.assistants).map(([providerId, assistant]) => [
-                  providerId,
-                  assistant?.model as string | undefined,
-                ])
-              ),
-              modelOverride,
-            });
+            const preparedLoopBinding = bindingFor(node, 'primary');
+            const loopBinding =
+              preparedLoopBinding?.base ??
+              resolveDagBindingBase({
+                node,
+                workflowProvider,
+                workflowModel,
+                config,
+                workflowLevelOptions,
+                modelOverride,
+                kind: 'loop',
+              });
             const loopProvider = loopBinding.provider;
-            if (!isRegisteredProvider(loopProvider)) {
-              throw new Error(
-                `Node '${node.id}': unknown provider '${loopProvider}'. Registered: ${getRegisteredProviders()
-                  .map(p => p.id)
-                  .join(', ')}`
-              );
-            }
             const loopModel = loopBinding.model;
 
             assertProviderCanExecuteNode(loopProvider, node);
@@ -5878,8 +7431,73 @@ async function executeDagWorkflowInternal(
               nodeOutputs,
               config,
               issueContext,
-              workflowLevelOptions
+              workflowLevelOptions,
+              preparedLoopBinding,
+              Boolean(modelOverride?.nodes?.[node.id])
             );
+
+            // OpenRouter no-private-endpoint reroute for loop nodes (WO-HARNESS-
+            // OPENROUTER-REVIEW-DIFF-SCAN-01): a pinned OpenRouter loop request
+            // found no zdr / data_collection:deny endpoint, so the provider
+            // failed closed (no unpinned retry) and the loop surfaced the
+            // openrouter_no_private_endpoint error. Reroute the whole loop node
+            // to a non-OpenRouter seat and record the decision -- the same
+            // contract the single-shot path applies. Never retried without the
+            // pin. Checked BEFORE availability failover (this is not an
+            // availability-class error, so it would otherwise fall through to a
+            // plain loop failure).
+            if (
+              output.state === 'failed' &&
+              output.error?.includes('openrouter_no_private_endpoint')
+            ) {
+              try {
+                const declaredFailover = resolveFailoverTarget(node, workflowLevelOptions);
+                const noEndpointRemote = await defaultResolveRemote(cwd).catch(() => null);
+                const reroute = await emitNoPrivateEndpointReroute({
+                  deps,
+                  workflowRun,
+                  nodeId: node.id,
+                  provider: loopProvider,
+                  repo: normalizeRepoSlug(noEndpointRemote) ?? noEndpointRemote ?? '',
+                  failoverTarget: declaredFailover,
+                });
+                const rerouteNode = buildFailoverNode(node, {
+                  provider: reroute.routedProvider,
+                  model: reroute.routedModel,
+                  agent: declaredFailover?.agent,
+                });
+                assertProviderCanExecuteNode(reroute.routedProvider, rerouteNode);
+                await safeSendMessage(
+                  platform,
+                  conversationId,
+                  `! Loop node \`${node.id}\` had no private OpenRouter endpoint on ${loopProvider}; rerouting to ${reroute.routedProvider} (one attempt).`,
+                  { workflowId: workflowRun.id, nodeName: node.id }
+                );
+                output = await executeLoopNode(
+                  deps,
+                  platform,
+                  conversationId,
+                  cwd,
+                  workflowRun,
+                  rerouteNode as LoopNode,
+                  reroute.routedProvider,
+                  reroute.routedModel,
+                  artifactsDir,
+                  logDir,
+                  baseBranch,
+                  docsDir,
+                  nodeOutputs,
+                  config,
+                  issueContext,
+                  workflowLevelOptions
+                );
+              } catch (rerouteErr) {
+                getLog().error(
+                  { err: rerouteErr as Error, nodeId: node.id },
+                  'dag.openrouter_no_private_endpoint_reroute_failed'
+                );
+              }
+            }
 
             // AVAILABILITY failover for loop nodes (WO-HARNESS-NODE-PROVIDER-FAILOVER-01).
             // Same doctrine as prompt nodes: one sideways re-dispatch on a declared
@@ -5917,6 +7535,10 @@ async function executeDagWorkflowInternal(
                   model: loopFailoverModel,
                 });
                 assertProviderCanExecuteNode(loopFailoverTarget.provider, loopFailoverNode);
+                const preparedFailover = bindingFor(
+                  node,
+                  loopQuotaRoute?.kind === 'failover' ? 'quota' : 'availability'
+                );
                 emitNodeFailover(
                   deps,
                   workflowRun.id,
@@ -5950,7 +7572,8 @@ async function executeDagWorkflowInternal(
                   nodeOutputs,
                   config,
                   issueContext,
-                  workflowLevelOptions
+                  workflowLevelOptions,
+                  preparedFailover
                 );
               } catch (loopFailoverErr) {
                 const fe = loopFailoverErr as Error;
@@ -6002,7 +7625,8 @@ async function executeDagWorkflowInternal(
               workflow.interactive,
               configuredCommandFolder,
               issueContext,
-              modelOverride
+              modelOverride,
+              node.approval.on_reject ? bindingFor(node, 'approval-rejection') : undefined
             );
             return { nodeId: node.id, output };
           }
@@ -6074,7 +7698,8 @@ async function executeDagWorkflowInternal(
             workflowRun.id,
             cwd,
             workflowLevelOptions,
-            modelOverride
+            modelOverride,
+            bindingFor(node, 'primary')
           );
           assertProviderCanExecuteNode(provider, node);
 
@@ -6125,7 +7750,8 @@ async function executeDagWorkflowInternal(
                 resumeSessionId,
                 configuredCommandFolder,
                 issueContext,
-                personaContextState
+                personaContextState,
+                workflowLevelOptions
               );
 
               if (output.state !== 'failed') break;
@@ -6204,6 +7830,79 @@ async function executeDagWorkflowInternal(
             break;
           }
 
+          // OpenRouter no-private-endpoint reroute (WO-HARNESS-OPENROUTER-
+          // REVIEW-DIFF-SCAN-01): the pinned OpenRouter request found no
+          // zdr / data_collection:deny endpoint. The provider already failed
+          // closed (no unpinned retry); reroute the review to a non-OpenRouter
+          // seat and record the decision. Never retried without the pin.
+          if (
+            output.state === 'failed' &&
+            output.error?.includes('openrouter_no_private_endpoint')
+          ) {
+            try {
+              const declaredFailover = resolveFailoverTarget(node, workflowLevelOptions);
+              const noEndpointRemote = await defaultResolveRemote(cwd).catch(() => null);
+              const reroute = await emitNoPrivateEndpointReroute({
+                deps,
+                workflowRun,
+                nodeId: node.id,
+                provider,
+                repo: normalizeRepoSlug(noEndpointRemote) ?? noEndpointRemote ?? '',
+                failoverTarget: declaredFailover,
+              });
+              const rerouteNode = buildFailoverNode(node, {
+                provider: reroute.routedProvider,
+                model: reroute.routedModel,
+                agent: declaredFailover?.agent,
+              });
+              assertProviderCanExecuteNode(reroute.routedProvider, rerouteNode);
+              const rerouteResolved = await resolveNodeProviderAndModel(
+                rerouteNode,
+                workflowProvider,
+                workflowModel,
+                config,
+                platform,
+                conversationId,
+                workflowRun.id,
+                cwd,
+                workflowLevelOptions,
+                modelOverride
+              );
+              await safeSendMessage(
+                platform,
+                conversationId,
+                `! Node \`${node.id}\` had no private OpenRouter endpoint on ${provider}; rerouting to ${rerouteResolved.provider} (one attempt).`,
+                { workflowId: workflowRun.id, nodeName: node.id }
+              );
+              output = await executeNodeInternal(
+                deps,
+                platform,
+                conversationId,
+                cwd,
+                workflowRun,
+                rerouteNode as CommandNode | PromptNode,
+                rerouteResolved.provider,
+                rerouteResolved.options,
+                rerouteResolved.declaredModelId,
+                artifactsDir,
+                logDir,
+                baseBranch,
+                docsDir,
+                nodeOutputs,
+                resumeSessionId,
+                configuredCommandFolder,
+                issueContext,
+                rerouteResolved.personaContextState,
+                workflowLevelOptions
+              );
+            } catch (rerouteErr) {
+              getLog().error(
+                { err: rerouteErr as Error, nodeId: node.id },
+                'dag.openrouter_no_private_endpoint_reroute_failed'
+              );
+            }
+          }
+
           // AVAILABILITY failover (WO-HARNESS-NODE-PROVIDER-FAILOVER-01): the
           // primary provider (and any transient retries above) is exhausted and
           // the node failed with an availability-class error (429 / timeout /
@@ -6255,7 +7954,8 @@ async function executeDagWorkflowInternal(
                 workflowRun.id,
                 cwd,
                 workflowLevelOptions,
-                modelOverride
+                modelOverride,
+                bindingFor(node, quotaRoute?.kind === 'failover' ? 'quota' : 'availability')
               );
               emitNodeFailover(
                 deps,
@@ -6289,7 +7989,8 @@ async function executeDagWorkflowInternal(
                 resumeSessionId,
                 configuredCommandFolder,
                 issueContext,
-                failoverResolved.personaContextState
+                failoverResolved.personaContextState,
+                workflowLevelOptions
               );
             } catch (failoverErr) {
               // A misconfigured failover (e.g. InfrastructureClassBlock from a
@@ -6427,6 +8128,28 @@ async function executeDagWorkflowInternal(
       getLog().warn({ layerIdx, nodeCount: layer.length }, 'dag_layer_had_failures');
     }
 
+    // abort_run_on_failure (WO-HARNESS-REPAIR-HOLDER-TEARDOWN-01 item 7): a failed
+    // repair checkout ends the run at once; nothing later runs.
+    const abortingNode = layer.find(
+      n => n.abort_run_on_failure === true && nodeOutputs.get(n.id)?.state === 'failed'
+    );
+    if (abortingNode) {
+      const abortOutput = nodeOutputs.get(abortingNode.id);
+      const abortError =
+        abortOutput?.state === 'failed' ? (abortOutput.error ?? abortOutput.output) : '';
+      runAbort = { nodeId: abortingNode.id, reason: repairFailureReason(abortError) };
+      for (const pending of workflow.nodes) {
+        if (!nodeOutputs.has(pending.id)) {
+          nodeOutputs.set(pending.id, { state: 'skipped', output: '' });
+        }
+      }
+      getLog().warn(
+        { workflowRunId: workflowRun.id, nodeId: abortingNode.id, reason: runAbort.reason },
+        'dag.run_aborted_on_node_failure'
+      );
+      break;
+    }
+
     // Check for non-running status between DAG layers (cancellation, deletion, pause)
     try {
       const dagStatus = await deps.store.getWorkflowRunStatus(workflowRun.id);
@@ -6441,6 +8164,11 @@ async function executeDagWorkflowInternal(
           },
           'dag.stop_detected_between_layers'
         );
+        // An external terminal transition (operator cancel, conductor stall cancel)
+        // still owes a teardown: processes in the worktree must not outlive the run.
+        if (isTerminalRunStatus(dagStatus)) {
+          await finalizeRunTeardown(deps.store, workflowRun);
+        }
         // Paused is intentional (approval gate) -- the approval message was already sent
         if (effectiveStatus !== 'paused') {
           await safeSendMessage(
@@ -6463,6 +8191,7 @@ async function executeDagWorkflowInternal(
 
   if (deps.isRunLeaseValid?.() === false) {
     getLog().warn({ workflowRunId: workflowRun.id }, 'dag.run_lease_lost_before_terminal');
+    await writeRunLeaseLostEvent(deps, workflowRun.id, 'before_terminal');
     return;
   }
 
@@ -6623,17 +8352,72 @@ async function executeDagWorkflowInternal(
     'dag_workflow_finished'
   );
 
+  if (runAbort) {
+    if (await skipIfStatusChanged('dag.skip_fail_status_changed')) return;
+    const failMsg =
+      `DAG workflow '${workflow.name}' aborted: node '${runAbort.nodeId}' failed ` +
+      `(abort_run_on_failure): ${runAbort.reason}`;
+    const failedOutcome = await makeTerminalOutcome('failed');
+    const teardownMd = await finalizeRunTeardown(deps.store, workflowRun);
+    try {
+      await deps.store.failWorkflowRun(workflowRun.id, failMsg, {
+        outcome: failedOutcome,
+        updatedAt: new Date().toISOString(),
+        metadata: {
+          ...teardownMd,
+          node_counts: nodeCounts,
+          terminal_cause: 'repair_checkout_failed',
+          repair_failure_reason: runAbort.reason,
+          failed_nodes: [runAbort.nodeId],
+        },
+        eventData: {
+          error: failMsg,
+          node_counts: nodeCounts,
+          terminal_cause: 'repair_checkout_failed',
+          repair_failure_reason: runAbort.reason,
+        },
+      });
+    } catch (dbErr) {
+      await handleTerminalPersistenceFailure('failed', failedOutcome, dbErr as Error);
+      return;
+    }
+    emitTerminalRunTokenTotals();
+    await logWorkflowError(logDir, workflowRun.id, failMsg).catch((logErr: Error) => {
+      getLog().error(
+        { err: logErr, workflowRunId: workflowRun.id },
+        'dag.workflow_error_log_write_failed'
+      );
+    });
+    const emitterForAbort = getWorkflowEventEmitter();
+    emitterForAbort.emit({
+      type: 'workflow_failed',
+      runId: workflowRun.id,
+      workflowName: workflow.name,
+      error: failMsg,
+    });
+    emitterForAbort.unregisterRun(workflowRun.id);
+    await safeSendMessage(platform, conversationId, `\u274c ${failMsg}`, {
+      workflowId: workflowRun.id,
+    });
+    return;
+  }
+
   if (!anyCompleted) {
     if (await skipIfStatusChanged('dag.skip_fail_status_changed')) return;
     const failMsg =
       `DAG workflow '${workflow.name}' completed with no successful nodes. ` +
       'Check node conditions, trigger rules, and upstream failures.';
     const failedOutcome = await makeTerminalOutcome('failed');
+    const teardownMd = await finalizeRunTeardown(deps.store, workflowRun);
     try {
       await deps.store.failWorkflowRun(workflowRun.id, failMsg, {
         outcome: failedOutcome,
         updatedAt: new Date().toISOString(),
-        metadata: { node_counts: nodeCounts, terminal_cause: 'no_successful_nodes' },
+        metadata: {
+          ...teardownMd,
+          node_counts: nodeCounts,
+          terminal_cause: 'no_successful_nodes',
+        },
         eventData: {
           error: failMsg,
           node_counts: nodeCounts,
@@ -6682,29 +8466,66 @@ async function executeDagWorkflowInternal(
     const failedNodeIds = [...nodeOutputs.entries()]
       .filter(([, o]) => o.state === 'failed')
       .map(([id]) => id);
-    const allFailuresArePaperwork = failedNodeIds.every(id => isPaperworkNode(id));
-    if (!hasMechanicalEvidenceNode && allFailuresArePaperwork && pushArtifactPresent) {
+    // Advisory pre-check nodes (WO-HARNESS-ADVISORY-NODE-FAILURE-NOT-RUN-FAILURE-01): when
+    // every failed node is advisory (or paperwork) the run's substantive work is judged by the
+    // rest of the DAG. Advisory failures need the run's terminal gate to have PASSED (the node
+    // `blocked-terminal-gate`, when the workflow declares it, must have completed; a workflow
+    // without it needs a pushed artifact instead). A failed or skipped terminal gate, or a failed
+    // required node, keeps the run failed exactly as before. Mechanical evidence nodes (for example
+    // the lane's build-manifest) must have COMPLETED for the advisory path: a lane that has them is
+    // the common case (the cursor lane), so the paperwork rule's "no evidence node" guard is not
+    // reused here; the evidence nodes passing is the equivalent proof.
+    const failedAdvisoryNodeIds = failedNodeIds.filter(id => isAdvisoryNode(id));
+    const failedPaperworkNodeIds = failedNodeIds.filter(id => isPaperworkNode(id));
+    const allFailuresAreKnownDegradable = failedNodeIds.every(
+      id => isPaperworkNode(id) || isAdvisoryNode(id)
+    );
+    const terminalGateDeclared = workflow.nodes.some(n => n.id === 'blocked-terminal-gate');
+    const terminalGatePassed = terminalGateDeclared
+      ? nodeOutputs.get('blocked-terminal-gate')?.state === 'completed'
+      : pushArtifactPresent;
+    const advisoryDegraded = failedAdvisoryNodeIds.length > 0;
+    const evidenceNodesCompleted = workflow.nodes
+      .filter(isEvidenceNode)
+      .every(n => nodeOutputs.get(n.id)?.state === 'completed');
+    const paperworkAllowsDegrade =
+      failedPaperworkNodeIds.length === 0 || (!hasMechanicalEvidenceNode && pushArtifactPresent);
+    const advisoryAllowsDegrade =
+      !advisoryDegraded || (terminalGatePassed && evidenceNodesCompleted);
+    if (allFailuresAreKnownDegradable && paperworkAllowsDegrade && advisoryAllowsDegrade) {
       getLog().warn(
-        { workflowRunId: workflowRun.id, degradedPaperworkNodes: failedNodeIds },
-        'dag.workflow_completed_paperwork_degraded'
+        {
+          workflowRunId: workflowRun.id,
+          degradedPaperworkNodes: failedPaperworkNodeIds,
+          degradedAdvisoryNodes: failedAdvisoryNodeIds,
+        },
+        advisoryDegraded
+          ? 'dag.workflow_completed_advisory_degraded'
+          : 'dag.workflow_completed_paperwork_degraded'
       );
       const degradedDuration = Date.now() - dagStartTime;
       const degradedOutcome = await makeTerminalOutcome('completed');
+      const teardownMd = await finalizeRunTeardown(deps.store, workflowRun);
       try {
         await deps.store.completeWorkflowRun(
           workflowRun.id,
           {
+            ...teardownMd,
             node_counts: nodeCounts,
             // Degraded-success signal consumed by the dashboard (Section 5 of the
             // WO): status 'completed' + paperwork_degraded=true, no new enum value.
-            paperwork_degraded: true,
-            degraded_paperwork_nodes: failedNodeIds,
+            ...(failedPaperworkNodeIds.length > 0
+              ? { paperwork_degraded: true, degraded_paperwork_nodes: failedPaperworkNodeIds }
+              : {}),
+            ...(advisoryDegraded
+              ? { advisory_degraded: true, failed_advisory_nodes: failedAdvisoryNodeIds }
+              : {}),
             ...(totalCostUsd > 0 ? { total_cost_usd: totalCostUsd } : {}),
             ...(totalTokens > 0 ? { total_tokens: totalTokens } : {}),
             ...(totalFrontierCostUsd > 0 ? { total_frontier_cost_usd: totalFrontierCostUsd } : {}),
             ...(nodeModelSummary.length > 0 ? { node_model_summary: nodeModelSummary } : {}),
             ...(modelMismatchCount > 0 ? { model_mismatch_count: modelMismatchCount } : {}),
-            terminal_cause: 'paperwork_degraded',
+            terminal_cause: advisoryDegraded ? 'advisory_degraded' : 'paperwork_degraded',
           },
           {
             outcome: degradedOutcome,
@@ -6712,9 +8533,13 @@ async function executeDagWorkflowInternal(
             eventData: {
               duration_ms: degradedDuration,
               node_counts: nodeCounts,
-              terminal_cause: 'paperwork_degraded',
-              paperwork_degraded: true,
-              degraded_paperwork_nodes: failedNodeIds,
+              terminal_cause: advisoryDegraded ? 'advisory_degraded' : 'paperwork_degraded',
+              ...(failedPaperworkNodeIds.length > 0
+                ? { paperwork_degraded: true, degraded_paperwork_nodes: failedPaperworkNodeIds }
+                : {}),
+              ...(advisoryDegraded
+                ? { advisory_degraded: true, failed_advisory_nodes: failedAdvisoryNodeIds }
+                : {}),
             },
           }
         );
@@ -6741,7 +8566,9 @@ async function executeDagWorkflowInternal(
       await safeSendMessage(
         platform,
         conversationId,
-        `\u26a0\ufe0f Workflow '${workflow.name}' completed (degraded): the build landed (branch/PR artifact present) but paperwork node(s) failed: ${failedNodeIds.join(', ')}. Run marked completed with paperwork_degraded=true.`,
+        advisoryDegraded
+          ? `\u26a0\ufe0f Workflow '${workflow.name}' completed (degraded): advisory pre-check node(s) failed (${failedAdvisoryNodeIds.join(', ')}) but every required node and the terminal gate passed. Run marked completed with advisory_degraded=true.`
+          : `\u26a0\ufe0f Workflow '${workflow.name}' completed (degraded): the build landed (branch/PR artifact present) but paperwork node(s) failed: ${failedNodeIds.join(', ')}. Run marked completed with paperwork_degraded=true.`,
         { workflowId: workflowRun.id }
       );
       return;
@@ -6753,11 +8580,13 @@ async function executeDagWorkflowInternal(
       .join('; ');
     const failMsg = `DAG workflow '${workflow.name}' completed with failures: ${failedNodes}`;
     const failedOutcome = await makeTerminalOutcome('failed');
+    const teardownMd = await finalizeRunTeardown(deps.store, workflowRun);
     try {
       await deps.store.failWorkflowRun(workflowRun.id, failMsg, {
         outcome: failedOutcome,
         updatedAt: new Date().toISOString(),
         metadata: {
+          ...teardownMd,
           node_counts: nodeCounts,
           terminal_cause: 'node_failures',
           failed_nodes: failedNodeIds,
@@ -6802,10 +8631,14 @@ async function executeDagWorkflowInternal(
   // Persist terminal facts before publishing any terminal event.
   const duration = Date.now() - dagStartTime;
   const completedOutcome = await makeTerminalOutcome('completed');
+  // Teardown (N1-N3) runs and persists metadata.teardown_confirmed_at (or
+  // metadata.teardown_survivors) BEFORE the terminal status write below.
+  const teardownMd = await finalizeRunTeardown(deps.store, workflowRun);
   try {
     await deps.store.completeWorkflowRun(
       workflowRun.id,
       {
+        ...teardownMd,
         node_counts: nodeCounts,
         // totalCostUsd starts at 0; only write metadata when at least one node reported cost
         ...(totalCostUsd > 0 ? { total_cost_usd: totalCostUsd } : {}),
@@ -6860,13 +8693,91 @@ async function executeDagWorkflowInternal(
   return terminalOutput;
 }
 
-export const executeDagWorkflow: typeof executeDagWorkflowInternal = (...args) => {
-  const [deps, , , , , workflowRun] = args;
+/**
+ * WO-HARNESS-RUN-LEASE-LOST-SAYS-SO-01: the executor stops a run whose lease was lost at two points. Before
+ * this, nothing was written, so the run ended with the backstop's generic message. Now one `run_lease_lost`
+ * event says where it stopped and the measured numbers, and the loss descriptor remembers where, for the
+ * backstop's failure message. Never throws: the event is a note, the stop itself is unchanged.
+ */
+async function writeRunLeaseLostEvent(
+  deps: WorkflowDeps,
+  runId: string,
+  where: 'layer_boundary' | 'before_terminal'
+): Promise<void> {
+  const loss = deps.getRunLeaseLoss?.() ?? null;
+  if (loss) loss.stoppedAt = where;
+  const leaseClock = deps.runLeaseTiming?.now ?? ((): Date => new Date());
+  try {
+    await deps.store.createWorkflowEvent({
+      workflow_run_id: runId,
+      event_type: 'run_lease_lost',
+      data: {
+        where,
+        reason: loss?.reason ?? 'unknown',
+        last_renewed_at: loss?.lastRenewedAt ?? null,
+        expires_at: loss?.expiresAt ?? null,
+        detected_at: loss?.detectedAt ?? null,
+        gap_seconds: loss ? runLeaseGapSeconds(loss, leaseClock()) : null,
+      },
+    });
+  } catch (err) {
+    getLog().warn({ err: err as Error, workflowRunId: runId }, 'dag.run_lease_lost_event_failed');
+  }
+}
+
+export const executeDagWorkflow: typeof executeDagWorkflowInternal = async (...args) => {
+  const [
+    deps,
+    ,
+    ,
+    cwd,
+    workflow,
+    workflowRun,
+    workflowProvider,
+    workflowModel,
+    ,
+    ,
+    ,
+    ,
+    config,
+    ,
+    ,
+    ,
+    modelOverride,
+    preparedBindings,
+  ] = args;
+  if (preparedBindings !== undefined) {
+    const state = preparedDagBindingStates.get(preparedBindings);
+    if (
+      !state ||
+      !isDeepStrictEqual(state.inputs, {
+        cwd,
+        workflow,
+        workflowProvider,
+        workflowModel,
+        config,
+        modelOverride,
+      })
+    ) {
+      throw new Error('prepared_dag_bindings: unrecognized handle or changed inputs');
+    }
+    // Execute isolated input copies so caller mutation during lease acquisition cannot
+    // change the inspected workflow or provider configuration after validation.
+    const execution = structuredClone(state.inputs);
+    args[4] = execution.workflow;
+    args[12] = execution.config;
+    args[16] = execution.modelOverride;
+  }
   const [, ...executionArgs] = args;
-  return withRunLease(deps.store, workflowRun.id, isRunLeaseValid =>
-    executeDagWorkflowInternal({ ...deps, isRunLeaseValid }, ...executionArgs)
+  return withRunLease(
+    deps.store,
+    workflowRun.id,
+    (isRunLeaseValid, getRunLeaseLoss) =>
+      executeDagWorkflowInternal({ ...deps, isRunLeaseValid, getRunLeaseLoss }, ...executionArgs),
+    deps.runLeaseTiming
   );
 };
+
 interface BunRuntimeResolutionOptions {
   readonly execPath?: string;
   readonly platform?: NodeJS.Platform;

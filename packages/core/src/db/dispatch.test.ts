@@ -8,6 +8,8 @@ import { createHash } from 'crypto';
 import { SqliteAdapter } from './adapters/sqlite';
 import { setBoardPrincipalResolverForTests } from './board-authority';
 import { DispatchNonSystemCapability } from './dispatch-sender-authority';
+import { rootLogger } from '@archon/paths';
+import { assessDispatchMessageBody } from '../utils/dispatch-content-guard';
 
 let db: SqliteAdapter;
 let currentDbPath = '';
@@ -56,6 +58,8 @@ import {
   normalizeDispatchSubjectKey,
   mailboxDepthByPrincipal,
   supersedeMessage,
+  supersedeRepeatByNewer,
+  dispatchRepeatCooldownHours,
   type CreateAuthenticatedMessageData,
   type DispatchMessage,
   type XoLeaseBind,
@@ -146,72 +150,281 @@ interface MailboxProcessResult {
   stderr: string;
 }
 
+function forwardMailboxObservations(stderr: string): void {
+  if (process.env.CI !== 'true') return;
+  try {
+    const prefix = 'WORKROOM_DISPATCH_CHILD_PHASE ';
+    const phases = new Set([
+      'initialize-start',
+      'initialize-end',
+      'initialize-throw',
+      'wait-start',
+      'wait-end',
+      'operation-start',
+      'operation-end',
+      'operation-throw',
+      'close-start',
+      'close-end',
+      'close-throw',
+    ]);
+    const files = new Set([
+      'packages/core/src/db/dispatch.ts',
+      'packages/core/src/db/connection.ts',
+      'packages/core/src/db/adapters/sqlite.ts',
+      'packages/core/src/db/dispatch.test.ts',
+    ]);
+    const bytes = Buffer.from(stderr);
+    const bounded = bytes.subarray(0, 65536).toString('utf8');
+    const lines = bounded.split('\n');
+    // A trailing record without its newline may have been truncated.
+    for (const line of lines.slice(0, Math.min(64, lines.length - 1))) {
+      if (!line.startsWith(prefix) || line.length > 2048) continue;
+      try {
+        const row: unknown = JSON.parse(line.slice(prefix.length));
+        if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+        const r = row as Record<string, unknown>;
+        if (typeof r.phase !== 'string' || !phases.has(r.phase)) continue;
+        const throwing = r.phase.endsWith('-throw');
+        const required = ['phase', 'child', 'action', 'pid', 'elapsedMs'];
+        const allowed = throwing ? [...required, 'errorKind', 'locations'] : required;
+        if (required.some(k => !(k in r)) || Object.keys(r).some(k => !allowed.includes(k)))
+          continue;
+        if (r.child !== 0 && r.child !== 1) continue;
+        if (r.action !== 'acknowledge' && r.action !== 'address') continue;
+        if (typeof r.pid !== 'number' || !Number.isInteger(r.pid) || r.pid <= 0) continue;
+        if (typeof r.elapsedMs !== 'number' || !Number.isFinite(r.elapsedMs) || r.elapsedMs < 0)
+          continue;
+        if (
+          throwing &&
+          (typeof r.errorKind !== 'string' ||
+            !['sqlite_busy', 'sqlite_locked', 'other'].includes(r.errorKind))
+        )
+          continue;
+        const locations: Array<{ file: string; line: number; column: number }> = [];
+        if ('locations' in r) {
+          if (!Array.isArray(r.locations) || r.locations.length > 6) continue;
+          let valid = true;
+          for (const location of r.locations) {
+            if (!location || typeof location !== 'object' || Array.isArray(location)) {
+              valid = false;
+              break;
+            }
+            const l = location as Record<string, unknown>;
+            if (
+              Object.keys(l).length !== 3 ||
+              Object.keys(l).some(k => !['file', 'line', 'column'].includes(k)) ||
+              typeof l.file !== 'string' ||
+              !files.has(l.file) ||
+              typeof l.line !== 'number' ||
+              !Number.isInteger(l.line) ||
+              l.line <= 0 ||
+              typeof l.column !== 'number' ||
+              !Number.isInteger(l.column) ||
+              l.column <= 0
+            ) {
+              valid = false;
+              break;
+            }
+            locations.push({ file: l.file, line: l.line, column: l.column });
+          }
+          if (!valid) continue;
+        }
+        const output = {
+          phase: r.phase,
+          child: r.child,
+          action: r.action,
+          pid: r.pid,
+          elapsedMs: r.elapsedMs,
+          ...(throwing ? { errorKind: r.errorKind } : {}),
+          ...('locations' in r ? { locations } : {}),
+        };
+        process.stderr.write(prefix + JSON.stringify(output) + '\n');
+      } catch {
+        /* Supplemental output must never change test results. */
+      }
+    }
+  } catch {
+    /* Preserve original captured stderr and test control flow. */
+  }
+}
+
 async function runMailboxRace(
   archonHome: string,
   action: 'acknowledge' | 'address',
-  messageId: string
+  messageId: string,
+  beforeStart?: () => Promise<void>
 ): Promise<MailboxProcessResult[]> {
   const dispatchUrl = pathToFileURL(resolve(import.meta.dir, 'dispatch.ts')).href;
   const connectionUrl = pathToFileURL(resolve(import.meta.dir, 'connection.ts')).href;
   const startFile = join(archonHome, `${action}.start`);
-  const childScript = `
-    const { acknowledgeMessage, addressMessage } = await import(${JSON.stringify(dispatchUrl)});
-    const { closeDatabase, getDatabase } = await import(${JSON.stringify(connectionUrl)});
-    getDatabase();
-    await Bun.write(process.env.READY_FILE, 'ready');
-    while (!(await Bun.file(process.env.START_FILE).exists())) await Bun.sleep(2);
+  const childScript = String.raw`
+    const observationEnabled = process.env.CI === 'true';
+    const observationChild = Number(process.env.MAILBOX_CHILD);
+    const observationAction = process.env.MAILBOX_ACTION;
+    const observationPid = process.pid;
+    function observationNow() {
+      if (!observationEnabled) return NaN;
+      try { const n = performance.now(); return Number.isFinite(n) && n >= 0 ? n : NaN; } catch { return NaN; }
+    }
+    function observe(phase, start, error) {
+      if (!observationEnabled) return;
+      try {
+        const elapsedMs = observationNow() - start;
+        if (!Number.isFinite(start) || !Number.isFinite(elapsedMs) || elapsedMs < 0) return;
+        if (![0, 1].includes(observationChild) || !['acknowledge', 'address'].includes(observationAction) || !Number.isInteger(observationPid) || observationPid <= 0) return;
+        const row = { phase, child: observationChild, action: observationAction, pid: observationPid, elapsedMs };
+        if (phase.endsWith('-throw')) {
+          row.errorKind = 'other';
+          try {
+            const code = error?.code;
+            const errno = error?.errno;
+            if (code === 'SQLITE_BUSY' || errno === 5) row.errorKind = 'sqlite_busy';
+            else if (code === 'SQLITE_LOCKED' || errno === 6) row.errorKind = 'sqlite_locked';
+          } catch { /* Unsupported error metadata remains other. */ }
+          try {
+            const stack = error?.stack;
+            if (typeof stack === 'string') {
+              const locations = [];
+              for (const frame of stack.slice(0, 2048).split('\n').slice(1, 7)) {
+                const match = frame.replaceAll('\\', '/').match(/(?:^|\/)packages\/core\/src\/db\/(dispatch\.ts|connection\.ts|adapters\/sqlite\.ts|dispatch\.test\.ts):(\d+):(\d+)(?:\)|$)/);
+                if (!match) continue;
+                const line = Number(match[2]), column = Number(match[3]);
+                if (Number.isInteger(line) && line > 0 && Number.isInteger(column) && column > 0) locations.push({ file: 'packages/core/src/db/' + match[1], line, column });
+              }
+              if (locations.length) row.locations = locations;
+            }
+          } catch { /* Never copy arbitrary stack/error text. */ }
+        }
+        const marker = 'WORKROOM_DISPATCH_CHILD_PHASE ' + JSON.stringify(row);
+        if (marker.length <= 2048) process.stderr.write('\n' + marker + '\n');
+      } catch { /* Diagnostics are best-effort only. */ }
+    }
+    let phase = 'imports';
+    let closeDatabase;
     try {
+      const { acknowledgeMessage, addressMessage } = await import(${JSON.stringify(dispatchUrl)});
+      const connection = await import(${JSON.stringify(connectionUrl)});
+      closeDatabase = connection.closeDatabase;
+      phase = 'schema_ready';
+      const initializeStart = observationNow();
+      observe('initialize-start', initializeStart);
+      let database;
+      try { database = connection.getDatabase(); observe('initialize-end', initializeStart); }
+      catch (error) { observe('initialize-throw', initializeStart, error); throw error; }
+      if (database.dialect !== 'sqlite') throw new Error('mailbox_fixture_requires_sqlite');
+      // Complete lazy schema installation during sequential startup, not inside
+      // the simultaneous mailbox operation this fixture is intended to test.
+      await database.query('SELECT 1 AS mailbox_schema_ready');
+      phase = 'start_barrier';
+      await Bun.write(process.env.READY_FILE, 'ready');
+      const waitStart = observationNow();
+      observe('wait-start', waitStart);
+      while (!(await Bun.file(process.env.START_FILE).exists())) await Bun.sleep(2);
+      observe('wait-end', waitStart);
+      phase = process.env.MAILBOX_ACTION;
+      const operationStart = observationNow();
+      observe('operation-start', operationStart);
+      try {
       const result = process.env.MAILBOX_ACTION === 'acknowledge'
         ? await acknowledgeMessage({ id: process.env.MESSAGE_ID, principal_id: 'operator' })
         : await addressMessage({ id: process.env.MESSAGE_ID, principal_id: 'operator' });
       process.stdout.write(JSON.stringify(result));
+        observe('operation-end', operationStart);
+      } catch (error) { observe('operation-throw', operationStart, error); throw error; }
     } catch (error) {
-      process.stderr.write(error instanceof Error ? error.message : 'mailbox_process_failed');
+      process.stderr.write(JSON.stringify({
+        phase,
+        message: error instanceof Error ? error.message : 'mailbox_process_failed',
+        stack: error instanceof Error ? error.stack : undefined,
+      }));
       process.exitCode = 1;
     } finally {
-      await closeDatabase();
+      if (closeDatabase) {
+        const closeStart = observationNow();
+        observe('close-start', closeStart);
+        try { await closeDatabase(); observe('close-end', closeStart); }
+        catch (error) { observe('close-throw', closeStart, error); throw error; }
+      }
     }
   `;
   const children: Array<{
     child: ReturnType<typeof Bun.spawn>;
     readyFile: string;
+    output: Promise<MailboxProcessResult>;
   }> = [];
-  for (const index of [0, 1]) {
-    const readyFile = join(archonHome, `${action}-${index}.ready`);
-    const child = Bun.spawn({
-      cmd: [process.execPath, '-e', childScript],
-      cwd: resolve(import.meta.dir, '..', '..', '..'),
-      stdout: 'pipe',
-      stderr: 'pipe',
-      env: {
-        ...process.env,
-        ARCHON_HOME: archonHome,
-        LOG_LEVEL: 'fatal',
-        MAILBOX_ACTION: action,
-        MESSAGE_ID: messageId,
-        READY_FILE: readyFile,
-        START_FILE: startFile,
-      },
-    });
-    children.push({ child, readyFile });
-    for (let attempt = 0; attempt < 1000; attempt += 1) {
-      if (existsSync(readyFile)) break;
-      if (attempt === 999) throw new Error('mailbox_race_process_ready_timeout');
-      await Bun.sleep(5);
-    }
-  }
-  await Bun.write(startFile, 'start');
-
-  return Promise.all(
-    children.map(async ({ child }) => {
-      const [exitCode, stdout, stderr] = await Promise.all([
+  let failure: unknown;
+  let failed = false;
+  let results: MailboxProcessResult[] = [];
+  const cleanupErrors: unknown[] = [];
+  try {
+    for (const index of [0, 1]) {
+      const readyFile = join(archonHome, `${action}-${index}.ready`);
+      const child = Bun.spawn({
+        cmd: [process.execPath, '-e', childScript],
+        cwd: resolve(import.meta.dir, '..', '..', '..'),
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: {
+          ...process.env,
+          ARCHON_HOME: archonHome,
+          DATABASE_URL: '',
+          LOG_LEVEL: 'fatal',
+          MAILBOX_ACTION: action,
+          MAILBOX_CHILD: String(index),
+          MESSAGE_ID: messageId,
+          READY_FILE: readyFile,
+          START_FILE: startFile,
+        },
+      });
+      const output = Promise.all([
         child.exited,
         new Response(child.stdout).text(),
         new Response(child.stderr).text(),
-      ]);
-      return { exitCode, stdout, stderr };
-    })
-  );
+      ]).then(([exitCode, stdout, stderr]) => {
+        forwardMailboxObservations(stderr);
+        return { exitCode, stdout, stderr };
+      });
+      // Attach a handler immediately, including while waiting for READY.
+      children.push({ child, readyFile, output });
+      void output.catch(() => {});
+      for (let attempt = 0; attempt < 1000; attempt += 1) {
+        if (existsSync(readyFile)) break;
+        if (child.exitCode !== null) throw new Error('mailbox_race_process_exited_before_ready');
+        if (attempt === 999) throw new Error('mailbox_race_process_ready_timeout');
+        await Bun.sleep(5);
+      }
+    }
+    if (beforeStart) await beforeStart();
+    await Bun.write(startFile, 'start');
+    results = await Promise.all(children.map(({ output }) => output));
+  } catch (error) {
+    failure = error;
+    failed = true;
+  } finally {
+    for (const { child } of children) {
+      if (child.exitCode !== null) continue;
+      try {
+        child.kill('SIGKILL');
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
+    const captured = await Promise.allSettled(children.map(({ output }) => output));
+    results = captured.flatMap(result => {
+      if (result.status === 'fulfilled') return [result.value];
+      cleanupErrors.push(result.reason);
+      return [];
+    });
+  }
+  if (failed) {
+    throw new Error(
+      `${failure instanceof Error ? failure.message : 'mailbox_race_failed'}; children=${JSON.stringify(results)}; cleanupErrors=${String(cleanupErrors.length)}`,
+      { cause: failure }
+    );
+  }
+  if (cleanupErrors.length)
+    throw new Error('mailbox_race_cleanup_failed', { cause: cleanupErrors });
+  return results;
 }
 
 async function makeSeparateProcessMailboxFixture(
@@ -269,6 +482,171 @@ describe('dispatch db', () => {
       const raceHome = raceHomes.pop();
       if (raceHome) removeTempDirWithRetry(raceHome);
     }
+  });
+
+  test('Chief successful fenced result returns once to its own inbox', async () => {
+    process.env.DISPATCH_PHASE1_ACTIVATED_AT = '2000-01-01T00:00:00.000Z';
+    try {
+      await registerWorker({
+        worker_id: 'chief-worker',
+        host: 'fixture',
+        capabilities: {},
+        max_concurrency: 1,
+      });
+      const source = await createMessage({
+        sender: 'grokbot',
+        sender_principal_id: 'grokbot',
+        recipient: 'codex',
+        task_type: 'agent_message',
+        correlation_id: 'chief-reply',
+        idempotency_key: 'chief-reply-source',
+        body: 'synthetic request',
+      });
+      const claimed = await claimMessage({ id: source.id, worker_id: 'chief-worker' });
+      expect(claimed).not.toBeNull();
+      const done = await postResult({
+        id: source.id,
+        worker_id: 'chief-worker',
+        fencing_token: claimed!.fencing_token,
+        status: 'done',
+        task_outcome: 'succeeded',
+        result_body: 'Synthetic useful reply',
+      });
+      expect(done?.status).toBe('done');
+      expect(
+        await postResult({
+          id: source.id,
+          worker_id: 'chief-worker',
+          fencing_token: claimed!.fencing_token,
+          result_body: 'late duplicate',
+        })
+      ).toBeNull();
+      expect(
+        await reconcileDispatchOutcomeNotices('2000-01-01T00:00:00.000Z', 'chief-success')
+      ).toBe(0);
+      const replies = (await listMessages({ recipient: 'grokbot' })).filter(
+        row => row.idempotency_key === `outcome-notice:${source.id}`
+      );
+      expect(replies).toHaveLength(1);
+      expect(replies[0]?.sender_principal_id).toBe('system:dispatch');
+      expect(replies[0]?.priority).toBe('normal');
+      expect(replies[0]?.correlation_id).toBe(source.correlation_id);
+      expect(JSON.parse(replies[0]!.body)).toMatchObject({
+        result_body: 'Synthetic useful reply',
+        source_id: source.id,
+        worker_recipient: 'codex',
+        untrusted: true,
+      });
+    } finally {
+      delete process.env.DISPATCH_PHASE1_ACTIVATED_AT;
+    }
+  });
+
+  test('Chief notice insertion failure recovers from persisted result without duplicate work', async () => {
+    const cutoff = '2000-01-01T00:00:00.000Z';
+    process.env.DISPATCH_PHASE1_ACTIVATED_AT = cutoff;
+    try {
+      await registerWorker({
+        worker_id: 'chief-worker',
+        host: 'fixture',
+        capabilities: {},
+        max_concurrency: 1,
+      });
+      const source = await createMessage({
+        sender: 'grokbot',
+        sender_principal_id: 'grokbot',
+        recipient: 'codex',
+        task_type: 'agent_message',
+        correlation_id: 'chief-crash-gap',
+        idempotency_key: 'chief-crash-source',
+        body: 'synthetic request',
+      });
+      const claimed = await claimMessage({ id: source.id, worker_id: 'chief-worker' });
+      const original = db.query.bind(db);
+      const failure = spyOn(db, 'query').mockImplementation(async (sql, params) => {
+        if (
+          sql.includes('INSERT INTO agent_dispatch_messages') &&
+          params?.includes(`outcome-notice:${source.id}`)
+        )
+          throw new Error('synthetic_notice_insert_failure');
+        return original(sql, params);
+      });
+      try {
+        expect(
+          (
+            await postResult({
+              id: source.id,
+              worker_id: 'chief-worker',
+              fencing_token: claimed!.fencing_token,
+              status: 'done',
+              task_outcome: 'succeeded',
+              result_body: 'Persisted before notice failure',
+            })
+          )?.status
+        ).toBe('done');
+      } finally {
+        failure.mockRestore();
+      }
+      expect((await listMessages({ recipient: 'grokbot' })).length).toBe(0);
+      expect(await reconcileDispatchOutcomeNotices(cutoff, 'chief-success')).toBe(1);
+      expect(await reconcileDispatchOutcomeNotices(cutoff, 'chief-success')).toBe(0);
+      expect(JSON.parse((await listMessages({ recipient: 'grokbot' }))[0]!.body).result_body).toBe(
+        'Persisted before notice failure'
+      );
+    } finally {
+      delete process.env.DISPATCH_PHASE1_ACTIVATED_AT;
+    }
+  });
+
+  test.each([
+    ['other', 'grokbot', 'agent_message', 'reply'],
+    ['grokbot', 'codex', 'agent_message', 'reply'],
+    ['grokbot', 'grokbot', 'run_review', 'reply'],
+    ['grokbot', 'grokbot', 'agent_message', '   '],
+  ])(
+    'Chief recovery excludes provenance/task/body mismatch: %s/%s/%s',
+    async (principalId, sender, taskType, resultBody) => {
+      const source = await createMessage({
+        sender: sender!,
+        sender_principal_id: principalId!,
+        recipient: 'codex',
+        task_type: taskType!,
+        correlation_id: 'excluded',
+        idempotency_key: 'excluded',
+        body: 'fixture',
+      });
+      await db.query(
+        "UPDATE agent_dispatch_messages SET status='done', task_outcome='succeeded', result_body=$2 WHERE id=$1",
+        [source.id, resultBody]
+      );
+      expect(
+        await reconcileDispatchOutcomeNotices('2000-01-01T00:00:00.000Z', 'chief-success')
+      ).toBe(0);
+      expect(
+        (await listMessages({ recipient: 'grokbot' })).filter(row => row.sender === 'dispatch')
+      ).toHaveLength(0);
+    }
+  );
+
+  test('Chief recovery requires valid cutoff and excludes pre-cutoff results', async () => {
+    const source = await createMessage({
+      sender: 'grokbot',
+      sender_principal_id: 'grokbot',
+      recipient: 'codex',
+      task_type: 'agent_message',
+      correlation_id: 'cutoff',
+      idempotency_key: 'cutoff',
+      body: 'fixture',
+    });
+    await db.query(
+      "UPDATE agent_dispatch_messages SET status='done', task_outcome='succeeded', result_body='reply' WHERE id=$1",
+      [source.id]
+    );
+    expect(await reconcileDispatchOutcomeNotices('', 'chief-success')).toBe(0);
+    expect(await reconcileDispatchOutcomeNotices('invalid', 'chief-success')).toBe(0);
+    expect(await reconcileDispatchOutcomeNotices('2099-01-01T00:00:00.000Z', 'chief-success')).toBe(
+      0
+    );
   });
 
   test('deduplicates repeated idempotency_key posts', async () => {
@@ -516,8 +894,9 @@ describe('dispatch db', () => {
     );
     expect((await addressMessage({ id: astraMessage.id, principal_id: ' Astra ' })).ok).toBe(true);
     const stored = await getMessage(astraMessage.id);
+    // WO-HARNESS-XO-MAILBOX-LIFECYCLE-01: addressing is terminal (status done).
     expect(stored).toMatchObject({
-      status: 'queued',
+      status: 'done',
       acknowledged_by: 'astra',
       addressed_by: 'astra',
     });
@@ -902,6 +1281,46 @@ describe('dispatch db', () => {
       expect(stored.rows[0]?.acknowledged_at).toBe(processResults[0]?.message.acknowledged_at);
     } finally {
       await inspectionDb.close();
+    }
+  });
+
+  test('separate-process acknowledgement waits out a write lock held by a third process', async () => {
+    // Regression for CI runs 41772183976 and 41780148151: a child exited 1 with
+    // "database is locked". Under a deferred BEGIN the mailbox UPDATE is a lock
+    // upgrade, which SQLite fails at once instead of waiting busy_timeout, and
+    // the mailbox retry only covered about 30ms. Holding the write lock longer
+    // than that budget makes the old path fail every time; with BEGIN IMMEDIATE
+    // the children wait for the lock and both succeed.
+    const { archonHome, messageId } = await makeSeparateProcessMailboxFixture(
+      'idem-ack-separate-processes-held-lock',
+      false
+    );
+    const holder = new SqliteAdapter(join(archonHome, 'archon.db'));
+    await holder.query('SELECT 1 AS holder_schema_ready');
+    let released: Promise<unknown> | undefined;
+    try {
+      const results = await runMailboxRace(archonHome, 'acknowledge', messageId, async () => {
+        await holder.query('BEGIN IMMEDIATE');
+        released = Bun.sleep(400).then(() => holder.query('COMMIT'));
+      });
+
+      expect(results.filter(result => result.exitCode !== 0)).toEqual([]);
+      const processResults = results.map(
+        result =>
+          JSON.parse(result.stdout) as {
+            ok: boolean;
+            message: { acknowledged_at: string | null; acknowledged_by: string | null };
+          }
+      );
+      expect(processResults).toEqual([
+        expect.objectContaining({ ok: true }),
+        expect.objectContaining({ ok: true }),
+      ]);
+      expect(new Set(processResults.map(result => result.message.acknowledged_at)).size).toBe(1);
+      expect(processResults[0]?.message.acknowledged_by).toBe('operator');
+    } finally {
+      await released;
+      await holder.close();
     }
   });
 
@@ -1520,8 +1939,9 @@ describe('dispatch db', () => {
     );
     expect(repeats.every(result => result.ok)).toBe(true);
     const stored = await getMessage(message.id);
+    // WO-HARNESS-XO-MAILBOX-LIFECYCLE-01: addressing is terminal (status done).
     expect(stored).toMatchObject({
-      status: 'queued',
+      status: 'done',
       acknowledged_by: 'operator',
       addressed_by: 'operator',
     });
@@ -1561,8 +1981,9 @@ describe('dispatch db', () => {
         'SELECT status, acknowledged_by, addressed_at, addressed_by FROM agent_dispatch_messages WHERE id = $1',
         [messageId]
       );
+      // WO-HARNESS-XO-MAILBOX-LIFECYCLE-01: addressing is terminal (status done).
       expect(stored.rows[0]).toMatchObject({
-        status: 'queued',
+        status: 'done',
         acknowledged_by: 'operator',
         addressed_by: 'operator',
       });
@@ -3325,6 +3746,618 @@ describe('dispatch db', () => {
         )
       ).rejects.toThrow('capped_subject_fence_invalid');
     });
+  });
+});
+
+/**
+ * WO-HARNESS-XO-MAILBOX-LIFECYCLE-01 (bdc-xo#5180): terminal state on address,
+ * supersede-on-repeat, the emitter cooldown and the outcome-notice guard, on a
+ * real SQLite database.
+ */
+describe('mailbox lifecycle (WO-HARNESS-XO-MAILBOX-LIFECYCLE-01)', () => {
+  const HOUR = 3_600_000;
+  const SUBJECT = 'gh:thinmansoftware/bdc-xo#1538';
+  const SYSTEM_DISPATCH = { kind: 'system', sender: 'dispatch' } as const;
+  const SYSTEM_TASKMASTER = { kind: 'system', sender: 'taskmaster' } as const;
+  let priorCooldown: string | undefined;
+
+  beforeEach(() => {
+    process.env.BUN_ENV = 'test';
+    setBoardPrincipalResolverForTests(async () => ({
+      principal_id: 'claude',
+      seat_id: 'xo',
+      roles: ['motion_notifier', 'petition_eligible'],
+    }));
+    priorCooldown = process.env.DISPATCH_REPEAT_COOLDOWN_HOURS;
+    process.env.DISPATCH_REPEAT_COOLDOWN_HOURS = '24';
+    currentDbPath = join(
+      import.meta.dir,
+      `.test-dispatch-lifecycle-${Date.now()}-${Math.random().toString(36).slice(2)}.db`
+    );
+    db = new SqliteAdapter(currentDbPath);
+  });
+
+  afterEach(async () => {
+    if (priorCooldown === undefined) delete process.env.DISPATCH_REPEAT_COOLDOWN_HOURS;
+    else process.env.DISPATCH_REPEAT_COOLDOWN_HOURS = priorCooldown;
+    setBoardPrincipalResolverForTests(undefined);
+    delete process.env.BUN_ENV;
+    await db.close();
+    cleanupDb(currentDbPath);
+  });
+
+  function withCollapse(data: CreateAuthenticatedMessageData): CreateAuthenticatedMessageData {
+    return { ...data, collapse_repeats: true };
+  }
+
+  function notice(key: string, overrides: Partial<CreateAuthenticatedMessageData> = {}) {
+    return {
+      correlation_id: `corr-${key}`,
+      idempotency_key: key,
+      task_type: 'agent_message' as const,
+      recipient: 'xo',
+      body: `notice ${key}`,
+      subject_key: SUBJECT,
+      repeat_reason: 'lifecycle test repeat',
+      ...overrides,
+    };
+  }
+
+  async function backdate(id: string, hoursAgo: number): Promise<void> {
+    await db.query('UPDATE agent_dispatch_messages SET created_at = $2 WHERE id = $1', [
+      id,
+      new Date(Date.now() - hoursAgo * HOUR).toISOString(),
+    ]);
+  }
+
+  async function snapshot(id: string): Promise<string> {
+    const result = await db.query<Record<string, unknown>>(
+      'SELECT * FROM agent_dispatch_messages WHERE id = $1',
+      [id]
+    );
+    return JSON.stringify(result.rows[0] ?? null);
+  }
+
+  async function openRowsFor(
+    senderPrincipal: string,
+    recipient: string,
+    subject: string
+  ): Promise<string[]> {
+    const result = await db.query<{ id: string }>(
+      `SELECT id FROM agent_dispatch_messages
+       WHERE sender_principal_id = $1 AND recipient = $2 AND subject_key = $3
+         AND status = 'queued' AND acknowledged_at IS NULL AND addressed_at IS NULL
+         AND route_disposition IS NULL`,
+      [senderPrincipal, recipient, subject]
+    );
+    return result.rows.map(row => row.id);
+  }
+
+  async function seedXoLease(): Promise<XoLeaseBind> {
+    const bind: XoLeaseBind = {
+      kind: 'xo_lease',
+      lease_id: 'lease-lifecycle',
+      fencing_token: 21,
+      holder_token_hash: createHash('sha256').update('holder-lifecycle').digest('hex'),
+      holder_principal_id: 'xo',
+    };
+    await db.query(
+      `INSERT INTO board_xo_leases
+       (id, lease_id, principal_id, seat_id, holder_id, holder_token_hash, fencing_token,
+        acquired_at, renewed_at, expires_at, released_at)
+       VALUES (1, $1, 'xo', 'xo', 'holder', $2, $3, $4, NULL, $5, NULL)`,
+      [
+        bind.lease_id,
+        bind.holder_token_hash,
+        bind.fencing_token,
+        new Date().toISOString(),
+        new Date(Date.now() + 60_000).toISOString(),
+      ]
+    );
+    return bind;
+  }
+
+  function captureLogLines(): { lines: string[]; restore: () => void } {
+    const streamSymbol = Object.getOwnPropertySymbols(rootLogger).find(
+      symbol => symbol.description === 'pino.stream'
+    );
+    if (streamSymbol === undefined) throw new Error('pino.stream symbol missing on rootLogger');
+    const stream = (rootLogger as unknown as Record<symbol, { write: (line: string) => void }>)[
+      streamSymbol
+    ];
+    const lines: string[] = [];
+    const write = spyOn(stream, 'write').mockImplementation(line => {
+      lines.push(String(line));
+    });
+    return { lines, restore: () => write.mockRestore() };
+  }
+
+  test('Test 1: addressing is terminal for the xo mailbox with a valid lease bind', async () => {
+    const bind = await seedXoLease();
+    const message = await createMessage({
+      correlation_id: 'corr-terminal',
+      idempotency_key: 'idem-terminal',
+      task_type: 'agent_message',
+      sender: 'operator',
+      recipient: 'xo',
+      body: 'Terminal on address.',
+    });
+    expect((await acknowledgeMessage({ id: message.id, principal_id: 'xo', bind })).ok).toBe(true);
+    expect((await addressMessage({ id: message.id, principal_id: 'xo', bind })).ok).toBe(true);
+
+    const stored = await getMessage(message.id);
+    expect(stored?.status).toBe('done');
+    expect(stored?.addressed_at).not.toBeNull();
+    expect(stored?.completed_at).toBe(stored?.addressed_at ?? 'missing');
+    const queued = await listMessages({ recipient: 'xo', status: 'queued' });
+    expect(queued.map(row => row.id)).not.toContain(message.id);
+    // A status-only read with no addressed filter no longer sees it either.
+    const raw = await db.query<{ id: string }>(
+      "SELECT id FROM agent_dispatch_messages WHERE recipient = 'xo' AND status = 'queued'"
+    );
+    expect(raw.rows.map(row => row.id)).not.toContain(message.id);
+  });
+
+  test('Test 2: unread and acknowledged-not-addressed rows stay queued and keep their depth buckets', async () => {
+    await db.query('DELETE FROM dispatch_receipt_cutover');
+    await db.query('INSERT INTO dispatch_receipt_cutover (id, applied_at) VALUES (1, $1)', [
+      new Date(Date.now() - 60_000).toISOString(),
+    ]);
+    const make = (key: string) =>
+      createMessage({
+        correlation_id: `corr-${key}`,
+        idempotency_key: key,
+        task_type: 'agent_message',
+        sender: 'xo',
+        recipient: 'operator',
+        body: `depth ${key}`,
+      });
+    const unread = await make('depth-unread');
+    const acked = await make('depth-acked');
+    const addressed = await make('depth-addressed');
+    expect((await acknowledgeMessage({ id: acked.id, principal_id: 'operator' })).ok).toBe(true);
+    expect((await acknowledgeMessage({ id: addressed.id, principal_id: 'operator' })).ok).toBe(
+      true
+    );
+    expect((await addressMessage({ id: addressed.id, principal_id: 'operator' })).ok).toBe(true);
+
+    expect((await getMessage(unread.id))?.status).toBe('queued');
+    expect((await getMessage(acked.id))?.status).toBe('queued');
+    const depth = (await mailboxDepthByPrincipal()).operator as import('./dispatch').MailboxDepth;
+    expect(depth.unread).toBe(1);
+    expect(depth.acked_open).toBe(1);
+  });
+
+  test('Test 3: a repeated address on a done row stays idempotent for its own principal', async () => {
+    const message = await createMessage({
+      correlation_id: 'corr-repeat-address',
+      idempotency_key: 'idem-repeat-address',
+      task_type: 'agent_message',
+      sender: 'xo',
+      recipient: 'operator',
+      body: 'Address me twice.',
+    });
+    expect((await acknowledgeMessage({ id: message.id, principal_id: 'operator' })).ok).toBe(true);
+    expect((await addressMessage({ id: message.id, principal_id: 'operator' })).ok).toBe(true);
+    expect((await getMessage(message.id))?.status).toBe('done');
+    const before = await snapshot(message.id);
+
+    const again = await addressMessage({ id: message.id, principal_id: 'operator' });
+    expect(again.ok).toBe(true);
+    expect(await snapshot(message.id)).toBe(before);
+    // An acknowledgement retry on the addressed row is ok too (completeCommandMessage).
+    expect((await acknowledgeMessage({ id: message.id, principal_id: 'operator' })).ok).toBe(true);
+
+    // A different principal is refused, never with not_queued.
+    const otherAddress = await addressMessage({ id: message.id, principal_id: 'claude' });
+    expect(otherAddress).toEqual({ ok: false, reason: 'wrong_recipient' });
+    const otherAck = await acknowledgeMessage({
+      id: message.id,
+      principal_id: 'operator',
+      acting_principal_id: 'claude',
+    });
+    expect(otherAck).toEqual({ ok: false, reason: 'actor_mismatch' });
+    expect(await snapshot(message.id)).toBe(before);
+  });
+
+  test('Test 4: supersede-on-repeat keeps the newest and spares acknowledged and seat rows', async () => {
+    const olders: DispatchMessage[] = [];
+    for (const [index, hoursAgo] of [30, 29, 28].entries()) {
+      const row = await createAuthenticatedMessage(SYSTEM_DISPATCH, notice(`older-${index}`));
+      await backdate(row.id, hoursAgo);
+      olders.push(row);
+    }
+    const ackedSystem = await createAuthenticatedMessage(SYSTEM_DISPATCH, notice('acked-system'));
+    await db.query(
+      "UPDATE agent_dispatch_messages SET acknowledged_at = $2, acknowledged_by = 'xo' WHERE id = $1",
+      [ackedSystem.id, new Date().toISOString()]
+    );
+    await backdate(ackedSystem.id, 27);
+    const seat = await createMessage({
+      ...notice('seat-row'),
+      sender: 'codex',
+      sender_principal_id: 'codex',
+    });
+    await backdate(seat.id, 26);
+    const ackedBefore = await snapshot(ackedSystem.id);
+    const seatBefore = await snapshot(seat.id);
+
+    const newest = await createAuthenticatedMessage(
+      SYSTEM_DISPATCH,
+      withCollapse(notice('newest'))
+    );
+
+    for (const older of olders) {
+      const stored = await getMessage(older.id);
+      expect(stored?.status).toBe('done');
+      expect(stored?.route_disposition).toBe('superseded');
+      expect(stored?.completed_at).not.toBeNull();
+      expect(JSON.parse(stored?.result_body ?? '{}')).toEqual({
+        reason: 'repeat',
+        superseded_by: newest.id,
+      });
+    }
+    const newestStored = await getMessage(newest.id);
+    expect(newestStored?.status).toBe('queued');
+    expect(newestStored?.route_disposition).toBeNull();
+    expect(newestStored?.body).toBe(
+      `notice newest\nFolded in: 3 earlier open notice(s) for this subject (${olders
+        .map(row => row.id)
+        .join(', ')}).`
+    );
+    expect(assessDispatchMessageBody('agent_message', newestStored?.body ?? '').allowed).toBe(true);
+    expect(await openRowsFor('system:dispatch', 'xo', SUBJECT)).toEqual([newest.id]);
+    expect(await snapshot(ackedSystem.id)).toBe(ackedBefore);
+    expect(await snapshot(seat.id)).toBe(seatBefore);
+  });
+
+  test('Test 4: supersedeRepeatByNewer touches only an open system row of the same group', async () => {
+    const supersede = supersedeRepeatByNewer;
+    const older = await createAuthenticatedMessage(SYSTEM_TASKMASTER, notice('helper-older'));
+    const acked = await createAuthenticatedMessage(SYSTEM_TASKMASTER, notice('helper-acked'));
+    await db.query(
+      "UPDATE agent_dispatch_messages SET acknowledged_at = $2, acknowledged_by = 'xo' WHERE id = $1",
+      [acked.id, new Date().toISOString()]
+    );
+    const seat = await createMessage({
+      ...notice('helper-seat'),
+      sender: 'codex',
+      sender_principal_id: 'codex',
+    });
+    const otherSubject = await createAuthenticatedMessage(
+      SYSTEM_TASKMASTER,
+      notice('helper-other-subject', { subject_key: 'gh:thinmansoftware/bdc-xo#2170' })
+    );
+    const otherRecipient = await createAuthenticatedMessage(
+      SYSTEM_TASKMASTER,
+      notice('helper-other-recipient', { recipient: 'operator' })
+    );
+    const otherSender = await createAuthenticatedMessage(
+      SYSTEM_DISPATCH,
+      notice('helper-other-sender')
+    );
+    const newer = await createAuthenticatedMessage(SYSTEM_TASKMASTER, notice('helper-newer'));
+    const untouched = [acked, seat, otherSubject, otherRecipient, otherSender];
+    const before = await Promise.all(untouched.map(row => snapshot(row.id)));
+
+    expect(
+      await supersede({ older_id: older.id, newer_id: newer.id, actor: 'taskmaster' })
+    ).toBeNull();
+    expect((await getMessage(older.id))?.status).toBe('queued');
+    for (const row of untouched) {
+      expect(
+        await supersede({ older_id: row.id, newer_id: newer.id, actor: 'system:taskmaster' })
+      ).toBeNull();
+    }
+    expect(await Promise.all(untouched.map(row => snapshot(row.id)))).toEqual(before);
+
+    const done = await supersede({
+      older_id: older.id,
+      newer_id: newer.id,
+      actor: 'system:taskmaster',
+    });
+    expect(done?.status).toBe('done');
+    expect(done?.route_disposition).toBe('superseded');
+    expect(JSON.parse(done?.result_body ?? '{}')).toEqual({
+      reason: 'repeat',
+      superseded_by: newer.id,
+    });
+    expect((await getMessage(newer.id))?.status).toBe('queued');
+    expect(
+      await supersede({ older_id: older.id, newer_id: newer.id, actor: 'system:taskmaster' })
+    ).toBeNull();
+  });
+
+  test('Test 12: no collapsed mailbox row ends cancelled and every pointer names a real row', async () => {
+    process.env.DISPATCH_REPEAT_COOLDOWN_HOURS = '0';
+    for (const context of [SYSTEM_DISPATCH, SYSTEM_TASKMASTER]) {
+      for (let index = 0; index < 4; index += 1) {
+        await createAuthenticatedMessage(
+          context,
+          withCollapse(notice(`t12-${context.sender}-${index}`))
+        );
+      }
+    }
+    const cancelled = await db.query<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM agent_dispatch_messages WHERE status = 'cancelled'"
+    );
+    expect(Number(cancelled.rows[0]?.n)).toBe(0);
+    const superseded = await db.query<{ id: string; status: string; result_body: string }>(
+      "SELECT id, status, result_body FROM agent_dispatch_messages WHERE route_disposition = 'superseded'"
+    );
+    expect(superseded.rows).toHaveLength(6);
+    for (const row of superseded.rows) {
+      expect(row.status).toBe('done');
+      const pointer = (JSON.parse(row.result_body) as { superseded_by: string }).superseded_by;
+      expect(await getMessage(pointer)).not.toBeNull();
+    }
+    expect(await openRowsFor('system:dispatch', 'xo', SUBJECT)).toHaveLength(1);
+    expect(await openRowsFor('system:taskmaster', 'xo', SUBJECT)).toHaveLength(1);
+  });
+
+  test('Test 5: a repeat inside the cooldown writes nothing and records the skip', async () => {
+    const existing = await createAuthenticatedMessage(SYSTEM_DISPATCH, notice('cool-existing'));
+    await backdate(existing.id, 2);
+    const logs = captureLogLines();
+    let returned: DispatchMessage;
+    try {
+      returned = await createAuthenticatedMessage(
+        SYSTEM_DISPATCH,
+        withCollapse(notice('cool-repeat'))
+      );
+    } finally {
+      logs.restore();
+    }
+    expect(returned.id).toBe(existing.id);
+    const count = await db.query<{ n: number }>(
+      'SELECT COUNT(*) AS n FROM agent_dispatch_messages WHERE subject_key = $1',
+      [SUBJECT]
+    );
+    expect(Number(count.rows[0]?.n)).toBe(1);
+    expect((await getMessage(existing.id))?.status).toBe('queued');
+    expect(logs.lines.some(line => line.includes('dispatch.repeat_suppressed'))).toBe(true);
+  });
+
+  test('Test 5: a Taskmaster nudge inside the cooldown is suppressed the same way', async () => {
+    const existing = await createAuthenticatedMessage(SYSTEM_TASKMASTER, notice('nudge-existing'));
+    await backdate(existing.id, 2);
+    const returned = await createAuthenticatedMessage(
+      SYSTEM_TASKMASTER,
+      withCollapse(notice('nudge-repeat'))
+    );
+    expect(returned.id).toBe(existing.id);
+    expect(await openRowsFor('system:taskmaster', 'xo', SUBJECT)).toEqual([existing.id]);
+  });
+
+  test('Test 5: an open normal row never suppresses a blocker; the blocker is written and folds it in', async () => {
+    const nudge = await createAuthenticatedMessage(SYSTEM_TASKMASTER, notice('prio-nudge'));
+    await backdate(nudge.id, 2);
+    const blocker = await createAuthenticatedMessage(
+      SYSTEM_TASKMASTER,
+      withCollapse({ ...notice('prio-exhausted'), priority: 'blocker' })
+    );
+    expect(blocker.id).not.toBe(nudge.id);
+    expect(blocker.priority).toBe('blocker');
+    expect(blocker.body).toContain(
+      `Folded in: 1 earlier open notice(s) for this subject (${nudge.id}).`
+    );
+    const old = await getMessage(nudge.id);
+    expect([old?.status, old?.route_disposition]).toEqual(['done', 'superseded']);
+    expect(await openRowsFor('system:taskmaster', 'xo', SUBJECT)).toEqual([blocker.id]);
+    // The reverse still suppresses: an open blocker holds back a later normal repeat.
+    const normal = await createAuthenticatedMessage(
+      SYSTEM_TASKMASTER,
+      withCollapse(notice('prio-normal-after'))
+    );
+    expect(normal.id).toBe(blocker.id);
+  });
+
+  test('Test 5: a repeat after the cooldown writes one row and supersedes the old one', async () => {
+    const existing = await createAuthenticatedMessage(SYSTEM_DISPATCH, notice('late-existing'));
+    await backdate(existing.id, 30);
+    const fresh = await createAuthenticatedMessage(
+      SYSTEM_DISPATCH,
+      withCollapse(notice('late-repeat'))
+    );
+    expect(fresh.id).not.toBe(existing.id);
+    const old = await getMessage(existing.id);
+    expect(old?.status).toBe('done');
+    expect(old?.route_disposition).toBe('superseded');
+    expect(await openRowsFor('system:dispatch', 'xo', SUBJECT)).toEqual([fresh.id]);
+  });
+
+  test('Test 5: with the cooldown at 0 every send writes a row', async () => {
+    process.env.DISPATCH_REPEAT_COOLDOWN_HOURS = '0';
+    const ids: string[] = [];
+    for (let index = 0; index < 3; index += 1) {
+      ids.push(
+        (await createAuthenticatedMessage(SYSTEM_DISPATCH, withCollapse(notice(`zero-${index}`))))
+          .id
+      );
+    }
+    expect(new Set(ids).size).toBe(3);
+    expect(await openRowsFor('system:dispatch', 'xo', SUBJECT)).toEqual([ids[2]]);
+  });
+
+  test('Test 5: DISPATCH_REPEAT_COOLDOWN_HOURS parsing keeps 0 and defaults the rest to 24', () => {
+    const parse = dispatchRepeatCooldownHours;
+    expect(parse({})).toBe(24);
+    expect(parse({ DISPATCH_REPEAT_COOLDOWN_HOURS: '' })).toBe(24);
+    expect(parse({ DISPATCH_REPEAT_COOLDOWN_HOURS: '0' })).toBe(0);
+    expect(parse({ DISPATCH_REPEAT_COOLDOWN_HOURS: '1.5' })).toBe(1.5);
+    expect(parse({ DISPATCH_REPEAT_COOLDOWN_HOURS: '-1' })).toBe(24);
+    expect(parse({ DISPATCH_REPEAT_COOLDOWN_HOURS: 'abc' })).toBe(24);
+    expect(parse({ DISPATCH_REPEAT_COOLDOWN_HOURS: 'Infinity' })).toBe(24);
+  });
+
+  test('Test 5: the dispatch handoff honours the cooldown and supersedes after it', async () => {
+    const activatedAt = new Date(Date.now() - 48 * HOUR).toISOString();
+    const existing = await createAuthenticatedMessage(
+      SYSTEM_DISPATCH,
+      notice('handoff-existing', { priority: 'blocker' })
+    );
+    await backdate(existing.id, 2);
+    const source = await createMessage({
+      correlation_id: 'corr-handoff-source',
+      idempotency_key: 'handoff-cool-source',
+      task_type: 'agent_message',
+      sender: 'claude',
+      sender_principal_id: 'claude',
+      recipient: 'codex',
+      priority: 'blocker',
+      subject_key: SUBJECT,
+      repeat_reason: 'lifecycle test repeat',
+      body: 'blocker for codex',
+    });
+
+    expect(await ensureXoEscalationHandoffs(activatedAt)).toBe(0);
+    expect(await ensureXoEscalationHandoffs(activatedAt)).toBe(0);
+    const handoffKey = await db.query<{ id: string }>(
+      'SELECT id FROM agent_dispatch_messages WHERE idempotency_key = $1',
+      [`xo-handoff:${source.id}`]
+    );
+    expect(handoffKey.rows).toHaveLength(0);
+
+    await backdate(existing.id, 30);
+    expect(await ensureXoEscalationHandoffs(activatedAt)).toBe(1);
+    const old = await getMessage(existing.id);
+    expect(old?.status).toBe('done');
+    expect(old?.route_disposition).toBe('superseded');
+    const open = await openRowsFor('system:dispatch', 'xo', SUBJECT);
+    expect(open).toHaveLength(1);
+    expect((await getMessage(open[0] ?? ''))?.idempotency_key).toBe(`xo-handoff:${source.id}`);
+  });
+
+  test('Test 5: an open normal xo row does not hold back a blocker handoff; the handoff folds it in', async () => {
+    const activatedAt = new Date(Date.now() - 48 * HOUR).toISOString();
+    const normal = await createAuthenticatedMessage(SYSTEM_DISPATCH, notice('handoff-normal'));
+    await backdate(normal.id, 2);
+    const source = await createMessage({
+      correlation_id: 'corr-handoff-normal-source',
+      idempotency_key: 'handoff-normal-source',
+      task_type: 'agent_message',
+      sender: 'claude',
+      sender_principal_id: 'claude',
+      recipient: 'codex',
+      priority: 'blocker',
+      subject_key: SUBJECT,
+      repeat_reason: 'lifecycle test repeat',
+      body: 'blocker for codex',
+    });
+    expect(await ensureXoEscalationHandoffs(activatedAt)).toBe(1);
+    const open = await openRowsFor('system:dispatch', 'xo', SUBJECT);
+    expect(open).toHaveLength(1);
+    const handoff = await getMessage(open[0] ?? '');
+    expect(handoff?.idempotency_key).toBe(`xo-handoff:${source.id}`);
+    // The handoff body is JSON and stays JSON: the fold is a field, not a text line.
+    const body = JSON.parse(handoff?.body ?? '') as {
+      kind: string;
+      folded_in: { count: number; ids: string[] };
+    };
+    expect(body.kind).toBe('xo_escalation_handoff');
+    expect(body.folded_in).toEqual({ count: 1, ids: [normal.id] });
+    expect((await getMessage(normal.id))?.route_disposition).toBe('superseded');
+  });
+
+  test('Test 5: an older open blocker is never retired by a newer normal repeat', async () => {
+    const blocker = await createAuthenticatedMessage(
+      SYSTEM_TASKMASTER,
+      notice('keep-blocker', { priority: 'blocker' })
+    );
+    await backdate(blocker.id, 30);
+    const normal = await createAuthenticatedMessage(
+      SYSTEM_TASKMASTER,
+      withCollapse(notice('later-normal'))
+    );
+    expect(normal.id).not.toBe(blocker.id);
+    expect(normal.body).not.toContain('Folded in:');
+    const kept = await getMessage(blocker.id);
+    expect([kept?.status, kept?.route_disposition]).toEqual(['queued', null]);
+    expect((await openRowsFor('system:taskmaster', 'xo', SUBJECT)).sort()).toEqual(
+      [blocker.id, normal.id].sort()
+    );
+  });
+
+  test('Test 5: suppressed handoff sources do not starve an eligible older source', async () => {
+    const activatedAt = new Date(Date.now() - 48 * HOUR).toISOString();
+    const blocked = await createAuthenticatedMessage(
+      SYSTEM_DISPATCH,
+      notice('starve-open', { priority: 'blocker' })
+    );
+    await backdate(blocked.id, 1);
+    const eligibleSubject = 'gh:thinmansoftware/bdc-xo#4927';
+    const eligible = await createMessage({
+      correlation_id: 'corr-starve-eligible',
+      idempotency_key: 'starve-eligible',
+      task_type: 'agent_message',
+      sender: 'claude',
+      sender_principal_id: 'claude',
+      recipient: 'codex',
+      priority: 'blocker',
+      subject_key: eligibleSubject,
+      body: 'eligible blocker',
+    });
+    await backdate(eligible.id, 40);
+    for (let index = 0; index < 100; index += 1) {
+      await db.query(
+        `INSERT INTO agent_dispatch_messages
+         (id, correlation_id, idempotency_key, task_type, sender, sender_principal_id, recipient,
+          body, status, created_at, priority, fencing_token, subject_key)
+         VALUES ($1, $2, $3, 'agent_message', 'claude', 'claude', 'codex', 'starved', 'queued',
+                 $4, 'blocker', 0, $5)`,
+        [
+          `starve-${index}`,
+          `corr-starve-${index}`,
+          `starve-key-${index}`,
+          new Date(Date.now() - (30 - index / 10) * HOUR).toISOString(),
+          SUBJECT,
+        ]
+      );
+    }
+    await ensureXoEscalationHandoffs(activatedAt);
+    expect(await openRowsFor('system:dispatch', 'xo', eligibleSubject)).toHaveLength(1);
+    expect(await openRowsFor('system:dispatch', 'xo', SUBJECT)).toEqual([blocked.id]);
+  });
+
+  test('outcome notices skip addressed and superseded done rows but keep the ordinary path', async () => {
+    const activatedAt = new Date(Date.now() - HOUR).toISOString();
+    const make = (key: string) =>
+      createMessage({
+        correlation_id: `corr-${key}`,
+        idempotency_key: key,
+        task_type: 'agent_message',
+        sender: 'codex',
+        sender_principal_id: 'codex',
+        recipient: 'operator',
+        body: `outcome ${key}`,
+      });
+    const addressed = await make('outcome-addressed');
+    const superseded = await make('outcome-superseded');
+    const ordinary = await make('outcome-ordinary');
+    const now = new Date().toISOString();
+    await db.query(
+      `UPDATE agent_dispatch_messages SET status = 'done', completed_at = $2,
+         acknowledged_at = $2, acknowledged_by = 'operator', addressed_at = $2, addressed_by = 'operator'
+       WHERE id = $1`,
+      [addressed.id, now]
+    );
+    await db.query(
+      `UPDATE agent_dispatch_messages SET status = 'done', completed_at = $2,
+         route_disposition = 'superseded', route_disposed_at = $2,
+         result_body = '{"reason":"repeat","superseded_by":"x"}'
+       WHERE id = $1`,
+      [superseded.id, now]
+    );
+    await db.query(
+      "UPDATE agent_dispatch_messages SET status = 'done', completed_at = $2 WHERE id = $1",
+      [ordinary.id, now]
+    );
+
+    await reconcileDispatchOutcomeNotices(activatedAt);
+    const notices = await db.query<{ idempotency_key: string }>(
+      "SELECT idempotency_key FROM agent_dispatch_messages WHERE idempotency_key LIKE 'outcome-notice:%'"
+    );
+    expect(notices.rows.map(row => row.idempotency_key)).toEqual([`outcome-notice:${ordinary.id}`]);
   });
 });
 

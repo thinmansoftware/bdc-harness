@@ -8,8 +8,9 @@ import { join } from 'path';
 //
 // Tests must never inherit production credentials or switches. Before any test
 // module loads, remove variables prefixed with OVERSEER_, MERGE_MANAGER_,
-// ARCHON_, DUTY_OFFICER_, TASKMASTER_, DISPATCH_, SMART_CAULDRON_, BOARD_, or
-// GITHUB_APP_, plus GH_TOKEN, GITHUB_TOKEN, and GH_AUTH_TOKEN_INTERNAL.
+// ARCHON_, DUTY_OFFICER_, TASKMASTER_, DISPATCH_, SMART_CAULDRON_, BOARD_,
+// GITHUB_APP_, or TELEGRAM_, plus GH_TOKEN, GITHUB_TOKEN, and
+// GH_AUTH_TOKEN_INTERNAL.
 // Preserve any name containing _TEST_: CI supplies disposable test fixtures
 // under these names; production never uses _TEST_ names.
 // Tests that need production-named values must set them explicitly themselves.
@@ -23,6 +24,7 @@ const TEST_ENV_PREFIXES = [
   'SMART_CAULDRON_',
   'BOARD_',
   'GITHUB_APP_',
+  'TELEGRAM_',
 ];
 const TEST_ENV_NAMES = new Set(['GH_TOKEN', 'GITHUB_TOKEN', 'GH_AUTH_TOKEN_INTERNAL']);
 
@@ -32,6 +34,12 @@ for (const name of Object.keys(process.env)) {
     delete process.env[name];
   }
 }
+
+// CAULDRON-FOR-CODE SWITCH (bdc-xo#7161). Production defaults OFF (fail closed),
+// which makes smart-cauldron refuse every code WO. Tests run with it explicitly
+// ON so existing cascade behavior is unchanged; the switch's own tests unset it
+// or set another value per case. This line never reaches a deployed process.
+process.env.CAULDRON_FOR_CODE = 'on';
 
 // PRODUCTION-DB SAFETY GUARD (anchor: 2026-07-21, two production DB wipes).
 //

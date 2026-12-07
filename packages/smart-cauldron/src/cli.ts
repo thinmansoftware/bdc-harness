@@ -47,6 +47,9 @@ import type { CascadeStatus } from './types.js';
  *   refused                   -> 10 (already-satisfied guard declined to fire; no tier ran,
  *                                    attempts=0 -- a refusal is not a win and must never read
  *                                    as won=0 (bdc-xo#2140))
+ *   gate-misfire              -> 11 (harness gate misfire; stopped on this tier, no climb --
+ *                                    a terminal harness failure is not a win and must never
+ *                                    read as won=0)
  *
  * spec-repair MUST NOT collapse to 0 -- it is a distinct, visible outcome
  * (frontier tier gate-failed) and callers key off the exit code. cancelled
@@ -54,7 +57,8 @@ import type { CascadeStatus } from './types.js';
  * pending-frontier-approval, frontier-rejected, and frontier-approved likewise
  * MUST NOT collapse to 0 -- a paused-for-approval, rejected, or approved-and-
  * handed-off record never itself shipped code
- * (WO-HARNESS-FRONTIER-CLIMB-APPROVAL-GATE-01).
+ * (WO-HARNESS-FRONTIER-CLIMB-APPROVAL-GATE-01). gate-misfire likewise MUST NOT
+ * collapse to 0 -- the harness failed the gate; the cascade did not win.
  */
 export function statusToExitCode(status: CascadeStatus): number {
   switch (status) {
@@ -76,6 +80,8 @@ export function statusToExitCode(status: CascadeStatus): number {
       return 9;
     case 'refused':
       return 10;
+    case 'gate-misfire':
+      return 11;
     default:
       return 0;
   }
@@ -91,6 +97,7 @@ interface CliArgs {
   woClass?: string;
   tags?: string[];
   entry?: string;
+  codexOnly?: boolean;
   outDir: string;
   dryRun: boolean;
   apiUrl?: string;
@@ -115,6 +122,7 @@ Options:
   --class <CLASS>    WO class for conductor ruleset (CODE, INFRA, MIXED)
   --tags <tags>      Comma-separated tags (e.g. mechanical,auth)
   --entry <tier>     Override entry tier (zero, qwen, codex, claude, frontier)
+  --codex-only       Bound one supervised Codex attempt (requires --entry codex)
   --out-dir <path>   Output directory for cascade records (default: ./cascade-runs)
   --dry-run          Print entry tier selection only; do not fire
   --api-url <url>    Archon API base URL (default: ARCHON_API_BASE_URL env or http://localhost:3090)
@@ -171,6 +179,9 @@ export function parseArgs(argv: string[]): CliArgs {
     } else if (arg === '--dry-run') {
       result.dryRun = true;
       i++;
+    } else if (arg === '--codex-only') {
+      result.codexOnly = true;
+      i++;
     } else if (arg === '--allow-satisfied') {
       result.allowSatisfied = true;
       i++;
@@ -208,6 +219,7 @@ export function parseArgs(argv: string[]): CliArgs {
     result.woId = positional[0];
   }
 
+  if (result.codexOnly && result.entry !== 'codex') throw new Error('codex_only_invalid_options');
   return result;
 }
 
@@ -306,7 +318,8 @@ async function main(): Promise<void> {
     dryRun: args.dryRun,
     apiBaseUrl: args.apiUrl,
     token: fireAuth?.token,
-    project: fireAuth?.project,
+    project: fireAuth?.project ?? (args.codexOnly === true ? args.project : undefined),
+    codexOnly: args.codexOnly,
     pollTimeoutMs: args.pollTimeoutMs,
     allowClaimed: allowSatisfied.enabled,
   });

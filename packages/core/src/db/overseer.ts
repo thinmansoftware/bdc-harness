@@ -1,6 +1,8 @@
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { createLogger } from '@archon/paths';
 import { getDatabase } from './connection';
+import { createAuthenticatedMessage, normalizeDispatchSubjectKey } from './dispatch';
+import { PR_REVIEW_LOG_RECIPIENT } from './dispatch-routing';
 
 const log = createLogger('db/overseer');
 
@@ -81,7 +83,7 @@ interface WorkflowEventRow {
   event_type: string;
   step_name: string | null;
   data: unknown;
-  created_at: string;
+  created_at: string | Date;
 }
 
 function parseObject(value: unknown): Record<string, unknown> {
@@ -189,19 +191,27 @@ function normalizeEvent(row: WorkflowEventRow): OverseerWorkflowEventRow {
     event_type: row.event_type,
     step_name: row.step_name,
     data: parseObject(row.data),
-    created_at: row.created_at,
+    created_at:
+      row.created_at instanceof Date
+        ? row.created_at.toISOString()
+        : /^\d{4}-\d{2}-\d{2} /.test(row.created_at)
+          ? row.created_at.replace(' ', 'T') + 'Z'
+          : row.created_at,
   };
 }
 
 /**
- * A run is excluded from future watch cycles only once it has a TERMINAL
- * overseer_actions row -- one that reflects a permanent, unchangeable
- * disposition (a completed merge). Every other recorded action
- * (verdict_write, merge_denied, merge_failed, tier_refused,
- * escalation_denied, escalate_with_evidence, comment_findings) describes a
- * snapshot of state that can change afterward -- CI can finish, a review
- * can post, a retry can succeed -- and must not permanently lock the run
- * out of re-evaluation.
+ * Unconditional terminal overseer_actions. Any one of these retires a run from
+ * the watch window: the merge finished, the PR was closed, an escalation was
+ * posted or refused, or the tier map refused the proposal.
+ *
+ * comment_findings is not in this list. It excludes a run only when that run
+ * lacks an unactioned observe or healthy verdict whose proposed_action is still
+ * none, verdict_write, or comment_findings. The exception keeps a run-derived
+ * PR reachable after the first judgment comments while checks are still pending.
+ * Once that verdict is promoted to flag_merge_ready, the exception no longer
+ * matches and the comment retires the run. verdict_write, merge_denied, and
+ * other non-terminal actions stay non-terminal for every verdict.
  *
  * Anchor: 2026-08-25 E2E merge canary (WO-HARNESS-E2E-MERGE-CANARY-01,
  * bdc-harness PR #705). The judge wrote a provisional `verdict_write` before
@@ -210,36 +220,104 @@ function normalizeEvent(row: WorkflowEventRow): OverseerWorkflowEventRow {
  * and the PR was approved. The Merge Manager's own heartbeat stayed
  * eligible:0 for 30+ minutes on a fully mergeable PR.
  */
-const TERMINAL_OVERSEER_ACTIONS = [
+const UNCONDITIONAL_TERMINAL_OVERSEER_ACTIONS = [
   'merged', // merge manager executed -- permanently done
   'watch_closed', // judged with a resolved lookup and nothing actionable -- done
   'escalate_with_evidence', // escalation posted once -- human owns it now
   'escalation_denied',
   'tier_refused',
-  'comment_findings',
+  'recovery_closed',
 ] as const;
 
-export async function listRunsForOverseerWatch(): Promise<OverseerWatchRun[]> {
-  const placeholders = TERMINAL_OVERSEER_ACTIONS.map(() => '?').join(', ');
+export async function listRunsForOverseerWatch(
+  includeRecovery = false
+): Promise<OverseerWatchRun[]> {
+  const placeholders = UNCONDITIONAL_TERMINAL_OVERSEER_ACTIONS.map(() => '?').join(', ');
   const result = await getDatabase().query<WorkflowRunRow>(
     `SELECT r.id, r.status, r.metadata, r.user_message, r.working_path,
             c.name AS codebase_name
      FROM remote_agent_workflow_runs r
      LEFT JOIN remote_agent_codebases c ON c.id = r.codebase_id
-     WHERE r.status IN ('completed', 'failed', 'escalated', 'cancelled')
+     WHERE (
+       (r.status IN ('completed', 'failed', 'escalated', 'cancelled')
+        AND NOT EXISTS (
+          SELECT 1 FROM overseer_actions oa
+          WHERE oa.run_id = r.id AND oa.action IN (${placeholders})
+        ))
+       OR (? = 1 AND NOT EXISTS (
+         SELECT 1 FROM overseer_actions oa
+         WHERE oa.run_id = r.id AND oa.action = 'recovery_closed'
+       ) AND (
+         r.status IN ('running', 'interrupted')
+         OR EXISTS (
+           SELECT 1 FROM overseer_actions oa
+           WHERE oa.run_id = r.id AND oa.action = 'recovery_case'
+         )
+       ))
+     )
        -- Synthetic discovery-PR parent rows (workflow_name = 'pr-discovery') are
        -- not real work: excluding them keeps the watch loop from re-judging a
        -- hand-opened PR that already has its own verdict recorded directly.
        AND r.workflow_name != 'pr-discovery'
-       AND NOT EXISTS (
-         SELECT 1 FROM overseer_actions oa
-         WHERE oa.run_id = r.id
-           AND oa.action IN (${placeholders})
+       -- comment_findings retires the run only when no safe unactioned
+       -- observe/healthy verdict is still waiting for green evidence.
+       AND NOT (
+         NOT EXISTS (
+           SELECT 1 FROM overseer_actions rc
+           WHERE rc.run_id = r.id AND rc.action = 'recovery_case'
+         )
+         AND EXISTS (
+           SELECT 1 FROM overseer_actions cf
+           WHERE cf.run_id = r.id
+             AND cf.action = 'comment_findings'
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM overseer_verdicts v
+           WHERE v.run_id = r.id
+             AND v.verdict IN ('observe', 'healthy')
+             AND v.proposed_action IN ('none', 'verdict_write', 'comment_findings')
+             AND v.actioned_at IS NULL
+         )
        )
      ORDER BY COALESCE(r.completed_at, r.last_activity_at, r.started_at) ASC`,
-    [...TERMINAL_OVERSEER_ACTIONS]
+    [...UNCONDITIONAL_TERMINAL_OVERSEER_ACTIONS, includeRecovery ? 1 : 0]
   );
   return result.rows.map(normalizeRun);
+}
+
+/** One immutable record per run and recovery stage, shared by all watch processes. */
+export async function recordOverseerRecoveryStage(
+  runId: string,
+  woId: string,
+  stage: 'observed' | 'case' | 'request' | 'result' | 'handoff' | 'closed',
+  value: string
+): Promise<string> {
+  const db = getDatabase();
+  const digest = createHash('sha256').update(`overseer-recovery:${stage}:${runId}`).digest('hex');
+  const id = `${digest.slice(0, 8)}-${digest.slice(8, 12)}-${digest.slice(12, 16)}-${digest.slice(16, 20)}-${digest.slice(20, 32)}`;
+  return db.withTransaction(async query => {
+    await query(
+      `INSERT INTO overseer_actions (id, run_id, wo_id, class, action, result)
+       VALUES ($1, $2, $3, 'recovery', $4, $5)
+       ON CONFLICT (id) DO NOTHING`,
+      [id, runId, woId, `recovery_${stage}`, value]
+    );
+    const result = await query<{ result: string }>(
+      'SELECT result FROM overseer_actions WHERE id = $1 AND run_id = $2',
+      [id, runId]
+    );
+    if (!result.rows[0]) throw new Error('recovery_stage_unreadable');
+    return result.rows[0].result;
+  });
+}
+
+export async function getOverseerRecoveryStages(runId: string): Promise<Record<string, string>> {
+  const result = await getDatabase().query<{ action: string; result: string }>(
+    `SELECT action, result FROM overseer_actions WHERE run_id = $1
+     AND action IN ('recovery_observed', 'recovery_case', 'recovery_handoff', 'recovery_closed')`,
+    [runId]
+  );
+  return Object.fromEntries(result.rows.map(row => [row.action, row.result]));
 }
 
 export async function getOverseerWatchRunById(runId: string): Promise<OverseerWatchRun | null> {
@@ -256,6 +334,19 @@ export async function getOverseerWatchRunById(runId: string): Promise<OverseerWa
     [runId]
   );
   return result.rows[0] ? normalizeRun(result.rows[0]) : null;
+}
+
+/**
+ * The user_message of one workflow run (null when the run does not exist). The work order of a run
+ * lives on a `WO_ID=<id>` line of this message; callers parse it with `userMessageWoId`
+ * (WO-HARNESS-SIBLING-WO-PR-HOLD-AFTER-MERGE-01).
+ */
+export async function getWorkflowRunUserMessage(runId: string): Promise<string | null> {
+  const result = await getDatabase().query<{ user_message: string | null }>(
+    'SELECT user_message FROM remote_agent_workflow_runs WHERE id = $1',
+    [runId]
+  );
+  return result.rows[0]?.user_message ?? null;
 }
 
 /**
@@ -276,6 +367,87 @@ export async function listActiveRunUserMessages(): Promise<string[]> {
   return result.rows
     .map(row => (typeof row.user_message === 'string' ? row.user_message : ''))
     .filter(message => message.length > 0);
+}
+
+/**
+ * Raw candidates for "which run opened this pull request" (bdc-harness 5308).
+ * A candidate is either a run whose own worktree path ends with the PR head
+ * branch (the agent pushed the run's worktree branch), or a run whose
+ * open-pr / patch-pr-body node output mentions the PR URL. Exact matching is
+ * done by the caller; the LIKE patterns here only narrow the scan.
+ */
+export interface OriginatingRunCandidateRow {
+  id: string;
+  status: string;
+  started_at: string | Date | null;
+  working_path: string | null;
+  /** Engine-written codebase name (owner/repo) from the run's codebase FK; null when unlinked. */
+  codebase_name: string | null;
+  /** Codebase repository_url (an authoritative owner/repo when set). */
+  codebase_url: string | null;
+  event_data: string | null;
+}
+
+export async function listOriginatingRunCandidates(input: {
+  owner: string;
+  repo: string;
+  number: number;
+  headRef?: string;
+  /**
+   * Basename of a run worktree (for example `task-web-worker-1794491823473-n2cbqh`), taken from a
+   * salvage branch name `salvage/opus-repair-<basename>-<pid>`. A salvage fallback PR is pushed from
+   * the run's worktree under that branch, so neither the branch-ends-the-path match nor the
+   * open-pr node output names it (WO-HARNESS-SIBLING-WO-PR-HOLD-AFTER-MERGE-01). Optional: absent
+   * keeps the query exactly as before.
+   */
+  salvageWorktree?: string;
+}): Promise<OriginatingRunCandidateRow[]> {
+  const db = getDatabase();
+  const rows: OriginatingRunCandidateRow[] = [];
+  const headRef = (input.headRef ?? '').trim();
+  const salvageWorktree = (input.salvageWorktree ?? '').trim();
+  if (salvageWorktree) {
+    const bySalvage = await db.query<OriginatingRunCandidateRow>(
+      `SELECT r.id AS id, r.status AS status, r.started_at AS started_at,
+              r.working_path AS working_path, c.name AS codebase_name,
+              c.repository_url AS codebase_url, NULL AS event_data
+       FROM remote_agent_workflow_runs r
+       LEFT JOIN remote_agent_codebases c ON c.id = r.codebase_id
+       WHERE r.workflow_name != 'pr-discovery'
+         AND replace(r.working_path, $2, '/') LIKE $1`,
+      [`%/${salvageWorktree}`, String.fromCharCode(92)]
+    );
+    rows.push(...bySalvage.rows);
+  }
+  if (headRef) {
+    const byBranch = await db.query<OriginatingRunCandidateRow>(
+      `SELECT r.id AS id, r.status AS status, r.started_at AS started_at,
+              r.working_path AS working_path, c.name AS codebase_name,
+              c.repository_url AS codebase_url, NULL AS event_data
+       FROM remote_agent_workflow_runs r
+       LEFT JOIN remote_agent_codebases c ON c.id = r.codebase_id
+       WHERE r.workflow_name != 'pr-discovery'
+         AND replace(r.working_path, $2, '/') LIKE $1`,
+      // a Windows worktree path uses backslashes: normalise them in SQL before matching
+      [`%/${headRef}`, String.fromCharCode(92)]
+    );
+    rows.push(...byBranch.rows);
+  }
+  const byUrl = await db.query<OriginatingRunCandidateRow>(
+    `SELECT r.id AS id, r.status AS status, r.started_at AS started_at,
+            r.working_path AS working_path, c.name AS codebase_name,
+            c.repository_url AS codebase_url, CAST(e.data AS TEXT) AS event_data
+     FROM remote_agent_workflow_events e
+     JOIN remote_agent_workflow_runs r ON r.id = e.workflow_run_id
+     LEFT JOIN remote_agent_codebases c ON c.id = r.codebase_id
+     WHERE e.event_type = 'node_completed'
+       AND e.step_name IN ('open-pr-if-needed', 'patch-pr-body')
+       AND r.workflow_name != 'pr-discovery'
+       AND CAST(e.data AS TEXT) LIKE $1`,
+    [`%${input.owner}/${input.repo}/pull/${input.number}%`]
+  );
+  rows.push(...byUrl.rows);
+  return rows;
 }
 
 interface OverseerEffectTimestampRow {
@@ -320,7 +492,7 @@ export async function listRunEventsForOverseer(runId: string): Promise<OverseerW
     `SELECT id, workflow_run_id, event_type, step_name, data, created_at
      FROM remote_agent_workflow_events
      WHERE workflow_run_id = $1
-     ORDER BY created_at ASC`,
+     ORDER BY created_at ASC, id ASC`,
     [runId]
   );
   return result.rows.map(normalizeEvent);
@@ -396,18 +568,126 @@ export interface OverseerVerdictRow {
   merge_attempts: number;
   merge_not_before: string | null;
   merge_last_transient_reason: string | null;
+  merge_hold_release_id?: string | null;
 }
+
+const HOLD_RELEASE_PREFIX = 'overseer:merge-hold-release:';
+
+export interface MergeHoldReleaseSubject {
+  owner: string;
+  repo: string;
+  prNumber: number;
+  headSha: string;
+}
+
+// GitHub exposes one-second timestamps in both the delivery and the timeline.
+// The common key dedupes those two sources; the end of that second is the
+// latest possible event time when comparing with a millisecond DB timestamp.
+export async function recordMergeHoldRelease(
+  input: MergeHoldReleaseSubject & { removedAt: string; source: 'webhook' | 'discovery' }
+): Promise<string | null> {
+  const observed = Date.parse(input.removedAt);
+  if (
+    !Number.isSafeInteger(input.prNumber) ||
+    input.prNumber < 1 ||
+    !/^[a-f0-9]{40}$/i.test(input.headSha) ||
+    !Number.isFinite(observed) ||
+    observed > Date.now()
+  )
+    return null;
+  let subjectKey: string;
+  try {
+    subjectKey = normalizeDispatchSubjectKey(`gh:${input.owner}/${input.repo}#${input.prNumber}`);
+  } catch {
+    return null;
+  }
+  const second = Math.floor(observed / 1000) * 1000;
+  const removedAt = new Date(second).toISOString();
+  const subject = HOLD_RELEASE_PREFIX + subjectKey.slice(3) + '@' + input.headSha.toLowerCase();
+  const message = await createAuthenticatedMessage(
+    { kind: 'system', sender: 'overseer' },
+    {
+      subject_key: subjectKey,
+      repeat_reason: 'merge_hold_removed',
+      correlation_id: subject,
+      idempotency_key: subject + ':' + removedAt,
+      task_type: 'agent_message',
+      recipient: PR_REVIEW_LOG_RECIPIENT,
+      not_before: new Date(second + 999).toISOString(),
+      body: JSON.stringify({ kind: 'merge_hold_release', ...input, removedAt }),
+    }
+  );
+  return message.id;
+}
+
+// Prefer the durable PR URL; older discovery rows carry the same identity in
+// their run ID. A verdict with neither identity uses its ordinary due path.
+function verdictPrKey(alias: 'v' | 'newer'): string {
+  return `CASE
+  WHEN LOWER(${alias}.pr_url) LIKE 'https://github.com/%/pull/%'
+    THEN REPLACE(SUBSTR(LOWER(${alias}.pr_url), 20), '/pull/', '#')
+  WHEN CAST(${alias}.run_id AS TEXT) LIKE 'pr-discovery:%'
+    THEN SUBSTR(LOWER(CAST(${alias}.run_id AS TEXT)), 14)
+  WHEN LOWER(${alias}.wo_id) LIKE 'gh:%#%'
+    THEN SUBSTR(LOWER(${alias}.wo_id), 4)
+  ELSE NULL END`;
+}
+const VERDICT_PR_KEY = verdictPrKey('v');
+// Do not let an older pending row wake the same exact head after a newer
+// verdict has recorded a final or ambiguous outcome.
+const LATEST_EXACT_HEAD_VERDICT = `NOT EXISTS (
+  SELECT 1 FROM overseer_verdicts newer
+  WHERE LOWER(newer.head_sha) = LOWER(v.head_sha)
+    AND (${verdictPrKey('newer')}) = (${VERDICT_PR_KEY})
+    AND (newer.created_at > v.created_at OR (newer.created_at = v.created_at AND newer.id > v.id))
+)`;
+const ELIGIBLE_HOLD_RELEASE = `d.status = 'queued'
+  AND d.sender_principal_id = 'system:overseer'
+  AND d.recipient = '${PR_REVIEW_LOG_RECIPIENT}'
+  AND d.task_type = 'agent_message'
+  AND d.subject_key = 'gh:' || (${VERDICT_PR_KEY})
+  AND d.correlation_id = '${HOLD_RELEASE_PREFIX}' || (${VERDICT_PR_KEY}) || '@' || LOWER(v.head_sha)
+  AND d.not_before >= v.updated_at
+  AND ${LATEST_EXACT_HEAD_VERDICT}`;
 
 export async function listUnactionedFlagMergeReadyVerdicts(): Promise<OverseerVerdictRow[]> {
   const now = new Date().toISOString();
   const result = await getDatabase().query<OverseerVerdictRow>(
-    `SELECT * FROM overseer_verdicts
-     WHERE proposed_action = 'flag_merge_ready' AND actioned_at IS NULL
-       AND (merge_not_before IS NULL OR merge_not_before <= $1)
+    `WITH pending AS (
+       SELECT v.*, (
+         SELECT d.id FROM agent_dispatch_messages d WHERE ${ELIGIBLE_HOLD_RELEASE}
+         ORDER BY d.not_before DESC, d.id DESC LIMIT 1
+       ) AS merge_hold_release_id
+       FROM overseer_verdicts v
+       WHERE v.proposed_action = 'flag_merge_ready' AND v.actioned_at IS NULL
+     )
+     SELECT * FROM pending
+     WHERE merge_not_before IS NULL OR merge_not_before <= $1 OR merge_hold_release_id IS NOT NULL
      ORDER BY created_at ASC`,
     [now]
   );
   return [...result.rows];
+}
+
+/** Only an already-deferred, pending verdict can spend a recovery timeline read. */
+export async function findMergeHoldRecoveryBoundary(
+  input: MergeHoldReleaseSubject
+): Promise<string | Date | null> {
+  const result = await getDatabase().query<{ updated_at: string | Date }>(
+    `SELECT v.updated_at FROM overseer_verdicts v
+     WHERE v.proposed_action = 'flag_merge_ready' AND v.actioned_at IS NULL
+       AND v.merge_not_before > $1 AND LOWER(v.head_sha) = $2
+       AND (${VERDICT_PR_KEY}) = $3
+       AND ${LATEST_EXACT_HEAD_VERDICT}
+       AND NOT EXISTS (SELECT 1 FROM agent_dispatch_messages d WHERE ${ELIGIBLE_HOLD_RELEASE})
+     ORDER BY v.updated_at DESC LIMIT 1`,
+    [
+      new Date().toISOString(),
+      input.headSha.toLowerCase(),
+      `${input.owner}/${input.repo}#${input.prNumber}`.toLowerCase(),
+    ]
+  );
+  return result.rows[0]?.updated_at ?? null;
 }
 
 export async function deferVerdictClaimForMergeExecution(
@@ -476,6 +756,18 @@ export async function countRecentOverseerVerdictMerges(since: string): Promise<n
   return Number(result.rows[0]?.merge_count ?? 0);
 }
 
+export async function getEarliestOverseerMergeSlotReservation(
+  since: string
+): Promise<string | null> {
+  const result = await getDatabase().query<{ reserved_at: string }>(
+    `SELECT reserved_at FROM overseer_merge_slot_reservations
+     WHERE reserved_at > $1 AND released_at IS NULL
+     ORDER BY reserved_at ASC LIMIT 1`,
+    [since]
+  );
+  return result.rows[0]?.reserved_at ?? null;
+}
+
 export async function reserveOverseerMergeSlot(
   verdictId: string,
   since: string,
@@ -525,9 +817,40 @@ export async function releaseOverseerMergeSlot(verdictId: string): Promise<void>
   );
 }
 
-export async function claimVerdictForMergeExecution(verdictId: string): Promise<boolean> {
+export async function claimVerdictForMergeExecution(
+  verdictId: string,
+  holdReleaseId?: string
+): Promise<boolean> {
   const now = new Date().toISOString();
-  const result = await getDatabase().query(
+  const db = getDatabase();
+  if (holdReleaseId) {
+    // Taking the existing verdict claim and adopting the hint must be atomic.
+    // A second worker cannot use a stale list result after the first defers.
+    return db.withTransaction(
+      async query => {
+        const claim = await query(
+          `UPDATE overseer_verdicts AS v
+         SET actioned_at = $2, mutation_sent = false, action_reason = 'processing', updated_at = $2
+         WHERE v.id = $1 AND v.actioned_at IS NULL AND v.proposed_action = 'flag_merge_ready'
+           AND EXISTS (SELECT 1 FROM agent_dispatch_messages d
+                       WHERE d.id = $3 AND ${ELIGIBLE_HOLD_RELEASE})`,
+          [verdictId, now, holdReleaseId]
+        );
+        if (claim.rowCount !== 1) return false;
+        const adopted = await query(
+          `UPDATE agent_dispatch_messages
+         SET status = 'done', completed_at = $2,
+             result_body = $3
+         WHERE id = $1 AND status = 'queued'`,
+          [holdReleaseId, now, JSON.stringify({ verdictId, disposition: 'merge_recheck_claimed' })]
+        );
+        if (adopted.rowCount !== 1) throw new Error('merge_hold_release_claim_lost');
+        return true;
+      },
+      { immediate: true }
+    );
+  }
+  const result = await db.query(
     `UPDATE overseer_verdicts
      SET actioned_at = $2, mutation_sent = false, action_reason = 'processing', updated_at = $2
      WHERE id = $1 AND actioned_at IS NULL`,
@@ -581,6 +904,31 @@ export async function recordVerdictMergeOutcome(input: {
   const row = result.rows[0];
   if (!row) throw new Error(`overseer_verdict_merge_outcome_missing_row:${input.verdictId}`);
   return row;
+}
+
+export interface MergedVerdictRow {
+  id: string;
+  run_id: string;
+  wo_id: string;
+  pr_url: string | null;
+  head_sha: string;
+  updated_at: string;
+}
+
+/**
+ * Verdict rows the merge-execution bridge merged since `sinceIso`
+ * (action_reason 'merge_executed'). updated_at is the time the merge outcome
+ * was recorded, which does not change afterwards. Read-only; used by the
+ * post-merge stray-push sweep.
+ */
+export async function listMergedVerdictsSince(sinceIso: string): Promise<MergedVerdictRow[]> {
+  const result = await getDatabase().query<MergedVerdictRow>(
+    `SELECT id, run_id, wo_id, pr_url, head_sha, updated_at FROM overseer_verdicts
+     WHERE action_reason = 'merge_executed' AND pr_url IS NOT NULL AND updated_at >= $1
+     ORDER BY updated_at ASC`,
+    [sinceIso]
+  );
+  return result.rows.map(row => ({ ...row, updated_at: new Date(row.updated_at).toISOString() }));
 }
 
 export interface OverseerVerdictClaim {
@@ -744,6 +1092,108 @@ export async function finalizeOverseerVerdict(input: {
   const row = readBack.rows[0];
   if (!row) throw new Error(`overseer_verdict_finalize_missing_row:${input.verdictId}`);
   return row;
+}
+
+/** Read the single verdict row for a run and head, if one exists. */
+export async function getVerdictByRunHead(input: { runId: string; headSha: string }): Promise<{
+  id: string;
+  verdict: string | null;
+  proposedAction: string | null;
+  actionedAt: string | null;
+} | null> {
+  const result = await getDatabase().query<{
+    id: string;
+    verdict: string | null;
+    proposed_action: string | null;
+    actioned_at: string | null;
+  }>(
+    `SELECT id, verdict, proposed_action, actioned_at
+     FROM overseer_verdicts
+     WHERE run_id = $1 AND head_sha = $2
+     LIMIT 1`,
+    [input.runId, input.headSha]
+  );
+  const row = result.rows[0];
+  if (!row) return null;
+  return {
+    id: row.id,
+    verdict: row.verdict,
+    proposedAction: row.proposed_action,
+    actionedAt: row.actioned_at,
+  };
+}
+
+/**
+ * Conditional predicate for an unactioned observe or healthy replay row.
+ * Does not write the flag_merge_ready receipt. Replay handoff must use
+ * promoteObserveOrHealthyVerdictWithReceipt so the verdict and the receipt
+ * commit together. Returns true only when this call changed the row.
+ * No UPDATE ... RETURNING: the SQLite adapter rejects it.
+ */
+const PROMOTE_OBSERVE_OR_HEALTHY_SQL = `UPDATE overseer_verdicts
+     SET proposed_action = 'flag_merge_ready', updated_at = $2
+     WHERE id = $1
+       AND verdict IN ('observe', 'healthy')
+       AND proposed_action IN ('none', 'verdict_write', 'comment_findings')
+       AND actioned_at IS NULL`;
+
+export async function promoteObserveOrHealthyVerdict(verdictId: string): Promise<boolean> {
+  const result = await getDatabase().query(PROMOTE_OBSERVE_OR_HEALTHY_SQL, [
+    verdictId,
+    new Date().toISOString(),
+  ]);
+  return result.rowCount === 1;
+}
+
+/**
+ * SQLite's withTransaction uses one connection and rejects a nested BEGIN.
+ * Overlapping handoffs in this process run one at a time. The database
+ * transaction is still the commit boundary: a failed receipt rolls the
+ * promotion back before any other connection can see it.
+ */
+let replayGreenReceiptTail: Promise<void> = Promise.resolve();
+
+function enqueueReplayGreenReceipt<T>(run: () => Promise<T>): Promise<T> {
+  const executed = replayGreenReceiptTail.then(run);
+  replayGreenReceiptTail = executed.then(
+    () => undefined,
+    () => undefined
+  );
+  return executed;
+}
+
+/**
+ * Promote an unactioned observe or healthy verdict and insert its
+ * flag_merge_ready receipt in one transaction. Returns true only when both
+ * writes committed. Returns false when the row was not promotable; no receipt
+ * is inserted. A failed insert rolls the promotion back, so the merge bridge
+ * cannot observe a flag_merge_ready verdict that has no receipt.
+ */
+export async function promoteObserveOrHealthyVerdictWithReceipt(input: {
+  verdictId: string;
+  runId: string;
+  woId: string;
+  class: string;
+  result: string;
+}): Promise<boolean> {
+  return enqueueReplayGreenReceipt(() =>
+    getDatabase().withTransaction(async query => {
+      const updated = await query(PROMOTE_OBSERVE_OR_HEALTHY_SQL, [
+        input.verdictId,
+        new Date().toISOString(),
+      ]);
+      if (updated.rowCount !== 1) return false;
+      const inserted = await query(
+        `INSERT INTO overseer_actions (id, run_id, wo_id, class, action, result)
+         VALUES ($1, $2, $3, $4, 'flag_merge_ready', $5)`,
+        [randomUUID(), input.runId, input.woId, input.class, input.result]
+      );
+      if (inserted.rowCount !== 1) {
+        throw new Error('overseer_replay_green_receipt_missing');
+      }
+      return true;
+    })
+  );
 }
 
 export async function getOverseerVerdictsForRun(runId: string): Promise<OverseerVerdictRow[]> {

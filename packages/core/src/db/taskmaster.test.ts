@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import { unlinkSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -45,6 +45,10 @@ import {
   countExternalExpectationsSince,
   expectationKeyExists,
   listDueExpectations,
+  listPendingFireActions,
+  transitionPendingFireAction,
+  getExpectationByRegistrationKey,
+  expectationRegistrationKey,
   markMet,
   markFailed,
   claimRedispatchAttempt,
@@ -394,6 +398,7 @@ describe('tm_expectations DAL', () => {
     });
   });
 
+  // Windows CI measured this case at 59656 ms against the prior 30000 ms budget.
   test('give-up transition and aggregate counts include every status', async () => {
     const id = await registerExpectation({
       dispatch_ref: 'dispatch-give-up',
@@ -410,7 +415,7 @@ describe('tm_expectations DAL', () => {
     expect(counts.met).toBe(0);
     expect(counts.failed).toBe(0);
     expect(counts.escalated).toBe(0);
-  });
+  }, 120_000);
 
   test('two concurrent claims on the same attempt: exactly one wins', async () => {
     const id = await registerExpectation({
@@ -769,17 +774,159 @@ function cleanupDb(path: string): void {
   }
 }
 
+type JournalObservationPhase = `${'before' | 'constructor' | 'after' | 'close' | 'cleanup'}-${
+  | 'start'
+  | 'end'
+  | 'throw'}`;
+let journalObservationSequence = 0;
+let currentJournalObservationId = 0;
+
+function journalObservationStart(): number {
+  try {
+    return performance.now();
+  } catch {
+    return Number.NaN;
+  }
+}
+
+function observeJournalPhase(phase: JournalObservationPhase, started: number, id: number): void {
+  try {
+    if (process.env.CI !== 'true' || !Number.isFinite(started)) return;
+    const elapsedMs = performance.now() - started;
+    if (!Number.isFinite(elapsedMs) || elapsedMs < 0) return;
+    console.log(
+      'WORKROOM_JOURNAL_HOOK_PHASE',
+      JSON.stringify({ phase, id, pid: process.pid, elapsedMs })
+    );
+  } catch {
+    // Diagnostic emission alone is best effort; operation failures remain unchanged.
+  }
+}
+
 beforeEach(() => {
-  currentDbPath = join(tmpdir(), `taskmaster-test-${Date.now()}-${Math.random()}.db`);
-  db = new SqliteAdapter(currentDbPath);
+  const observationId = ++journalObservationSequence;
+  currentJournalObservationId = observationId;
+  const hookStarted = journalObservationStart();
+  observeJournalPhase('before-start', hookStarted, observationId);
+  try {
+    currentDbPath = join(tmpdir(), `taskmaster-test-${Date.now()}-${Math.random()}.db`);
+    const constructorStarted = journalObservationStart();
+    observeJournalPhase('constructor-start', constructorStarted, observationId);
+    try {
+      db = new SqliteAdapter(currentDbPath);
+      observeJournalPhase('constructor-end', constructorStarted, observationId);
+    } catch (error) {
+      observeJournalPhase('constructor-throw', constructorStarted, observationId);
+      throw error;
+    }
+    observeJournalPhase('before-end', hookStarted, observationId);
+  } catch (error) {
+    observeJournalPhase('before-throw', hookStarted, observationId);
+    throw error;
+  }
 });
 
 afterEach(async () => {
-  await db.close();
-  cleanupDb(currentDbPath);
+  const observationId = currentJournalObservationId;
+  const hookStarted = journalObservationStart();
+  observeJournalPhase('after-start', hookStarted, observationId);
+  try {
+    const closeStarted = journalObservationStart();
+    observeJournalPhase('close-start', closeStarted, observationId);
+    try {
+      await db.close();
+      observeJournalPhase('close-end', closeStarted, observationId);
+    } catch (error) {
+      observeJournalPhase('close-throw', closeStarted, observationId);
+      throw error;
+    }
+    const cleanupStarted = journalObservationStart();
+    observeJournalPhase('cleanup-start', cleanupStarted, observationId);
+    try {
+      cleanupDb(currentDbPath);
+      observeJournalPhase('cleanup-end', cleanupStarted, observationId);
+    } catch (error) {
+      observeJournalPhase('cleanup-throw', cleanupStarted, observationId);
+      throw error;
+    }
+    observeJournalPhase('after-end', hookStarted, observationId);
+  } catch (error) {
+    observeJournalPhase('after-throw', hookStarted, observationId);
+    throw error;
+  }
 });
 
 describe('tm_journal DAL', () => {
+  test('fresh journal admits all seven verbs and still refuses unknown verbs', async () => {
+    for (const verb of [
+      'deliver_ruling',
+      'nudge',
+      'escalate_p0',
+      'digest',
+      'fire_cauldron',
+      'blocker_report',
+      'remediation_nudge',
+    ] as const) {
+      const row = await recordAction({
+        thread_ref: 'test:seven-verbs',
+        action_type: verb,
+        proposal_json: '{}',
+        outcome: 'deferred',
+      });
+      expect(row.action_type).toBe(verb);
+    }
+    await expect(
+      db.query(
+        "INSERT INTO tm_journal(id,thread_ref,action_type,proposal_json,outcome) VALUES ('invalid','test','unknown_verb','{}','deferred')"
+      )
+    ).rejects.toThrow();
+    expect(
+      (await db.query("SELECT id FROM tm_journal WHERE thread_ref='test:seven-verbs'")).rows
+    ).toHaveLength(7);
+  });
+
+  test('legacy six-verb journal upgrades without losing rows or sibling constraints', async () => {
+    const path = join(tmpdir(), `taskmaster-remediation-legacy-${Date.now()}-${Math.random()}.db`);
+    const seed = new Database(path);
+    seed.exec(`CREATE TABLE tm_journal (
+      id TEXT PRIMARY KEY, created_at TEXT NOT NULL, thread_ref TEXT NOT NULL,
+      action_type TEXT NOT NULL CHECK (action_type IN ('deliver_ruling','nudge','escalate_p0','digest','fire_cauldron','blocker_report')),
+      proposal_json TEXT NOT NULL, idempotency_key TEXT, before_hash TEXT,
+      proof_predicate TEXT, proof_deadline_at TEXT,
+      outcome TEXT NOT NULL CHECK (outcome IN ('pending','sent','parked','deferred','rejected','expired','failed')),
+      graded_at TEXT, grade TEXT CHECK (grade IS NULL OR grade IN ('useful','noise','harmful','unheard','delivered_to_issue'))
+    )`);
+    seed
+      .query(
+        "INSERT INTO tm_journal(id,created_at,thread_ref,action_type,proposal_json,outcome) VALUES ('old','2026-10-18T00:00:00Z','test','blocker_report','{}','sent')"
+      )
+      .run();
+    seed.close();
+    const upgraded = new SqliteAdapter(path);
+    try {
+      expect(
+        (
+          await upgraded.query<{ id: string; action_type: string }>(
+            'SELECT id, action_type FROM tm_journal'
+          )
+        ).rows
+      ).toEqual([{ id: 'old', action_type: 'blocker_report' }]);
+      await upgraded.query(
+        "INSERT INTO tm_journal(id,thread_ref,action_type,proposal_json,outcome) VALUES ('new','test','remediation_nudge','{}','deferred')"
+      );
+      await expect(
+        upgraded.query("UPDATE tm_journal SET outcome='invented' WHERE id='old'")
+      ).rejects.toThrow();
+      await expect(
+        upgraded.query("UPDATE tm_journal SET grade='invented' WHERE id='old'")
+      ).rejects.toThrow();
+      expect((await upgraded.query('SELECT id FROM tm_journal')).rows).toHaveLength(2);
+    } finally {
+      await upgraded.close();
+      unlinkSync(path);
+    }
+  });
+
   test('reset winning before notice enqueue rejects the obsolete paused epoch', async () => {
     await db.query(`INSERT INTO dispatch_principals
       (principal_id, display_name, delivery_mode, active)
@@ -1102,6 +1249,57 @@ describe('tm_journal DAL', () => {
     expect(Number(audits.rows[0]?.cnt)).toBe(2);
   });
 
+  // WO-HARNESS-TASKMASTER-ESCALATE-P0-FLOOD-01 Test 8a: the REAL resume expiry
+  // pass (EXPIRE_UNSENT_PROPOSALS) turns parked and pending escalate_p0 rows into
+  // 'expired', which the escalate_p0 dedupe window then ignores (loop Test 8b).
+  test('escalate_p0 dedupe resume expiry: real resetTaskmaster expires parked and pending escalate_p0', async () => {
+    await setPauseState({
+      pause_state: 'PAUSED',
+      pause_scope: 'effects',
+      pause_reason: 'test',
+      pause_actor: 'operator',
+    });
+    const parked = await recordAction({
+      thread_ref: 'gh:test/repo#8',
+      action_type: 'escalate_p0',
+      proposal_json: '{"reason":"paused"}',
+      idempotency_key: 'tm:escalate_p0:gh:test/repo#8:1',
+      outcome: 'parked',
+    });
+    const pending = await recordAction({
+      thread_ref: 'gh:test/repo#9',
+      action_type: 'escalate_p0',
+      proposal_json: '{}',
+      idempotency_key: 'tm:escalate_p0:gh:test/repo#9:1',
+      outcome: 'pending',
+    });
+    const fire = await recordAction({
+      thread_ref: 'gh:test/repo#10',
+      action_type: 'fire_cauldron',
+      proposal_json: '{}',
+      idempotency_key: 'tm:fire:gh:test/repo#10:1',
+      outcome: 'pending',
+    });
+    const sent = await recordAction({
+      thread_ref: 'gh:test/repo#11',
+      action_type: 'escalate_p0',
+      proposal_json: '{}',
+      idempotency_key: 'tm:escalate_p0:gh:test/repo#11:1',
+      outcome: 'sent',
+    });
+
+    const reset = await resetTaskmaster({ actor: 'operator', reason: 'resume' });
+
+    expect(reset.expiredProposals).toBe(2);
+    const outcomeOf = async (id: string): Promise<string | undefined> =>
+      (await db.query<{ outcome: string }>('SELECT outcome FROM tm_journal WHERE id = $1', [id]))
+        .rows[0]?.outcome;
+    expect(await outcomeOf(parked.id)).toBe('expired');
+    expect(await outcomeOf(pending.id)).toBe('expired');
+    expect(await outcomeOf(fire.id)).toBe('pending');
+    expect(await outcomeOf(sent.id)).toBe('sent');
+  });
+
   test('already-running reset preserves the epoch window and accumulated noise grades', async () => {
     const epochStart = new Date(Date.now() - 3_600_000).toISOString();
     const evidenceAt = new Date(Date.now() - 1_800_000).toISOString();
@@ -1384,6 +1582,117 @@ describe('tm_journal DAL', () => {
 });
 
 describe('tm_control DAL', () => {
+  test('pending fire enumeration keeps old custody beyond journal lookback', async () => {
+    const old = await recordAction({
+      thread_ref: 'old-fire',
+      action_type: 'fire_cauldron',
+      proposal_json: '{}',
+      outcome: 'pending',
+    });
+    await db.query('UPDATE tm_journal SET created_at = $1 WHERE id = $2', [
+      '2000-01-01T00:00:00Z',
+      old.id,
+    ]);
+    await recordAction({
+      thread_ref: 'sent-fire',
+      action_type: 'fire_cauldron',
+      proposal_json: '{}',
+      outcome: 'sent',
+    });
+    await recordAction({
+      thread_ref: 'nudge',
+      action_type: 'nudge',
+      proposal_json: '{}',
+      outcome: 'pending',
+    });
+    expect((await listPendingFireActions()).map(row => row.id)).toEqual([old.id]);
+  });
+
+  test('pending fire transition fences outcome and metadata against stale reconcilers', async () => {
+    const fire = await recordAction({
+      thread_ref: 'fire',
+      action_type: 'fire_cauldron',
+      proposal_json: '{"version":1}',
+      outcome: 'pending',
+    });
+    expect(
+      await transitionPendingFireAction(fire.id, fire.proposal_json, 'pending', '{"version":2}')
+    ).toBe(true);
+    expect(
+      await transitionPendingFireAction(fire.id, fire.proposal_json, 'sent', '{"stale":true}')
+    ).toBe(false);
+    expect(
+      await transitionPendingFireAction(fire.id, '{"version":2}', 'sent', '{"runId":"actual"}')
+    ).toBe(true);
+    expect(await transitionPendingFireAction(fire.id, '{"runId":"actual"}', 'expired', '{}')).toBe(
+      false
+    );
+    expect(
+      (await getActionsSince(new Date(0).toISOString())).find(row => row.id === fire.id)
+    ).toMatchObject({ outcome: 'sent', proposal_json: '{"runId":"actual"}' });
+    const nudge = await recordAction({
+      thread_ref: 'nudge',
+      action_type: 'nudge',
+      proposal_json: '{}',
+      outcome: 'pending',
+    });
+    expect(await transitionPendingFireAction(nudge.id, '{}', 'sent', '{}')).toBe(false);
+  });
+
+  test('expectation readback exposes a legacy mismatch without replacing it', async () => {
+    const first = {
+      action_ref: 'fire-action',
+      dispatch_ref: 'cascade',
+      recipient: 'operator',
+      evidence_json: '{"kind":"db_row_exists"}',
+      due_at: '2026-10-18T00:00:00Z',
+      on_absence: 'escalate' as const,
+      max_retries: 0,
+    };
+    const id = await registerExpectation(first);
+    const replacement = { ...first, evidence_json: '{"kind":"cascade_workflow_completed"}' };
+    expect(await registerExpectation(replacement)).toBe(id);
+    const stored = await getExpectationByRegistrationKey(
+      expectationRegistrationKey(first.action_ref, first.dispatch_ref)
+    );
+    expect(stored?.id).toBe(id);
+    expect(stored?.evidence_json).toBe(first.evidence_json);
+    expect(expectationSemanticMismatches(stored!, replacement)).toEqual(['evidence']);
+    expect(await getExpectationByRegistrationKey('missing')).toBeNull();
+  });
+
+  for (const reset of ['resume', 'reset'] as const) {
+    test(`${reset} preserves pending fire custody while expiring unsent proposals`, async () => {
+      const pendingFire = await recordAction({
+        thread_ref: 'fire',
+        action_type: 'fire_cauldron',
+        proposal_json: '{}',
+        outcome: 'pending',
+      });
+      await recordAction({
+        thread_ref: 'nudge',
+        action_type: 'nudge',
+        proposal_json: '{}',
+        outcome: 'pending',
+      });
+      await recordAction({
+        thread_ref: 'parked-fire',
+        action_type: 'fire_cauldron',
+        proposal_json: '{}',
+        outcome: 'parked',
+      });
+      const expired =
+        reset === 'resume'
+          ? await expireParkedActions()
+          : (await resetTaskmaster({ actor: 'test', reason: 'custody regression' }))
+              .expiredProposals;
+      expect(expired).toBe(2);
+      const rows = await getActionsSince(new Date(0).toISOString());
+      expect(rows.find(row => row.id === pendingFire.id)?.outcome).toBe('pending');
+      expect(rows.filter(row => row.outcome === 'expired')).toHaveLength(2);
+    });
+  }
+
   test('getPauseState returns the seeded RUNNING singleton', async () => {
     const control = await getPauseState();
     expect(control.pause_state).toBe('RUNNING');
@@ -2071,6 +2380,31 @@ describe('tm_suppression DAL (M-155 exception push)', () => {
 describe('expectation front door (bdc-xo#2007)', () => {
   const spec = JSON.stringify({ kind: 'pr_opened', repo: 'thinmansoftware/fuelglass' });
   const future = (): string => new Date(Date.now() + 86_400_000).toISOString();
+
+  test('normalizes PostgreSQL string counts before serializing the registry response', async () => {
+    const query = spyOn(db, 'query')
+      .mockResolvedValueOnce({ rows: [{ count: '42' }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 });
+    try {
+      const result = await listExpectations({ limit: 10 });
+      expect(result.total).toBe(42);
+      expect(JSON.parse(JSON.stringify(result))).toEqual({ rows: [], total: 42 });
+    } finally {
+      query.mockRestore();
+    }
+  });
+
+  test('normalizes PostgreSQL string counts in the external registration count', async () => {
+    const query = spyOn(db, 'query').mockResolvedValueOnce({
+      rows: [{ count: '7' }],
+      rowCount: 1,
+    });
+    try {
+      expect(await countExternalExpectationsSince(new Date(0).toISOString())).toBe(7);
+    } finally {
+      query.mockRestore();
+    }
+  });
 
   test('a caller-supplied key replaces the derived one and is idempotent', async () => {
     const first = await registerExpectationReportingCreation({

@@ -124,6 +124,19 @@ export interface WorkflowDeps {
     policy: RunAuthorityPolicy,
     userMessage: string
   ) => Promise<FrozenSpecSource>;
+  /**
+   * Checked when a run resumes on its stored authority (no freeze). Throws to
+   * refuse the resume before any node runs (bdc-xo#7161).
+   */
+  checkResumeAuthority?: (input: {
+    readonly woId: string;
+    readonly specHash: string;
+    readonly artifactsDir: string;
+  }) => Promise<void>;
   /** Internal execution guard installed by the run-lease wrapper. */
   isRunLeaseValid?: () => boolean;
+  /** Why the lease was lost, when it was (installed by the run-lease wrapper). */
+  getRunLeaseLoss?: () => import('./run-lease').RunLeaseLoss | null;
+  /** Lease timing overrides for tests (the lease wrapper reads them; production leaves this unset). */
+  runLeaseTiming?: { leaseDurationMs?: number; heartbeatIntervalMs?: number; now?: () => Date };
 }
