@@ -85,6 +85,7 @@ bun run validate
 
 - Evidence provided (test/log/trace/screenshot):
 - If any command is intentionally skipped, explain why:
+- Purpose checks: committed in `ops/purpose-checks.d/<id>.txt`, or a file containing `# none: <reason>`
 
 ## Security Impact (required)
 
