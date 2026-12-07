@@ -458,3 +458,43 @@ describe('worker heartbeat alarm under an App identity', () => {
     }
   });
 });
+
+describe('worker heartbeat alarm liveness line (bdc-xo #4025)', () => {
+  test('a healthy pass logs worker_heartbeat_alarm_pass at most once per hour', async () => {
+    const priorWorkers = process.env.DISPATCH_WORKER_ALARM_WORKERS;
+    const priorToken = process.env.GITHUB_TOKEN;
+    process.env.GITHUB_TOKEN = 'ghs_test';
+    process.env.DISPATCH_WORKER_ALARM_WORKERS = 'B';
+    // Later than every other test's clock, so earlier module state cannot hide the first line.
+    const startMs = Date.parse('2031-01-01T00:00:00.000Z');
+    const streamSymbol = Object.getOwnPropertySymbols(rootLogger).find(
+      symbol => symbol.description === 'pino.stream'
+    );
+    if (streamSymbol === undefined) throw new Error('pino.stream symbol missing on rootLogger');
+    const stream = (rootLogger as unknown as Record<symbol, { write: (line: string) => void }>)[
+      streamSymbol
+    ];
+    const lines: string[] = [];
+    const write = spyOn(stream, 'write').mockImplementation(line => {
+      lines.push(String(line));
+    });
+    try {
+      for (const offset of [0, 10 * MINUTE, 61 * MINUTE]) {
+        const nowMs = startMs + offset;
+        const deps = alarmDeps({ workers: { B: worker('B', nowMs - MINUTE) }, now: () => nowMs });
+        await runWorkerHeartbeatAlarm(deps);
+        expect(deps.postAlarmComment).not.toHaveBeenCalled();
+      }
+    } finally {
+      write.mockRestore();
+      if (priorWorkers === undefined) delete process.env.DISPATCH_WORKER_ALARM_WORKERS;
+      else process.env.DISPATCH_WORKER_ALARM_WORKERS = priorWorkers;
+      if (priorToken === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = priorToken;
+    }
+    const passes = lines.filter(line => line.includes('"msg":"worker_heartbeat_alarm_pass"'));
+    expect(passes).toHaveLength(2);
+    expect(passes[0]).toContain('"module":"dispatch/worker-heartbeat-alarm"');
+    expect(passes[0]).toContain('"workers":1');
+  });
+});
