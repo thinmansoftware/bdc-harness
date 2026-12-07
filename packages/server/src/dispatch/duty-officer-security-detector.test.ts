@@ -970,7 +970,12 @@ describe('security detector issue lookup paging', () => {
 
   // Serves /issues the way GitHub does: label and state filters, newest first,
   // per_page and page. A label listed in fullPages answers every page with 100 rows.
-  function githubFake(all: FakeIssue[], fullPages: string[] = []) {
+  // serve, when it returns rows, overrides the answer for one label and page.
+  function githubFake(
+    all: FakeIssue[],
+    fullPages: string[] = [],
+    serve?: (label: string, page: number) => FakeIssue[] | undefined
+  ) {
     const calls: Call[] = [];
     const fetchImpl = mock(async (url: string | URL | Request, init?: RequestInit) => {
       const href = String(url);
@@ -998,6 +1003,8 @@ describe('security detector issue lookup paging', () => {
       const state = query.get('state') ?? 'open';
       const perPage = Number(query.get('per_page') ?? '30');
       const page = Number(query.get('page') ?? '1');
+      const served = serve?.(label, page);
+      if (served) return Response.json(served);
       if (fullPages.includes(label)) {
         return Response.json(
           Array.from({ length: perPage }, (_, i) =>
@@ -1034,10 +1041,30 @@ describe('security detector issue lookup paging', () => {
         /\/repos\/owner\/write\/issues(\/\d+)?$/.test(new URL(call.href).pathname)
     );
 
+  // Decoded labels and state of every issue-list GET, one entry per distinct pair.
+  const listQueries = (calls: Call[]) =>
+    [
+      ...new Set(
+        calls
+          .filter(
+            call =>
+              call.method === 'GET' && new URL(call.href).pathname === '/repos/owner/write/issues'
+          )
+          .map(call => {
+            const params = new URL(call.href).searchParams;
+            return `labels=${params.get('labels')}&state=${params.get('state')}`;
+          })
+      ),
+    ].sort();
+
   test('open_alarm_older_than_100_issues_is_patched_not_duplicated', async () => {
     const fake = githubFake([alarm(10), ...newer(150, 11)]);
     const result = await runSecurityDetector(armedDeps(fake.fetchImpl));
     expect(result?.verdict).toBe('alarm');
+    expect(listQueries(fake.calls)).toEqual([
+      'labels=security-detector&state=open',
+      'labels=security-scan&state=all',
+    ]);
     const writes = issueWrites(fake.calls);
     expect(
       writes.filter(call => call.method === 'PATCH').map(call => new URL(call.href).pathname)
@@ -1051,11 +1078,16 @@ describe('security detector issue lookup paging', () => {
     const report = issue(10, {
       title: `Security Scan -- ${isoWeekUtc(now)}`,
       labels: ['security-scan'],
+      state: 'closed',
       body: 'weekly',
       updated_at: '2026-09-29T00:00:00.000Z',
     });
     const fake = githubFake([report, ...newer(150, 11)]);
     const result = await runSecurityDetector(armedDeps(fake.fetchImpl));
+    expect(listQueries(fake.calls)).toEqual([
+      'labels=security-detector&state=open',
+      'labels=security-scan&state=all',
+    ]);
     expect(result?.reasons.map(reason => reason.code)).not.toContain('report_missing');
   });
 
@@ -1107,5 +1139,22 @@ describe('security detector issue lookup paging', () => {
       '<!-- security-detector -->\nlast_run: 2026-09-30T12:00:00.000Z\nbuild_sha: abc1234\narmed_at: 2026-09-01\nverdict: observation_error\nreasons: none'
     );
     expect(result?.wrote).toEqual(['marker_patched']);
+  });
+
+  test('overlapping_detector_pages_are_observation_error_without_writes', async () => {
+    const decoys = Array.from({ length: 100 }, (_, i) =>
+      issue(1000 + i, { labels: ['security-detector'], body: 'no marker' })
+    );
+    // Page 2 repeats page 1 (the list shifted between reads) and page 3 is empty.
+    const fake = githubFake([], [], (label, page) => {
+      if (label !== 'security-detector') return undefined;
+      return page <= 2 ? decoys : [];
+    });
+    const result = await runSecurityDetector(armedDeps(fake.fetchImpl));
+    expect(result?.verdict).toBe('observation_error');
+    expect(result?.last_error).toBe('duty_officer_issue_list_overlap');
+    expect(issueWrites(fake.calls)).toEqual([]);
+    expect(fake.calls.filter(call => call.method !== 'GET')).toEqual([]);
+    expect(result?.wrote ?? []).not.toContain('issue_opened');
   });
 });

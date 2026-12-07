@@ -100,7 +100,9 @@ const ISSUE_PAGE_SIZE = 100;
 const ISSUE_PAGE_LIMIT = 10;
 
 // Reads every page of one label-scoped issue query. More than ISSUE_PAGE_LIMIT full
-// pages is an observation error rather than a silently partial list.
+// pages is an observation error rather than a silently partial list. A page that
+// repeats an issue number already read (the list shifted between page reads) is
+// also an observation error, so a shifted list can never hide the open alarm.
 async function listIssuesPaged(
   deps: SecurityDetectorDeps,
   repo: string,
@@ -108,6 +110,7 @@ async function listIssuesPaged(
   query: string
 ): Promise<Issue[]> {
   const all: Issue[] = [];
+  const seen = new Set<number>();
   for (let page = 1; page <= ISSUE_PAGE_LIMIT; page += 1) {
     const rows = await request<Issue[]>(
       deps,
@@ -115,6 +118,10 @@ async function listIssuesPaged(
       `/repos/${repo}/issues?${query}&per_page=${ISSUE_PAGE_SIZE}&page=${page}`,
       token
     );
+    for (const row of rows) {
+      if (seen.has(row.number)) throw new Error('duty_officer_issue_list_overlap');
+      seen.add(row.number);
+    }
     all.push(...rows);
     if (rows.length < ISSUE_PAGE_SIZE) return all;
   }
