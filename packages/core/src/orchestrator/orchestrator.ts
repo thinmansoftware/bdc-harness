@@ -50,9 +50,14 @@ import { toError } from '../utils/error';
 import { getCodebase } from '../db/codebases';
 import { currentWoRunAdmission, withWoRunAdmission } from '../db/wo-run-admissions';
 import { executeWorkflow } from '@archon/workflows/executor';
-import { parseDeclaredBaseBranch } from '@archon/workflows/reliability/run-authority';
+import {
+  parseDeclaredBaseBranch,
+  resolveRunBase,
+  type RunAuthorityDispatch,
+} from '@archon/workflows/reliability/run-authority';
 import {
   decodeGitHubContentsJson,
+  normalizeRepoSlug,
   parseRepairBaseStdout,
   PROJECT_MAP_API_PATH,
   repairBaseCommandArgs,
@@ -341,13 +346,15 @@ export async function dispatchBackgroundWorkflow(
   // Single base-lane authority (WO-HARNESS-BASE-LANE-AUTHORITY-01): resolve the WO's
   // declared "Base branch:" from the frozen spec BEFORE isolation is allocated so the
   // worker worktree is cut from origin/<declared> instead of the repo default.
-  const declaredBaseBranch = frozenSpecSource
+  // WO-HARNESS-RUN-BASE-AUTHORITY-02: for a canonical-stages spec the base is the run
+  // repo's own stage target_branch (resolveRunBase), resolved once the codebase is known.
+  let declaredBaseBranch = frozenSpecSource
     ? parseDeclaredBaseBranch(frozenSpecSource.specBytes)
     : undefined;
 
   // 1. Generate worker conversation ID
   const workerPlatformId = `web-worker-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
-  const authoritySource = frozenSpecSource
+  let authoritySource: RunAuthorityDispatch | undefined = frozenSpecSource
     ? { ...frozenSpecSource, dispatchId: workerPlatformId }
     : undefined;
 
@@ -370,6 +377,17 @@ export async function dispatchBackgroundWorkflow(
       throw new Error(
         `Cannot dispatch workflow "${workflow.name}": codebase ${ctx.codebaseId} not found`
       );
+    }
+    if (frozenSpecSource && authoritySource) {
+      const runRepo = normalizeRepoSlug(targetRepo ?? codebase.repository_url);
+      // Throws run_repo_unresolved / stage_repo_unmatched / declared_base_ambiguous,
+      // rejecting the dispatch before isolation.
+      declaredBaseBranch = resolveRunBase(frozenSpecSource.specBytes, runRepo);
+      authoritySource = {
+        ...authoritySource,
+        ...(runRepo ? { runRepo } : {}),
+        ...(declaredBaseBranch ? { base: declaredBaseBranch } : {}),
+      };
     }
     // Base-lane authority takes precedence over inherited parent hints. When the
     // frozen WO spec declares a Base branch, resolve+pin it here so the worktree is
@@ -517,6 +535,7 @@ export async function dispatchBackgroundWorkflow(
       spec: frozenSpecSource?.specBytes,
       isolationBranch,
       targetRepo,
+      authorityBase: authoritySource?.base,
       readers: {
         readRepairBase: readRepairBaseRefName,
         readProjectMap: readProjectMapBranchEntry,

@@ -75,7 +75,8 @@ import {
 import { resolveWorkOwner } from '@archon/overseer/owner-resolution';
 import { selectFailureEvent, type WatchRecovery } from '@archon/overseer/watch';
 import { discoverWorkflowsWithConfig } from '@archon/workflows/workflow-discovery';
-import { parseDeclaredBaseBranch } from '@archon/workflows/reliability/run-authority';
+import { resolveRunBase, stripRemoteUserinfo } from '@archon/workflows/reliability/run-authority';
+import { normalizeRepoSlug } from '@archon/workflows/reliability/run-branch-identity';
 import { hashWorkflowDefinition } from '@archon/workflows/reliability/runtime-revisions';
 import { DEFAULT_STALL_BUDGET_MS, resolveStallBudget } from '@archon/smart-cauldron/poll';
 import { extractNodeTimeoutsMs } from '@archon/smart-cauldron/node-timeouts';
@@ -360,8 +361,11 @@ async function readCandidate(record: WatchedRunRecord, eventId: string): Promise
   )
     return null;
 
-  const repo = normalizeRepo(authority.canonicalRemote);
-  if (!/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/.test(repo) || normalizeRepo(codebase.repository_url) !== repo)
+  const repo = normalizeRepoSlug(authority.canonicalRemote) ?? '';
+  if (
+    !/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/.test(repo) ||
+    normalizeRepoSlug(codebase.repository_url) !== repo
+  )
     return null;
   const [owner, project] = repo.split('/');
   if (!owner || !project) return null;
@@ -370,7 +374,14 @@ async function readCandidate(record: WatchedRunRecord, eventId: string): Promise
     readFile(join(authorityDir, 'work-order.md')),
     readFile(join(authorityDir, 'run-authority.json'), 'utf8'),
   ]);
-  const base = parseDeclaredBaseBranch(frozenSpec);
+  // WO-HARNESS-RUN-BASE-AUTHORITY-02: a spec that cannot resolve its run base drops
+  // this candidate only (evaluation and revalidation both read through here).
+  let base: string | undefined;
+  try {
+    base = resolveRunBase(frozenSpec, repo);
+  } catch {
+    return null;
+  }
   if (
     `sha256:${createHash('sha256').update(frozenSpec).digest('hex')}` !== authority.specHash ||
     canonicalStringify(JSON.parse(frozenManifest)) !== canonicalStringify(authority) ||
@@ -390,7 +401,7 @@ async function readCandidate(record: WatchedRunRecord, eventId: string): Promise
     head === authority.runScopeSha ||
     clean ||
     branch !== authority.headBranch ||
-    normalizeRepo(remote) !== repo
+    normalizeRepoSlug(remote) !== repo
   )
     return null;
   await git(run.working_path, 'merge-base', '--is-ancestor', authority.runScopeSha, head);
@@ -525,7 +536,8 @@ async function readResult(
     authority.specHash !== source.specHash ||
     authority.specRevision !== source.specRevision ||
     authority.specSource !== source.specSource ||
-    authority.canonicalRemote !== source.canonicalRemote ||
+    stripRemoteUserinfo(authority.canonicalRemote) !==
+      stripRemoteUserinfo(source.canonicalRemote) ||
     authority.baseBranch !== source.baseBranch ||
     authority.baseSha !== source.baseSha ||
     authority.workflowRevision !== source.workflowRevision ||

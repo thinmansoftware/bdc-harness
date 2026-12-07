@@ -22,13 +22,16 @@ import { BUNDLED_POLICIES } from './defaults/bundled-defaults';
 import { resolveEntryLane, DEFAULT_ENGINE_TO_LANE } from './router-dispatcher';
 import { isLaneFullyDark, listDarkEngines } from './engine-availability';
 import {
+  hasCanonicalStages,
   parseDeclaredBaseBranch,
   persistRunAuthority,
+  stripRemoteUserinfo,
   type RunAuthorityDispatch,
   type RunAuthorityInput,
 } from './reliability/run-authority';
 import {
   decodeGitHubContentsJson,
+  normalizeRepoSlug,
   parseRepairBaseStdout,
   parseRepairTarget,
   PROJECT_MAP_API_PATH,
@@ -619,11 +622,24 @@ async function targetRepoForBranchIdentity(
   }
 }
 
+/** True when the run's frozen authority spec declares a repair target (unreadable counts as repair). */
+async function frozenSpecIsRepair(artifactsDir: string): Promise<boolean> {
+  try {
+    return (
+      parseRepairTarget(await readFile(join(artifactsDir, 'authority', 'work-order.md'))) !==
+      undefined
+    );
+  } catch {
+    return true;
+  }
+}
+
 async function loadRunBranchIdentity(
   workflow: WorkflowDefinition,
   cwd: string,
   spec: Uint8Array | undefined,
-  allowRemoteLookup: boolean
+  allowRemoteLookup: boolean,
+  authorityBase?: string
 ): Promise<RunBranchIdentity> {
   if (!spec || spec.byteLength === 0) return {};
   const targetRepo = await targetRepoForBranchIdentity(workflow, cwd, spec, allowRemoteLookup);
@@ -632,6 +648,7 @@ async function loadRunBranchIdentity(
     spec,
     isolationBranch,
     targetRepo,
+    authorityBase,
     readers: {
       readRepairBase: readRepairBaseRefName,
       readProjectMap: readProjectMapBranchEntry,
@@ -1047,6 +1064,8 @@ export async function executeWorkflow(
   }
 
   let identitySpec: Uint8Array | undefined = authoritySource?.specBytes;
+  let identityAuthorityBase: string | undefined = authoritySource?.base;
+  let resumeAuthorityBase: string | undefined;
 
   if (!workflowRun) {
     // Create workflow run record. Remote lookup stays off here so a later
@@ -1057,7 +1076,8 @@ export async function executeWorkflow(
         workflow,
         cwd,
         authoritySource?.specBytes,
-        false
+        false,
+        authoritySource?.base
       );
       workflowRun = await deps.store.createWorkflowRun({
         workflow_name: workflow.name,
@@ -1311,10 +1331,30 @@ export async function executeWorkflow(
           throw new Error('scope_authority_missing: frozen dispatch source');
         }
         const frozen = await deps.freezeWorkOrderSource(workflow.run_authority, userMessage);
+        // WO-HARNESS-RUN-BASE-AUTHORITY-02: a canonical-stages spec needs the run base
+        // resolved at dispatch; without a dispatch source it is refused before node 1.
+        if (hasCanonicalStages(frozen.specBytes)) {
+          throw new Error('run_authority_missing: canonical-stages spec has no dispatch source');
+        }
         effectiveAuthoritySource = { ...frozen, dispatchId: conversationId };
       }
       if (effectiveAuthoritySource) {
         identitySpec = effectiveAuthoritySource.specBytes;
+        const canonicalStagesRun = hasCanonicalStages(effectiveAuthoritySource.specBytes);
+        if (canonicalStagesRun) {
+          const runRepo = effectiveAuthoritySource.runRepo;
+          if (!effectiveAuthoritySource.base || !runRepo) {
+            throw new Error('run_authority_missing: canonical-stages run has no dispatch base');
+          }
+          // Compare normalized identities only; a raw origin may carry userinfo.
+          const originRepo = normalizeRepoSlug(await getRemoteUrl(toRepoPath(cwd)));
+          if (originRepo !== runRepo) {
+            throw new Error(
+              `run_repo_mismatch: origin=${originRepo ?? 'unresolved'} run_repo=${runRepo}`
+            );
+          }
+        }
+        identityAuthorityBase = effectiveAuthoritySource.base;
         // Single base-lane authority (WO-HARNESS-BASE-LANE-AUTHORITY-01): the WO's
         // declared "Base branch:" overrides the auto-detected repo default so the
         // pinned authority triple (base_branch/base_sha/run_scope_sha) AND the
@@ -1322,7 +1362,11 @@ export async function executeWorkflow(
         // worktree was already allocated from origin/<declared> at dispatch, so the
         // remote-tracking ref exists locally; captureRunAuthorityInput validates it
         // when it resolves refs/remotes/origin/<baseBranch>.
-        const declaredBase = parseDeclaredBaseBranch(effectiveAuthoritySource.specBytes);
+        const declaredBase =
+          effectiveAuthoritySource.base ??
+          (canonicalStagesRun
+            ? undefined
+            : parseDeclaredBaseBranch(effectiveAuthoritySource.specBytes));
         if (declaredBase && declaredBase !== baseBranch) {
           getLog().info(
             { runId: workflowRunId, declaredBase, previousBaseBranch: baseBranch },
@@ -1339,7 +1383,16 @@ export async function executeWorkflow(
           effectiveAuthoritySource,
           workflowRunId
         );
-        await persistRunAuthority(deps.store, artifactsDir, authorityInput);
+        await persistRunAuthority(
+          deps.store,
+          artifactsDir,
+          canonicalStagesRun
+            ? {
+                ...authorityInput,
+                canonicalRemote: stripRemoteUserinfo(authorityInput.canonicalRemote),
+              }
+            : authorityInput
+        );
       } else {
         if (!existingAuthority) {
           throw new Error('scope_authority_missing: frozen dispatch source');
@@ -1371,6 +1424,7 @@ export async function executeWorkflow(
           );
           baseBranch = existingAuthority.baseBranch;
         }
+        resumeAuthorityBase = existingAuthority.baseBranch;
       }
     }
 
@@ -1378,8 +1432,25 @@ export async function executeWorkflow(
     // rows already exist; merge the keys onto that JSON. Executor-created rows
     // were stamped at insert when the spec was already frozen, and this merge
     // covers a spec that was only frozen above. Fetch misses stay misses.
-    const stampedIdentity = await loadRunBranchIdentity(workflow, cwd, identitySpec, true);
+    const stampedIdentity = await loadRunBranchIdentity(
+      workflow,
+      cwd,
+      identitySpec,
+      true,
+      identityAuthorityBase
+    );
     const stampedMetadata: Record<string, unknown> = { ...stampedIdentity };
+    // Resume with the stamp missing (WO-HARNESS-RUN-BASE-AUTHORITY-02): a non-repair
+    // run takes its recorded base from the persisted authority.
+    if (
+      resumeAuthorityBase &&
+      workflowRun &&
+      !workflowRun.metadata?.base_branch &&
+      stampedMetadata.base_branch === undefined &&
+      !(await frozenSpecIsRepair(artifactsDir))
+    ) {
+      stampedMetadata.base_branch = resumeAuthorityBase;
+    }
     if (workflowRun && Object.keys(stampedMetadata).length > 0) {
       const currentMetadata = workflowRun.metadata ?? {};
       const identityChanged = Object.entries(stampedMetadata).some(

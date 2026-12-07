@@ -1,4 +1,5 @@
 import { reduceRunOutcome } from './outcome-reducer';
+import { stripRemoteUserinfo } from './run-authority';
 import type { IWorkflowStore, WorkflowEventRecord } from '../store';
 import type {
   ExecutionState,
@@ -105,7 +106,9 @@ function pathsEqual(left: readonly string[], right: readonly string[]): boolean 
 }
 
 function normalizedRemote(remote: string): string {
-  return remote
+  // Compare sanitized identities: a stored authority may hold the origin with its
+  // https userinfo removed (WO-HARNESS-RUN-BASE-AUTHORITY-02).
+  return stripRemoteUserinfo(remote)
     .trim()
     .replace(/\/?\.git$/i, '')
     .replace(/\/$/, '')

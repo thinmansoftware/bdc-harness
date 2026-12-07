@@ -1,4 +1,4 @@
-import { parseDeclaredBaseBranch } from './run-authority';
+import { hasCanonicalStages, parseDeclaredBaseBranch } from './run-authority';
 
 /**
  * Branch identity recorded on a workflow run (WO-HARNESS-RUN-BRANCH-IDENTITY-01).
@@ -58,7 +58,7 @@ export function normalizeRepoSlug(value: string | undefined | null): string | un
   const trimmed = nonEmpty(value);
   if (!trimmed) return undefined;
   const full =
-    /^(?:https:\/\/github\.com\/|git@github\.com:)?([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(
+    /^(?:https:\/\/(?:[^/@\s]+@)?github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)?([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(
       trimmed
     );
   if (full?.[1]) return full[1].toLowerCase();
@@ -189,8 +189,19 @@ export async function resolveRunBranchIdentity(input: {
   isolationBranch: string | undefined;
   targetRepo: string | undefined;
   readers: BranchIdentityReaders;
+  /** Run base from the run authority; wins over the header for a non-repair spec. */
+  authorityBase?: string;
 }): Promise<RunBranchIdentity> {
   const repair = parseRepairTarget(input.spec);
+  const authorityBase = nonEmpty(input.authorityBase);
+  if (!repair && (authorityBase || hasCanonicalStages(input.spec))) {
+    // A canonical-stages spec with no authority leaves the base unset, never the header.
+    const head = resolveRecordedHeadBranch(input.spec, input.isolationBranch);
+    return {
+      ...(authorityBase ? { base_branch: authorityBase } : {}),
+      ...(head ? { head_branch: head } : {}),
+    };
+  }
   let liveRepairBase: string | undefined;
   let projectMapEntry: ProjectMapBranchEntry | undefined;
   const repo = nonEmpty(input.targetRepo);

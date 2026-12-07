@@ -2799,8 +2799,10 @@ nodes:
       pairs = sys.argv[6:6+count]
       run_root, run_base = str(pathlib.Path(pairs[0]).resolve()), pairs[1]
       # Match resolve-review-base's declared-header priority, without network access.
+      # A canonical-stages spec keeps the run base; its header applies only when run_base is empty.
+      header_spec = "" if re.search(r"^[ \t]*<!--[ \t]*canonical-stages[ \t]*-->[ \t]*$",spec,re.M) and run_base else spec
       for pattern in [r"^Base branch:\s*([A-Za-z0-9_./-]+)",r"\*\*Base branch:\*\*\s*`([A-Za-z0-9_./-]+)`",r"^base_branch:\s*([A-Za-z0-9_./-]+)"]:
-          match = re.search(pattern,spec,re.M)
+          match = re.search(pattern,header_spec,re.M)
           if match:
               run_base = match[1]
               break
@@ -4304,6 +4306,17 @@ nodes:
       fi
       if [ -z "$DECLARED" ]; then
         DECLARED=$(printf '%s\n' "$SPEC_TEXT" | grep -m1 -E '^base_branch:[[:space:]]*[A-Za-z0-9_./-]+' | sed -E 's/^base_branch:[[:space:]]*//')
+      fi
+      # WO-HARNESS-RUN-BASE-AUTHORITY-02: a canonical-stages spec reviews against the run
+      # base resolved at dispatch (BASE_BRANCH), never the spec header; fail closed.
+      if printf '%s\n' "$SPEC_TEXT" | grep -qE '^[[:space:]]*<!--[[:space:]]*canonical-stages[[:space:]]*-->[[:space:]]*$'; then
+        if [ -n "${BASE_BRANCH:-}" ] && git ls-remote --exit-code origin "refs/heads/${BASE_BRANCH}" >/dev/null 2>&1; then
+          echo "REVIEW_BASE=$BASE_BRANCH"
+          echo "REVIEW_BASE_SOURCE=run-authority"
+          exit 0
+        fi
+        echo "ERROR: review_base_unverified: run base '${BASE_BRANCH:-}' is not on origin" >&2
+        exit 1
       fi
       if [ -n "$DECLARED" ] && git ls-remote --exit-code origin "refs/heads/${DECLARED}" >/dev/null 2>&1; then
         echo "REVIEW_BASE=$DECLARED"

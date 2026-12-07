@@ -3,6 +3,7 @@ import { mkdir, readFile, writeFile } from 'fs/promises';
 import { join } from 'path';
 
 import type { IWorkflowStore } from '../store';
+import { normalizeRepoSlug } from './run-branch-identity';
 import type { RunAuthorityRecord } from './types';
 
 export interface FrozenSpecSource {
@@ -14,6 +15,15 @@ export interface FrozenSpecSource {
 
 export interface RunAuthorityDispatch extends FrozenSpecSource {
   readonly dispatchId: string;
+  /** owner/repo this run targets, resolved at dispatch (canonical-stages runs). */
+  readonly runRepo?: string;
+  /** Run base resolved at dispatch by resolveRunBase. */
+  readonly base?: string;
+}
+
+/** Remove http(s) URL userinfo (an embedded token) from a remote. ssh and scp forms are unchanged. */
+export function stripRemoteUserinfo(remote: string): string {
+  return remote.replace(/^(https?:\/\/)[^/@\s]+@/i, '$1');
 }
 
 /**
@@ -49,6 +59,73 @@ export function parseDeclaredBaseBranch(
   const yaml = /^base_branch:[ \t]*([A-Za-z0-9_./-]+)/m.exec(text);
   if (yaml) return yaml[1];
   return undefined;
+}
+
+const CANONICAL_STAGES_MARKER = /^[ \t]*<!--[ \t]*canonical-stages[ \t]*-->[ \t]*$/m;
+
+function specToText(spec: string | Uint8Array | undefined | null): string {
+  if (spec === undefined || spec === null) return '';
+  return typeof spec === 'string' ? spec : Buffer.from(spec).toString('utf8');
+}
+
+/** True when the spec carries a `<!-- canonical-stages -->` line (WO-HARNESS-RUN-BASE-AUTHORITY-02). */
+export function hasCanonicalStages(spec: string | Uint8Array | undefined | null): boolean {
+  return CANONICAL_STAGES_MARKER.test(specToText(spec));
+}
+
+interface CanonicalStage {
+  readonly repo: string;
+  readonly targetBranch: string;
+}
+
+function parseCanonicalStages(text: string): CanonicalStage[] {
+  const marker = CANONICAL_STAGES_MARKER.exec(text);
+  if (!marker) return [];
+  const rest = text.slice(marker.index + marker[0].length);
+  const fence = /```ya?ml[ \t]*\r?\n([\s\S]*?)\r?\n```/.exec(rest);
+  if (!fence) throw new Error('stage_plan_invalid: no stages block after canonical-stages marker');
+  let parsed: unknown;
+  try {
+    parsed = Bun.YAML.parse(fence[1]);
+  } catch {
+    throw new Error('stage_plan_invalid: stages block does not parse');
+  }
+  const stages = (parsed as { stages?: unknown } | null)?.stages;
+  if (!Array.isArray(stages) || stages.length === 0) {
+    throw new Error('stage_plan_invalid: empty stages');
+  }
+  return stages.map(stage => {
+    const record = (stage ?? {}) as { repo?: unknown; target_branch?: unknown };
+    if (typeof record.repo !== 'string' || typeof record.target_branch !== 'string') {
+      throw new Error('stage_plan_invalid: stage repo or target_branch missing');
+    }
+    return { repo: record.repo, targetBranch: record.target_branch.trim() };
+  });
+}
+
+/**
+ * The run base for one run (WO-HARNESS-RUN-BASE-AUTHORITY-02).
+ * With a canonical-stages block: the target_branch of the stage whose repo
+ * normalizes to runRepo. Without one: parseDeclaredBaseBranch, unchanged.
+ */
+export function resolveRunBase(
+  spec: string | Uint8Array | undefined | null,
+  runRepo: string | undefined | null
+): string | undefined {
+  const text = specToText(spec);
+  if (!hasCanonicalStages(text)) return parseDeclaredBaseBranch(spec);
+  const repo = normalizeRepoSlug(runRepo);
+  if (!repo?.includes('/')) throw new Error('run_repo_unresolved');
+  const branches = new Set(
+    parseCanonicalStages(text)
+      .filter(stage => normalizeRepoSlug(stage.repo) === repo)
+      .map(stage => stage.targetBranch)
+  );
+  if (branches.size === 0) throw new Error('stage_repo_unmatched');
+  if (branches.size > 1) throw new Error('declared_base_ambiguous');
+  const [base] = branches;
+  if (!base) throw new Error('stage_plan_invalid: empty target_branch');
+  return base;
 }
 
 export interface RunAuthorityInput extends Omit<RunAuthorityRecord, 'specHash'> {
