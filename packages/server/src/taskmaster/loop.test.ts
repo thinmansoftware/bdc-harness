@@ -7025,4 +7025,99 @@ describe('tick heartbeat is liveness, not success (bdc-xo#7195)', () => {
     );
     expect(ungradableLines).toHaveLength(1);
   });
+
+  // R1-F2: only the cascade evidence read may be ungradable. The same message
+  // from a later grading step is an ordinary failure.
+  test.each(['issue_evidence', 'grade_write'] as const)(
+    'missing_cascade_record thrown by a later grading step (%s) still counts as a failure',
+    async step => {
+      const world = makeWorld();
+      seedDigestSent(world);
+      pushSentFire(world, `fire-later-${step}`);
+      const state = createTaskmasterState(60_000);
+      const deps = makeDeps(world, {
+        getFireRunEvidence: async () => ({ status: 'completed', prOpened: false }),
+        ...(step === 'issue_evidence'
+          ? {
+              getGithubIssueEvidence: async () => {
+                throw new Error('missing_cascade_record');
+              },
+            }
+          : {}),
+      });
+      if (step === 'grade_write') {
+        const dal = deps.db as NonNullable<TaskmasterDeps['db']>;
+        deps.db = {
+          ...dal,
+          gradeAction: async () => {
+            throw new Error('missing_cascade_record');
+          },
+        } as NonNullable<TaskmasterDeps['db']>;
+      }
+
+      const capture = captureLogLines();
+      let result: Awaited<ReturnType<typeof tick>>;
+      try {
+        result = await tick(state, deps);
+      } finally {
+        capture.restore();
+      }
+
+      expect(result.ungradable).toBe(0);
+      expect(result.failed).toBeGreaterThanOrEqual(1);
+      expect(result.successful).toBe(false);
+      expect(state.ungradableLogged.size).toBe(0);
+      const forRow = capture.lines.filter(line => line.includes(`fire-later-${step}`));
+      expect(forRow.filter(line => line.includes('taskmaster.grade_failed'))).toHaveLength(1);
+    }
+  );
+
+  // R1-F3: the log-once memory is bounded by the 24-hour grading window.
+  test('an ungradable id is forgotten once its row leaves the 24-hour grading window', async () => {
+    const world = makeWorld();
+    seedDigestSent(world);
+    pushSentFire(world, 'fire-ages-out');
+    const state = createTaskmasterState(60_000);
+    let evidenceCalls = 0;
+    const deps = makeDeps(world, {
+      getFireRunEvidence: async () => {
+        evidenceCalls += 1;
+        throw new Error('missing_cascade_record');
+      },
+    });
+
+    await tick(state, deps);
+    expect(state.ungradableLogged.has('fire-ages-out')).toBe(true);
+    world.nowMs += 60_000;
+    await tick(state, deps);
+    expect(state.ungradableLogged.has('fire-ages-out')).toBe(true);
+    expect(evidenceCalls).toBe(2);
+
+    world.nowMs += 25 * 3_600_000;
+    await tick(state, deps);
+    expect(evidenceCalls).toBe(2);
+    expect(state.ungradableLogged.has('fire-ages-out')).toBe(false);
+  });
+
+  // R1-F5: the heartbeat reports when the tick completed, not when it started.
+  test('the heartbeat timestamps are sampled at completion from the injected clock', async () => {
+    const world = makeWorld();
+    seedDigestSent(world);
+    const state = createTaskmasterState(60_000);
+    const deps = makeDeps(world, {
+      now: () => {
+        world.nowMs += 1_000;
+        return new Date(world.nowMs);
+      },
+    });
+
+    const result = await tick(state, deps);
+
+    expect(result.successful).toBe(true);
+    const startedAtMs = state.deadman.startedAtMs ?? 0;
+    expect(startedAtMs).toBe(T0 + 1_000);
+    expect(state.deadman.lastTickAtMs).toBe(world.nowMs);
+    expect(state.deadman.lastTickAtMs ?? 0).toBeGreaterThan(startedAtMs);
+    expect(state.deadman.lastSuccessAtMs).toBe(world.nowMs);
+  });
 });
