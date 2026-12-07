@@ -28,6 +28,8 @@ Dry run (the default, changes nothing). It prints each row's thread_ref, created
 ssh hetzner-prod "docker exec archon-app-1 bun run /app/scripts/taskmaster/expire-stale-fire-custody.ts --ids <id1>,<id2>,<id3>"
 ```
 
+`--ids` takes ONE comma-separated list with no spaces. A space-separated list fails on the second id (`unknown argument: <id>`, exit 2) and writes nothing. To pass ids one at a time, repeat `--id <id>`. First live use, 2026-12-07 (bdc-xo 7161): the dry run with spaces failed this way, the comma form worked.
+
 Expire, after reading the dry run:
 
 ```bash
