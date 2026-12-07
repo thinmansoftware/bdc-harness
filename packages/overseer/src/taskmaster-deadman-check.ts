@@ -118,15 +118,20 @@ export async function pollTaskmasterDeadman(
   const nowIso = now().toISOString();
   // bdc-xo#7195: say which case this is. A server that reports
   // last_tick_failures records the heartbeat on every completed tick, so
-  // degraded there means no tick completed; an older server also reads as
-  // degraded when the loop ticks but every tick has a failure.
+  // degraded there means no tick completed recently. An absent field does not
+  // prove the server version, so that case stays qualified.
+  const failureDetail =
+    `(last completed tick failures=${status.last_tick_failures ?? 'unavailable'}, ` +
+    `last_successful_tick_at=${status.last_successful_tick_at ?? 'never'}). `;
   const caseNote =
     status.last_tick_failures === undefined
-      ? 'The status has no last_tick_failures field (server predates bdc-xo#7195), so this ' +
-        'may also be a loop that ticks but fails every tick. '
-      : 'No tick has completed: a tick that completes with failures still counts as alive ' +
-        `(last completed tick failures=${status.last_tick_failures ?? 'none'}, ` +
-        `last_successful_tick_at=${status.last_successful_tick_at ?? 'never'}). `;
+      ? 'The status has no last_tick_failures field (the server may predate bdc-xo#7195), ' +
+        'so this may also be a loop that ticks but fails every tick. '
+      : status.last_tick_at === null
+        ? 'No tick has completed since start; a tick that completes with failures still ' +
+          `counts as alive ${failureDetail}`
+        : `The last completed tick (${status.last_tick_at}) is stale; a tick that completes ` +
+          `with failures still counts as alive ${failureDetail}`;
   try {
     await createTask(
       { kind: 'system', sender: 'overseer' },

@@ -198,6 +198,7 @@ export interface TaskmasterState {
   /**
    * bdc-xo#7195: journal ids whose ungradable reason was already logged in this
    * process, so a permanently ungradable row is logged once, not every tick.
+   * Pruned when the row leaves the 24-hour grading window.
    */
   ungradableLogged: Set<string>;
 }
@@ -1732,6 +1733,12 @@ async function gradeSentActions(
 ): Promise<{ failures: number; ungradable: number }> {
   let failures = 0;
   let ungradable = 0;
+  // bdc-xo#7195 R1-F3: forget ids whose rows left the 24-hour grading window,
+  // so the log-once memory stays bounded by the window.
+  if (ungradableLogged.size > 0) {
+    const inWindow = new Set(actions.map(action => action.id));
+    for (const id of ungradableLogged) if (!inWindow.has(id)) ungradableLogged.delete(id);
+  }
   for (const action of actions) {
     if (action.outcome !== 'sent' || action.grade !== null || !action.idempotency_key) continue;
     try {
@@ -1748,7 +1755,26 @@ async function gradeSentActions(
         const woId = proposal.fireEvidence?.woId;
         const cascadeId = proposal.cascadeId;
         if (!woId || !cascadeId) continue;
-        const run = await getFireRunEvidence(woId, cascadeId, proposal.fireEvidence?.project);
+        let run: Awaited<ReturnType<typeof getFireRunEvidence>>;
+        try {
+          run = await getFireRunEvidence(woId, cascadeId, proposal.fireEvidence?.project);
+        } catch (error) {
+          // bdc-xo#7195: a sent fire whose cascade record does not exist cannot
+          // be graded by retrying. Only this read, and only this closed cause,
+          // is ungradable: count it (not as failed), leave the grade null (no new
+          // grade value, no row edit) and log it once per id per process. Any
+          // other error goes to the failure handler below.
+          if (!(error instanceof Error && error.message === 'missing_cascade_record')) throw error;
+          ungradable += 1;
+          if (!ungradableLogged.has(action.id)) {
+            ungradableLogged.add(action.id);
+            log.warn(
+              { journalId: action.id, reason: 'ungradable_missing_cascade_record' },
+              'taskmaster.grade_ungradable'
+            );
+          }
+          continue;
+        }
         const issue = await getIssueEvidence(action.thread_ref, action.created_at);
         const buildingAtMs = issue?.activeStatusAt ? Date.parse(issue.activeStatusAt) : NaN;
         const deadlineMs = action.proof_deadline_at ? Date.parse(action.proof_deadline_at) : NaN;
@@ -1919,24 +1945,6 @@ async function gradeSentActions(
         await dal.gradeAction(action.id, 'noise');
       }
     } catch (error) {
-      // bdc-xo#7195: a sent fire whose cascade record does not exist cannot be
-      // graded by retrying. Count it as ungradable (not failed), leave its grade
-      // null (no new grade value, no row edit) and log it once per process.
-      if (
-        action.action_type === 'fire_cauldron' &&
-        error instanceof Error &&
-        error.message === 'missing_cascade_record'
-      ) {
-        ungradable += 1;
-        if (!ungradableLogged.has(action.id)) {
-          ungradableLogged.add(action.id);
-          log.warn(
-            { journalId: action.id, reason: 'ungradable_missing_cascade_record' },
-            'taskmaster.grade_ungradable'
-          );
-        }
-        continue;
-      }
       failures += 1;
       log.warn({ err: error as Error, journalId: action.id }, 'taskmaster.grade_failed');
       if (error instanceof GithubRateLimitBackoffError) break;
@@ -3579,8 +3587,9 @@ async function runTick(state: TaskmasterState, deps: TaskmasterDeps): Promise<Ti
   // this line ran to completion, so it records the heartbeat even when an
   // effect or grade failed; failures are reported separately (result.failed,
   // surfaced as last_tick_failures on GET /api/taskmaster/status). A tick that
-  // throws never gets here and leaves the heartbeat stale.
-  recordTickHeartbeat(state.deadman, nowMs, result.successful);
+  // throws never gets here and leaves the heartbeat stale. The clock is sampled
+  // here (R1-F5), so the timestamps report completion, not the tick's start.
+  recordTickHeartbeat(state.deadman, now().getTime(), result.successful);
   return result;
 }
 
