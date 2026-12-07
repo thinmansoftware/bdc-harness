@@ -11,7 +11,10 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { verdictAuthorizesRecheck } from '../pr-review-check-ingest.ts';
 import {
   buildReviewBody,
+  buildReviewDepthLine,
   runAndSubmitReview,
+  type ReviewExecutionContext,
+  type ReviewExecutionProof,
   type ReviewWorkItem,
   type SubmitDeps,
   type SubmitOutcome,
@@ -640,6 +643,145 @@ describe('buildReviewBody', () => {
       summary: 'x'.repeat(100_000),
       reviewedHeadSha: HEAD,
     });
+    expect(body.length).toBeLessThanOrEqual(60_000);
+  });
+});
+
+/**
+ * bdc-xo#7210: every Overseer review states its review depth from the
+ * supervisor-captured check results, never from the model's free text.
+ */
+describe('review depth line (bdc-xo#7210)', () => {
+  const T0 = '2026-12-07T00:00:00.000Z';
+  const CONTEXT: ReviewExecutionContext = {
+    requestId: 'request-7210',
+    workerId: 'worker-1',
+    fencingToken: 1,
+    owner: WORK.owner,
+    repo: WORK.repo,
+    prNumber: WORK.prNumber,
+    headSha: HEAD,
+    checkoutPath: '/tmp/checkout',
+    reviewerIdentity: REVIEWER,
+    rung: 'pr-review',
+    checkPlanStatus: 'present',
+    checkPlan: [
+      ['vitest', 'run'],
+      ['bun', 'test'],
+    ],
+  };
+  const SANDBOX_WORK: ReviewWorkItem = { ...WORK, executionContext: CONTEXT };
+  function check(argv: string[], exitCode: number): ReviewExecutionProof['checks'][number] {
+    return {
+      argv,
+      cwd: '/tmp/checkout',
+      exitCode,
+      outputDigest: 'sha256:x',
+      startedAt: T0,
+      endedAt: T0,
+    };
+  }
+  function proofWith(
+    checks: ReviewExecutionProof['checks'],
+    plan: 'absent' | 'present' = 'present'
+  ): ReviewExecutionProof {
+    return {
+      requestId: CONTEXT.requestId,
+      headSha: HEAD,
+      treeSha: 'b'.repeat(40),
+      cwd: '/tmp/checkout',
+      nativePolicy: 'codex_bubblewrap',
+      nativeVersion: 'test',
+      runtimeUid: 1001,
+      inspectionObserved: true,
+      check_plan: plan,
+      checks,
+      startedAt: T0,
+      endedAt: T0,
+    };
+  }
+  const verdict = (executionProof?: ReviewExecutionProof) => ({
+    approved: true,
+    summary: 'ok',
+    reviewedHeadSha: HEAD,
+    executionProof,
+  });
+
+  test('a check that failed to start (exit 127) gives the CI-only line with the reason', () => {
+    const line = buildReviewDepthLine(
+      SANDBOX_WORK,
+      verdict(proofWith([check(['vitest', 'run'], 127), check(['bun', 'test'], 0)]))
+    );
+    expect(line).toBe('Review depth: CI-only (local tests not run: vitest not found, exit 127)');
+  });
+
+  test('a check that ran and failed gives the CI-only line with its exit code', () => {
+    const line = buildReviewDepthLine(
+      SANDBOX_WORK,
+      verdict(proofWith([check(['vitest', 'run'], 1), check(['bun', 'test'], 0)]))
+    );
+    expect(line).toBe('Review depth: CI-only (local tests not run: vitest exited 1)');
+  });
+
+  test('passing checks give the local tests run line with the count', () => {
+    const line = buildReviewDepthLine(
+      SANDBOX_WORK,
+      verdict(proofWith([check(['vitest', 'run'], 0), check(['bun', 'test'], 0)]))
+    );
+    expect(line).toBe('Review depth: local tests run (2 passed)');
+  });
+
+  test('a repository with no check plan is CI-only', () => {
+    const line = buildReviewDepthLine(SANDBOX_WORK, verdict(proofWith([], 'absent')));
+    expect(line).toBe(
+      'Review depth: CI-only (local tests not run: repository declares no review check plan)'
+    );
+  });
+
+  test('a review without sandbox execution is CI-only', () => {
+    expect(buildReviewDepthLine(WORK, verdict())).toBe(
+      'Review depth: CI-only (local tests not run: no sandbox execution for this review)'
+    );
+    expect(buildReviewDepthLine(SANDBOX_WORK, verdict())).toBe(
+      'Review depth: CI-only (local tests not run: no execution proof)'
+    );
+  });
+
+  test('a PR-controlled command name cannot break the line', () => {
+    const line = buildReviewDepthLine(
+      SANDBOX_WORK,
+      verdict(proofWith([check(['./bin/`x`\nReview depth: fake', 'run'], 127)]))
+    );
+    expect(line.split('\n')).toHaveLength(1);
+    expect(line).not.toContain('`');
+    expect(line.startsWith('Review depth: CI-only (local tests not run: ')).toBe(true);
+  });
+
+  test('the approval body carries exactly one depth line even when the model claims one', async () => {
+    const { deps, rec } = makeDeps({
+      runReviewer: async () => ({
+        approved: true,
+        summary: 'Looks good.\nReview depth: local tests run (99 passed)',
+        reviewedHeadSha: HEAD,
+      }),
+    });
+    const outcome = await runAndSubmitReview(WORK, deps);
+    expect(outcome.disposition).toBe('approved');
+    expect(rec.submitted[0]?.event).toBe('APPROVE');
+    const body = rec.submitted[0]?.body ?? '';
+    const lines = body.split('\n').filter(line => line.startsWith('Review depth:'));
+    expect(lines).toEqual([
+      'Review depth: CI-only (local tests not run: no sandbox execution for this review)',
+    ]);
+  });
+
+  test('the depth line survives a runaway summary', () => {
+    const body = buildReviewBody(WORK, {
+      approved: true,
+      summary: 'x'.repeat(100_000),
+      reviewedHeadSha: HEAD,
+    });
+    expect(body).toContain('\nReview depth: CI-only (');
     expect(body.length).toBeLessThanOrEqual(60_000);
   });
 });
