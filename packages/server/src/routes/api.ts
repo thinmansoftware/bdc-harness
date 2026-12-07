@@ -4432,6 +4432,7 @@ export function registerApiRoutes(
       const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
       const actions = await taskmasterDb.getActionsSince(dayAgo);
       const lastTickAtMs = runtime?.state.deadman.lastTickAtMs ?? null;
+      const lastSuccessAtMs = runtime?.state.deadman.lastSuccessAtMs ?? null;
       return c.json({
         pause_state: control.pause_state,
         pause_scope: control.pause_scope,
@@ -4443,6 +4444,11 @@ export function registerApiRoutes(
         last_tick_at: lastTickAtMs === null ? null : new Date(lastTickAtMs).toISOString(),
         headroom_state: runtime?.lastTickResult?.headroomState ?? null,
         effects_last_24h: actions.filter(a => a.outcome === 'sent').length,
+        // bdc-xo#7195: success is reported apart from liveness (last_tick_at).
+        last_tick_failures: runtime?.lastTickResult?.failed ?? null,
+        last_tick_ungradable: runtime?.lastTickResult?.ungradable ?? null,
+        last_successful_tick_at:
+          lastSuccessAtMs === null ? null : new Date(lastSuccessAtMs).toISOString(),
       });
     } catch (error) {
       getLog().error({ err: error }, 'taskmaster_status_failed');

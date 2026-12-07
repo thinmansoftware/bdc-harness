@@ -2900,7 +2900,10 @@ describe('failed effect reuse and successful-tick health', () => {
     expect(failed.failed).toBe(1);
     expect(world.journal.filter(row => row.action_type === 'digest')).toHaveLength(1);
     expect(world.journal[0]?.outcome).toBe('failed');
-    expect(state.deadman.lastTickAtMs).toBeNull();
+    // bdc-xo#7195: a completed tick with a failed effect is alive; the failure
+    // is reported through result.failed, not by withholding the heartbeat.
+    expect(state.deadman.lastTickAtMs).toBe(world.nowMs);
+    expect(state.deadman.lastSuccessAtMs).toBeNull();
 
     world.nowMs += 60_000;
     const recovered = await tick(state, deps);
@@ -3089,7 +3092,9 @@ describe('failed effect reuse and successful-tick health', () => {
         expect(world.adoptionMeta).toEqual(beforeMeta);
         expect(world.adoptionRows).toEqual(beforeRows);
         expect(result.successful).toBe(false);
-        expect(state.deadman.lastTickAtMs).toBeNull();
+        // bdc-xo#7195: the tick completed, so it is alive; it is not a success.
+        expect(state.deadman.lastTickAtMs).toBe(world.nowMs);
+        expect(state.deadman.lastSuccessAtMs).toBeNull();
       } else {
         expect(world.adoptionMeta.row_count).toBe(0);
         expect(world.adoptionRows).toEqual([]);
@@ -3114,7 +3119,9 @@ describe('failed effect reuse and successful-tick health', () => {
 
     expect(result.successful).toBe(false);
     expect(result.failed).toBe(1);
-    expect(state.deadman.lastTickAtMs).toBeNull();
+    // bdc-xo#7195: the tick completed, so it is alive; it is not a success.
+    expect(state.deadman.lastTickAtMs).toBe(world.nowMs);
+    expect(state.deadman.lastSuccessAtMs).toBeNull();
   });
 });
 
@@ -4274,7 +4281,9 @@ describe('defaultListThreads -- GitHub work-SOR read', () => {
     );
 
     expect(result.successful).toBe(false);
-    expect(state.deadman.lastTickAtMs).toBeNull();
+    // bdc-xo#7195: the tick completed, so it is alive; it is not a success.
+    expect(state.deadman.lastTickAtMs).toBe(world.nowMs);
+    expect(state.deadman.lastSuccessAtMs).toBeNull();
   });
 
   test('a non-OK evidence response makes the tick unsuccessful', async () => {
@@ -4313,7 +4322,9 @@ describe('defaultListThreads -- GitHub work-SOR read', () => {
     );
 
     expect(result.successful).toBe(false);
-    expect(state.deadman.lastTickAtMs).toBeNull();
+    // bdc-xo#7195: the tick completed, so it is alive; it is not a success.
+    expect(state.deadman.lastTickAtMs).toBe(world.nowMs);
+    expect(state.deadman.lastSuccessAtMs).toBeNull();
   });
 
   test('a thrown evidence fetch makes the production adapter fail closed', async () => {
@@ -4388,7 +4399,9 @@ describe('defaultListThreads -- GitHub work-SOR read', () => {
     );
 
     expect(result.successful).toBe(false);
-    expect(state.deadman.lastTickAtMs).toBeNull();
+    // bdc-xo#7195: the tick completed, so it is alive; it is not a success.
+    expect(state.deadman.lastTickAtMs).toBe(world.nowMs);
+    expect(state.deadman.lastSuccessAtMs).toBeNull();
     expect(urls).toHaveLength(2);
     expect(urls[0]).toContain('/issues/1453');
     expect(urls[1]).toContain('/issues/1453/comments');
@@ -4884,7 +4897,7 @@ describe('adoption projection', () => {
     expect(abandoned).toHaveLength(0);
   });
 
-  test('adoption: failed refresh suppresses tick heartbeat', async () => {
+  test('adoption: failed refresh suppresses the successful-tick marker', async () => {
     const world = makeWorld();
     seedDigestSent(world);
     let evidenceCalls = 0;
@@ -4904,7 +4917,9 @@ describe('adoption projection', () => {
     const state = createTaskmasterState(60_000);
     const result = await tick(state, deps);
     expect(result.successful).toBe(false);
-    expect(state.deadman.lastTickAtMs).toBeNull();
+    // bdc-xo#7195: the tick completed, so it is alive; it is not a success.
+    expect(state.deadman.lastTickAtMs).toBe(world.nowMs);
+    expect(state.deadman.lastSuccessAtMs).toBeNull();
     // grade/send phase still executed: digest was already seeded so no new send,
     // but tick completed (ran=true) rather than aborting mid-flow.
     expect(result.ran).toBe(true);
@@ -6869,5 +6884,240 @@ describe('escalate_p0 dedupe per (thread, reason) (WO-HARNESS-TASKMASTER-ESCALAT
     expect(sendHours).toEqual([0, 24]);
     expect(warnings.length).toBeGreaterThan(0);
     expect(new Set(warnings)).toEqual(new Set([SENT_WINDOW_ENV]));
+  });
+});
+
+// bdc-xo#7195: liveness (the heartbeat) and success (the failure count) are
+// separate signals. One bad journal row must never hide the heartbeat again.
+describe('tick heartbeat is liveness, not success (bdc-xo#7195)', () => {
+  function pushSentFire(world: FakeWorld, id: string): void {
+    world.journal.push({
+      id,
+      created_at: new Date(T0 - 60_000).toISOString(),
+      thread_ref: 'gh:thinmansoftware/bdc-xo#6786',
+      action_type: 'fire_cauldron',
+      proposal_json: JSON.stringify({
+        type: 'fire_cauldron',
+        cascadeId: `cascade-${id}`,
+        fireEvidence: { woId: 'WO-HARNESS-EXAMPLE-01', project: 'bdc-harness' },
+      }),
+      idempotency_key: `tm:fire:${id}`,
+      before_hash: null,
+      proof_predicate: 'cascade completes, opens a PR, or issue enters BUILDING',
+      proof_deadline_at: new Date(T0 + 3_600_000).toISOString(),
+      outcome: 'sent',
+      graded_at: null,
+      grade: null,
+    });
+  }
+
+  function captureLogLines(): { lines: string[]; restore: () => void } {
+    const streamSymbol = Object.getOwnPropertySymbols(rootLogger).find(
+      symbol => symbol.description === 'pino.stream'
+    );
+    if (streamSymbol === undefined) throw new Error('pino.stream symbol missing on rootLogger');
+    const stream = (rootLogger as unknown as Record<symbol, { write: (chunk: string) => boolean }>)[
+      streamSymbol
+    ];
+    const lines: string[] = [];
+    const originalWrite = stream.write;
+    stream.write = (chunk: string) => {
+      lines.push(String(chunk));
+      return true;
+    };
+    return {
+      lines,
+      restore: () => {
+        stream.write = originalWrite;
+      },
+    };
+  }
+
+  test('a tick with one failing grade still records the heartbeat and reports the failure count', async () => {
+    const world = makeWorld();
+    seedDigestSent(world);
+    pushSentFire(world, 'fire-io-error');
+    const state = createTaskmasterState(60_000);
+
+    const result = await tick(
+      state,
+      makeDeps(world, {
+        getFireRunEvidence: async () => {
+          throw new Error('cascade_record_io_error');
+        },
+      })
+    );
+
+    // The grade failure is still a failure: counted, and the tick is not successful.
+    expect(result.failed).toBe(1);
+    expect(result.successful).toBe(false);
+    expect(world.journal.find(row => row.id === 'fire-io-error')?.grade).toBeNull();
+    // But the tick ran to completion, so the loop is alive (and not a success).
+    expect(state.deadman.lastTickAtMs).toBe(world.nowMs);
+    expect(state.deadman.lastSuccessAtMs).toBeNull();
+  });
+
+  test('a tick that throws before completing leaves the heartbeat stale', async () => {
+    const world = makeWorld();
+    const state = createTaskmasterState(60_000);
+    const deps = makeDeps(world);
+    const dal = deps.db as NonNullable<TaskmasterDeps['db']>;
+    deps.db = {
+      ...dal,
+      getPauseState: async () => {
+        throw new Error('synthetic control read failure');
+      },
+    } as NonNullable<TaskmasterDeps['db']>;
+
+    let thrown: unknown = null;
+    try {
+      await tick(state, deps);
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect((thrown as Error | null)?.message).toBe('synthetic control read failure');
+    expect(state.deadman.startedAtMs).toBe(world.nowMs);
+    expect(state.deadman.lastTickAtMs).toBeNull();
+  });
+
+  test('a sent fire_cauldron row with no cascade record is ungradable, not a tick failure', async () => {
+    const world = makeWorld();
+    seedDigestSent(world);
+    pushSentFire(world, 'fire-no-cascade');
+    const state = createTaskmasterState(60_000);
+    let evidenceCalls = 0;
+    const deps = makeDeps(world, {
+      getFireRunEvidence: async () => {
+        evidenceCalls += 1;
+        throw new Error('missing_cascade_record');
+      },
+    });
+
+    const capture = captureLogLines();
+    let first: Awaited<ReturnType<typeof tick>>;
+    let second: Awaited<ReturnType<typeof tick>>;
+    try {
+      first = await tick(state, deps);
+      world.nowMs += 60_000;
+      second = await tick(state, deps);
+    } finally {
+      capture.restore();
+    }
+
+    for (const result of [first, second]) {
+      expect(result.failed).toBe(0);
+      expect(result.successful).toBe(true);
+      expect(result.ungradable).toBe(1);
+    }
+    expect(evidenceCalls).toBe(2);
+    expect(state.deadman.lastTickAtMs).toBe(world.nowMs);
+    expect(state.deadman.lastSuccessAtMs).toBe(world.nowMs);
+    // No new grade value and no hand-written row: the grade stays null.
+    const row = world.journal.find(r => r.id === 'fire-no-cascade');
+    expect(row?.grade).toBeNull();
+    expect(row?.outcome).toBe('sent');
+    // Logged once per journal id per process, never as grade_failed.
+    const forRow = capture.lines.filter(line => line.includes('fire-no-cascade'));
+    expect(forRow.filter(line => line.includes('taskmaster.grade_failed'))).toHaveLength(0);
+    const ungradableLines = forRow.filter(line =>
+      line.includes('ungradable_missing_cascade_record')
+    );
+    expect(ungradableLines).toHaveLength(1);
+  });
+
+  // R1-F2: only the cascade evidence read may be ungradable. The same message
+  // from a later grading step is an ordinary failure.
+  test.each(['issue_evidence', 'grade_write'] as const)(
+    'missing_cascade_record thrown by a later grading step (%s) still counts as a failure',
+    async step => {
+      const world = makeWorld();
+      seedDigestSent(world);
+      pushSentFire(world, `fire-later-${step}`);
+      const state = createTaskmasterState(60_000);
+      const deps = makeDeps(world, {
+        getFireRunEvidence: async () => ({ status: 'completed', prOpened: false }),
+        ...(step === 'issue_evidence'
+          ? {
+              getGithubIssueEvidence: async () => {
+                throw new Error('missing_cascade_record');
+              },
+            }
+          : {}),
+      });
+      if (step === 'grade_write') {
+        const dal = deps.db as NonNullable<TaskmasterDeps['db']>;
+        deps.db = {
+          ...dal,
+          gradeAction: async () => {
+            throw new Error('missing_cascade_record');
+          },
+        } as NonNullable<TaskmasterDeps['db']>;
+      }
+
+      const capture = captureLogLines();
+      let result: Awaited<ReturnType<typeof tick>>;
+      try {
+        result = await tick(state, deps);
+      } finally {
+        capture.restore();
+      }
+
+      expect(result.ungradable).toBe(0);
+      expect(result.failed).toBeGreaterThanOrEqual(1);
+      expect(result.successful).toBe(false);
+      expect(state.ungradableLogged.size).toBe(0);
+      const forRow = capture.lines.filter(line => line.includes(`fire-later-${step}`));
+      expect(forRow.filter(line => line.includes('taskmaster.grade_failed'))).toHaveLength(1);
+    }
+  );
+
+  // R1-F3: the log-once memory is bounded by the 24-hour grading window.
+  test('an ungradable id is forgotten once its row leaves the 24-hour grading window', async () => {
+    const world = makeWorld();
+    seedDigestSent(world);
+    pushSentFire(world, 'fire-ages-out');
+    const state = createTaskmasterState(60_000);
+    let evidenceCalls = 0;
+    const deps = makeDeps(world, {
+      getFireRunEvidence: async () => {
+        evidenceCalls += 1;
+        throw new Error('missing_cascade_record');
+      },
+    });
+
+    await tick(state, deps);
+    expect(state.ungradableLogged.has('fire-ages-out')).toBe(true);
+    world.nowMs += 60_000;
+    await tick(state, deps);
+    expect(state.ungradableLogged.has('fire-ages-out')).toBe(true);
+    expect(evidenceCalls).toBe(2);
+
+    world.nowMs += 25 * 3_600_000;
+    await tick(state, deps);
+    expect(evidenceCalls).toBe(2);
+    expect(state.ungradableLogged.has('fire-ages-out')).toBe(false);
+  });
+
+  // R1-F5: the heartbeat reports when the tick completed, not when it started.
+  test('the heartbeat timestamps are sampled at completion from the injected clock', async () => {
+    const world = makeWorld();
+    seedDigestSent(world);
+    const state = createTaskmasterState(60_000);
+    const deps = makeDeps(world, {
+      now: () => {
+        world.nowMs += 1_000;
+        return new Date(world.nowMs);
+      },
+    });
+
+    const result = await tick(state, deps);
+
+    expect(result.successful).toBe(true);
+    const startedAtMs = state.deadman.startedAtMs ?? 0;
+    expect(startedAtMs).toBe(T0 + 1_000);
+    expect(state.deadman.lastTickAtMs).toBe(world.nowMs);
+    expect(state.deadman.lastTickAtMs ?? 0).toBeGreaterThan(startedAtMs);
+    expect(state.deadman.lastSuccessAtMs).toBe(world.nowMs);
   });
 });
