@@ -460,13 +460,12 @@ describe('worker heartbeat alarm under an App identity', () => {
 });
 
 describe('worker heartbeat alarm liveness line (bdc-xo #4025)', () => {
-  test('a healthy pass logs worker_heartbeat_alarm_pass at most once per hour', async () => {
-    const priorWorkers = process.env.DISPATCH_WORKER_ALARM_WORKERS;
-    const priorToken = process.env.GITHUB_TOKEN;
-    process.env.GITHUB_TOKEN = 'ghs_test';
-    process.env.DISPATCH_WORKER_ALARM_WORKERS = 'B';
-    // Later than every other test's clock, so earlier module state cannot hide the first line.
-    const startMs = Date.parse('2031-01-01T00:00:00.000Z');
+  const priorWorkers = process.env.DISPATCH_WORKER_ALARM_WORKERS;
+  const priorToken = process.env.GITHUB_TOKEN;
+  function captureLog(impl?: (line: string) => void): {
+    lines: string[];
+    restore: () => void;
+  } {
     const streamSymbol = Object.getOwnPropertySymbols(rootLogger).find(
       symbol => symbol.description === 'pino.stream'
     );
@@ -477,24 +476,98 @@ describe('worker heartbeat alarm liveness line (bdc-xo #4025)', () => {
     const lines: string[] = [];
     const write = spyOn(stream, 'write').mockImplementation(line => {
       lines.push(String(line));
+      impl?.(String(line));
+    });
+    return { lines, restore: () => write.mockRestore() };
+  }
+  const passCount = (lines: string[]): number =>
+    lines.filter(line => line.includes('"msg":"worker_heartbeat_alarm_pass"')).length;
+  function pageOnlyDeps(nowMs: () => number): WorkerHeartbeatAlarmDeps {
+    return {
+      getWorker: mock(async () => worker('B', nowMs() - MINUTE)),
+      pageOperator: mock(async () => {
+        throw new Error('no page expected for a fresh worker');
+      }),
+      journal: {
+        recordAction: mock(async () => {
+          throw new Error('no journal row expected for a fresh worker');
+        }),
+        updateActionOutcome: mock(async () => undefined),
+      },
+      now: () => new Date(nowMs()),
+    };
+  }
+  function restoreEnv(): void {
+    if (priorWorkers === undefined) delete process.env.DISPATCH_WORKER_ALARM_WORKERS;
+    else process.env.DISPATCH_WORKER_ALARM_WORKERS = priorWorkers;
+    if (priorToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = priorToken;
+  }
+
+  test('a page-only pass logs worker_heartbeat_alarm_pass once per hour, on the hour boundary', async () => {
+    process.env.DISPATCH_WORKER_ALARM_WORKERS = 'B';
+    // Later than every other test's clock, so earlier module state cannot hide the first line.
+    const startMs = Date.parse('2031-01-01T00:00:00.000Z');
+    const log = captureLog();
+    const counts: number[] = [];
+    let first: string | undefined;
+    try {
+      for (const offset of [0, 59 * MINUTE, 60 * MINUTE]) {
+        const nowMs = startMs + offset;
+        await runWorkerHeartbeatAlarm(pageOnlyDeps(() => nowMs));
+        counts.push(passCount(log.lines));
+      }
+      first = log.lines.find(line => line.includes('"msg":"worker_heartbeat_alarm_pass"'));
+    } finally {
+      log.restore();
+      restoreEnv();
+    }
+    expect(counts).toEqual([1, 1, 2]);
+    expect(first).toContain('"module":"dispatch/worker-heartbeat-alarm"');
+    expect(first).toContain('"workers":1');
+  });
+
+  test('the liveness line is read after the page path, so an older overlapping pass does not log again', async () => {
+    process.env.DISPATCH_WORKER_ALARM_WORKERS = 'B';
+    const startMs = Date.parse('2032-01-01T00:00:00.000Z');
+    let clock = startMs;
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    const slow = pageOnlyDeps(() => clock);
+    slow.getWorker = mock(async () => {
+      await gate;
+      return worker('B', clock - MINUTE);
+    });
+    const log = captureLog();
+    try {
+      const older = runWorkerHeartbeatAlarm(slow);
+      clock = startMs + 5 * MINUTE;
+      await runWorkerHeartbeatAlarm(pageOnlyDeps(() => clock));
+      release?.();
+      await older;
+    } finally {
+      log.restore();
+      restoreEnv();
+    }
+    expect(passCount(log.lines)).toBe(1);
+  });
+
+  test('a throwing log stream does not stop the DOWN comment', async () => {
+    process.env.GITHUB_TOKEN = 'ghs_test';
+    process.env.DISPATCH_WORKER_ALARM_WORKERS = 'B';
+    const nowMs = Date.parse('2033-01-01T00:00:00.000Z');
+    const deps = alarmDeps({ workers: { B: worker('B', nowMs - 120 * MINUTE) }, now: () => nowMs });
+    const log = captureLog(line => {
+      if (line.includes('worker_heartbeat_alarm_pass')) throw new Error('log destination failed');
     });
     try {
-      for (const offset of [0, 10 * MINUTE, 61 * MINUTE]) {
-        const nowMs = startMs + offset;
-        const deps = alarmDeps({ workers: { B: worker('B', nowMs - MINUTE) }, now: () => nowMs });
-        await runWorkerHeartbeatAlarm(deps);
-        expect(deps.postAlarmComment).not.toHaveBeenCalled();
-      }
+      await runWorkerHeartbeatAlarm(deps);
     } finally {
-      write.mockRestore();
-      if (priorWorkers === undefined) delete process.env.DISPATCH_WORKER_ALARM_WORKERS;
-      else process.env.DISPATCH_WORKER_ALARM_WORKERS = priorWorkers;
-      if (priorToken === undefined) delete process.env.GITHUB_TOKEN;
-      else process.env.GITHUB_TOKEN = priorToken;
+      log.restore();
+      restoreEnv();
     }
-    const passes = lines.filter(line => line.includes('"msg":"worker_heartbeat_alarm_pass"'));
-    expect(passes).toHaveLength(2);
-    expect(passes[0]).toContain('"module":"dispatch/worker-heartbeat-alarm"');
-    expect(passes[0]).toContain('"workers":1');
+    expect(deps.postAlarmComment).toHaveBeenCalledTimes(1);
   });
 });
