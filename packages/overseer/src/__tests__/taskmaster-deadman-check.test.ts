@@ -228,3 +228,30 @@ describe('taskmaster dead-man scheduler -- production wiring (singleton timer + 
     expect(escalations.length).toBe(0);
   });
 });
+
+// bdc-xo#7195: the alarm body says which case it is.
+describe('dead-man alarm names the case (bdc-xo#7195)', () => {
+  test('a server with last_tick_failures: degraded means no tick completed', async () => {
+    const { deps, escalations } = makeDeps([
+      statusView({
+        tick_health: 'degraded',
+        last_tick_failures: 2,
+        last_successful_tick_at: null,
+      }),
+    ]);
+    await pollTaskmasterDeadman(createDeadmanCheckerState(), deps);
+    expect(escalations).toHaveLength(1);
+    expect(escalations[0]?.body).toContain('No tick has completed');
+    expect(escalations[0]?.body).toContain('failures=2');
+    expect(escalations[0]?.body).toContain('last_successful_tick_at=never');
+    expect(escalations[0]?.body).not.toContain('predates bdc-xo#7195');
+  });
+
+  test('an older server without the field: the alarm says it may be a failing loop', async () => {
+    const { deps, escalations } = makeDeps([statusView({ tick_health: 'degraded' })]);
+    await pollTaskmasterDeadman(createDeadmanCheckerState(), deps);
+    expect(escalations).toHaveLength(1);
+    expect(escalations[0]?.body).toContain('predates bdc-xo#7195');
+    expect(escalations[0]?.body).not.toContain('No tick has completed');
+  });
+});
