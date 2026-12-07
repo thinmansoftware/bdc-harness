@@ -647,6 +647,49 @@ describe('WO-HARNESS-MERGE-MANAGER-RECOVERY-01', () => {
     expect(runless.messages[0]!.data.body).toContain(PR_URL);
   });
 
+  test('Test 9: an exhausted not-found notice names the PR or says it was not found (bdc-xo#7211)', async () => {
+    const notFound = (): PullRequestEvidence => ({
+      exists: false,
+      state: 'none',
+      checks: { total: 0, passed: 0, failed: 0, pending: 0 },
+      mergeable: null,
+    });
+    // The verdict row carries the PR the judge read: the notice names it.
+    const known = bridgeHarness({
+      rows: [verdict('t9-known', { merge_attempts: 2, pr_url: PR_URL })],
+      evidence: notFound,
+      retryMaxAttempts: 3,
+    });
+    await runMergeExecutionBridgeOnce(known.options);
+    expect(known.outcomes.map(o => o.reason)).toEqual(['transient_exhausted:open_pr_not_found']);
+    expect(known.messages).toHaveLength(1);
+    const knownBody = known.messages[0]!.data.body;
+    expect(known.messages[0]!.data.priority).toBe('blocker');
+    expect(knownBody).toContain(`${PR_URL} (${OWNER}/${REPO}#${PR_NUMBER})`);
+    expect(knownBody).toContain(HEAD);
+    expect(knownBody).not.toContain('unknown');
+    expect(assessDispatchMessageBody('agent_message', knownBody).allowed).toBe(true);
+
+    // No PR anywhere: the notice says so in words, with the repo, verdict and head.
+    const lost = bridgeHarness({
+      rows: [verdict('t9-lost', { merge_attempts: 2, pr_url: null })],
+      evidence: notFound,
+      retryMaxAttempts: 3,
+    });
+    await runMergeExecutionBridgeOnce(lost.options);
+    expect(lost.messages).toHaveLength(1);
+    const lostBody = lost.messages[0]!.data.body;
+    expect(lostBody).toContain('pull request not found open; it may already be merged or closed');
+    expect(lostBody).toContain(`${OWNER}/${REPO}`);
+    expect(lostBody).toContain('t9-lost');
+    expect(lostBody).toContain(HEAD);
+    expect(lostBody).not.toContain('unknown');
+    expect(lost.messages[0]!.data.idempotency_key).toBe(
+      `overseer:merge-exhausted:verdict-t9-lost@${HEAD}`
+    );
+    expect(assessDispatchMessageBody('agent_message', lostBody).allowed).toBe(true);
+  });
+
   test('Test 3: Fail closed on guard and persistence failures', async () => {
     const retry = (id: string): OverseerVerdictRow =>
       verdict(id, {

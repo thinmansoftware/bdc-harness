@@ -694,7 +694,9 @@ export async function runInboxReader(
               ? 'R3'
               : result.rule_id.startsWith('nudge_taskmaster')
                 ? 'R4'
-                : 'R5';
+                : result.rule_id === 'info_merge_notice'
+                  ? 'R6'
+                  : 'R5';
         plan.push({
           id: message.id,
           recipient: message.recipient,

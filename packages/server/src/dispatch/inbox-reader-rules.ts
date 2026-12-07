@@ -49,9 +49,19 @@ export const INBOX_READER_RULES = Object.freeze([
   { id: 'info_ingest_receipt', class: 'INFO_DUPLICATE', number: 'R3' },
   { id: 'nudge_taskmaster_daily', class: 'NUDGE', number: 'R4' },
   { id: 'nudge_duty_officer_pass', class: 'NUDGE', number: 'R5' },
+  { id: 'info_merge_notice', class: 'INFO_DUPLICATE', number: 'R6' },
 ] as const satisfies readonly { id: string; class: InboxClass; number: string }[]);
 
+// bdc-xo#7211: the whole body of the Overseer's operator-mailbox merge notice
+// (mergeReceiptMailboxBody in packages/overseer/src/merge-manager.ts). The PR
+// receipt comment is the record, so this copy is a duplicate. Anchored on the
+// whole string (no m flag: $ is end of input), URL and subject must name the
+// same PR, both SHAs are full: any other overseer agent_message fails closed.
+const MERGE_NOTICE_BODY =
+  /^Merged: https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]*) \(\1\/\2#\3\) into [A-Za-z0-9._/-]+\.\nMerge commit: [0-9a-f]{40}\nHead: [0-9a-f]{40}\nPath: the merge (?:bridge|manager), after an exact-head Overseer approval with required checks green\.\nNo action is needed\.$/;
+
 const allowedPairs = new Set([
+  'overseer/agent_message',
   'overseer/run_report',
   'overseer-review-route/run_report',
   'taskmaster/agent_message',
@@ -227,6 +237,18 @@ export function classifyInboxMessage(
     ) {
       return result('INFO_DUPLICATE', 'info_ingest_receipt', 'webhook ingest bookkeeping');
     }
+  }
+  if (
+    message.sender === 'overseer' &&
+    message.task_type === 'agent_message' &&
+    message.priority === 'normal' &&
+    MERGE_NOTICE_BODY.test(message.body)
+  ) {
+    return result(
+      'INFO_DUPLICATE',
+      'info_merge_notice',
+      'merge notice; the PR receipt comment is the record'
+    );
   }
   if (
     message.sender === 'taskmaster' &&
