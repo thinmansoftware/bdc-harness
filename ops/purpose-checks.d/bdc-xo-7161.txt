@@ -1,0 +1,6 @@
+# bdc-xo 7161 (expire stale fire custody), seeded 2026-12-07 by bdc-xo 7175.
+# Format: name|path-in-container|fixed-string|min-count (bdc-xo scripts/harness/README-rebuild.md)
+expire_script|/app/scripts/taskmaster/expire-stale-fire-custody.ts|EXPIRE_CUSTODY mode=|1
+authorize_guard|/app/packages/core/src/db/taskmaster.ts|automatic_fire_journal_not_pending|1
+custody_refusal|/app/packages/server/src/taskmaster/loop.ts|CAULDRON_FOR_CODE_OFF_REASON|1
+expire_cas|/app/scripts/taskmaster/expire-stale-fire-custody.ts|transitionPendingFireAction|1

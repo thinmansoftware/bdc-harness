@@ -228,3 +228,56 @@ describe('taskmaster dead-man scheduler -- production wiring (singleton timer + 
     expect(escalations.length).toBe(0);
   });
 });
+
+// bdc-xo#7195: the alarm body says which case it is.
+describe('dead-man alarm names the case (bdc-xo#7195)', () => {
+  test('no completed tick (last_tick_at null): the alarm says no tick has completed', async () => {
+    const { deps, escalations } = makeDeps([
+      statusView({
+        tick_health: 'degraded',
+        last_tick_at: null,
+        last_tick_failures: null,
+        last_successful_tick_at: null,
+      }),
+    ]);
+    await pollTaskmasterDeadman(createDeadmanCheckerState(), deps);
+    expect(escalations).toHaveLength(1);
+    const body = escalations[0]?.body ?? '';
+    expect(body).toContain('No tick has completed');
+    expect(body).toContain('failures=unavailable');
+    expect(body).not.toContain('failures=none');
+    expect(body).not.toContain('is stale');
+    expect(body).not.toContain('predate bdc-xo#7195');
+  });
+
+  test('an older completed tick went stale: the alarm gives its time, not "no tick"', async () => {
+    const lastTickAt = new Date(T0 - 10 * 60_000).toISOString();
+    const { deps, escalations } = makeDeps([
+      statusView({
+        tick_health: 'degraded',
+        last_tick_at: lastTickAt,
+        last_tick_failures: 2,
+        last_successful_tick_at: null,
+      }),
+    ]);
+    await pollTaskmasterDeadman(createDeadmanCheckerState(), deps);
+    expect(escalations).toHaveLength(1);
+    const body = escalations[0]?.body ?? '';
+    expect(body).not.toContain('No tick has completed');
+    expect(body).toContain(`last completed tick (${lastTickAt}) is stale`);
+    expect(body).toContain('failures=2');
+    expect(body).toContain('last_successful_tick_at=never');
+    expect(body).not.toContain('predate bdc-xo#7195');
+  });
+
+  test('status without the field: the alarm stays qualified about the server version', async () => {
+    const { deps, escalations } = makeDeps([statusView({ tick_health: 'degraded' })]);
+    await pollTaskmasterDeadman(createDeadmanCheckerState(), deps);
+    expect(escalations).toHaveLength(1);
+    const body = escalations[0]?.body ?? '';
+    expect(body).toContain('may predate bdc-xo#7195');
+    expect(body).toContain('may also be a loop that ticks but fails every tick');
+    expect(body).not.toContain('No tick has completed');
+    expect(body).not.toContain('is stale');
+  });
+});

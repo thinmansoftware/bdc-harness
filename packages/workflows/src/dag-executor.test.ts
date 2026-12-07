@@ -3,10 +3,40 @@ import { mkdir, readFile, rm, stat, writeFile } from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import * as git from '@archon/git';
+import * as agentRegistry from './agents/registry';
 
 const isWindows = process.platform === 'win32';
 
 // --- Mock logger (MUST come before imports of modules under test) ---
+//
+// mock.module() is process-global and mock.restore() does not undo it.
+// Stop 6 runs this file in one bun test process with loader.test.ts. Loader
+// and discovery cache the first logger createLogger() returns, so a later
+// file's createLogger mock never receives warn() calls.
+//
+// createLogger() therefore returns one stable bridge. Method calls forward
+// to whichever test file currently owns the slot (this file by default;
+// loader.test.ts adopts the slot in its beforeEach). No production reset
+// hook is required.
+
+type WorkflowTestLogFn = (...args: unknown[]) => unknown;
+
+interface WorkflowTestLogger {
+  info: WorkflowTestLogFn;
+  warn: WorkflowTestLogFn;
+  error: WorkflowTestLogFn;
+  debug: WorkflowTestLogFn;
+  trace: WorkflowTestLogFn;
+  fatal: WorkflowTestLogFn;
+  child: WorkflowTestLogFn;
+}
+
+interface WorkflowTestLoggerSlot {
+  current: WorkflowTestLogger;
+  bridge: WorkflowTestLogger;
+}
+
+const WORKFLOW_TEST_LOGGER_SLOT = '__archonWorkflowTestLoggerSlot';
 
 const mockLogFn = mock(() => {});
 const mockLogger = {
@@ -18,8 +48,44 @@ const mockLogger = {
   fatal: mockLogFn,
   child: mock(() => mockLogger),
 };
+
+// Test loggers are bun mocks. The cast only selects the methods the bridge forwards.
+function asWorkflowTestLogger(logger: object): WorkflowTestLogger {
+  return logger as WorkflowTestLogger;
+}
+
+function installWorkflowTestLoggerSlot(initial: WorkflowTestLogger): WorkflowTestLoggerSlot {
+  const slot: WorkflowTestLoggerSlot = {
+    current: initial,
+    bridge: undefined as unknown as WorkflowTestLogger,
+  };
+  const forward = (method: keyof WorkflowTestLogger): WorkflowTestLogFn => {
+    return (...args: unknown[]): unknown => {
+      const fn = slot.current[method];
+      return fn(...args);
+    };
+  };
+  slot.bridge = {
+    info: forward('info'),
+    warn: forward('warn'),
+    error: forward('error'),
+    debug: forward('debug'),
+    trace: forward('trace'),
+    fatal: forward('fatal'),
+    child: (...args: unknown[]): unknown => {
+      slot.current.child(...args);
+      return slot.bridge;
+    },
+  };
+  (globalThis as unknown as Record<string, WorkflowTestLoggerSlot>)[WORKFLOW_TEST_LOGGER_SLOT] =
+    slot;
+  return slot;
+}
+
+const workflowTestLoggerSlot = installWorkflowTestLoggerSlot(asWorkflowTestLogger(mockLogger));
+
 mock.module('@archon/paths', () => ({
-  createLogger: mock(() => mockLogger),
+  createLogger: mock(() => workflowTestLoggerSlot.bridge),
   getCommandFolderSearchPaths: (folder?: string) => {
     const paths = ['.archon/commands'];
     if (folder) paths.unshift(folder);
@@ -40,7 +106,13 @@ mock.module('@archon/persona-context-loader', () => ({
 }));
 
 // --- Bootstrap provider registry (after path mocks, before dag-executor import) ---
-import { registerBuiltinProviders, clearRegistry } from '@archon/providers';
+import {
+  registerBuiltinProviders,
+  registerProviderAlias,
+  clearRegistry,
+  getRegistration,
+  registerProvider,
+} from '@archon/providers';
 clearRegistry();
 registerBuiltinProviders();
 
@@ -50,12 +122,17 @@ import {
   checkTriggerRule,
   substituteNodeOutputRefs,
   executeDagWorkflow,
+  prepareDagBindings,
+  describePreparedDagBindings,
+  type DagBindingWorkflow,
+  type PreparedDagBindings,
   clearAgentRegistryCache,
   clearPendingGateResults,
   recordGateResult,
   resolveBunRuntimeExecutable,
 } from './dag-executor';
 import { loadMcpConfig } from '@archon/providers/claude/provider';
+import { resolveLoopIterationIdleTimeoutMs } from './utils/idle-timeout';
 import type { DagNode, BashNode, ScriptNode, NodeOutput, WorkflowRun } from './schemas';
 import { discoverWorkflows } from './workflow-discovery';
 import { parseWorkflow } from './loader';
@@ -63,6 +140,7 @@ import type { WorkflowDeps, IWorkflowPlatform, WorkflowConfig } from './deps';
 import type { IWorkflowStore } from './store';
 import { getWorkflowEventEmitter } from './event-emitter';
 import type { GateResult } from './gate-result';
+import { isCodexOnlyV2ProviderId } from './reliability/dispatch-binding';
 
 // --- Mock helpers ---
 
@@ -276,6 +354,10 @@ function mockBashExecWithScriptCapture(
 // bash-capture mock silently feeds canned output to unrelated tests and fails
 // bun-spawning script nodes). mock.restore() only restores spies, not
 // mock.module registrations.
+beforeEach(() => {
+  workflowTestLoggerSlot.current = asWorkflowTestLogger(mockLogger);
+});
+
 afterEach(() => {
   mock.restore();
 });
@@ -1084,6 +1166,501 @@ describe('executeDagWorkflow -- mechanical evidence node', () => {
       expect((store.completeWorkflowRun as ReturnType<typeof mock>).mock.calls.length).toBe(0);
     } finally {
       await rm(testDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('executeDagWorkflow -- loop idle ceiling override', () => {
+  let testDir: string;
+
+  beforeEach(async () => {
+    testDir = join(
+      tmpdir(),
+      `dag-idle-ceiling-test-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    );
+    await mkdir(testDir, { recursive: true });
+    mockSendQueryDag.mockClear();
+    mockGetAgentProviderDag.mockClear();
+  });
+
+  afterEach(async () => {
+    mockGetAgentProviderDag.mockImplementation(() => ({
+      sendQuery: mockSendQueryDag,
+      getType: () => 'claude',
+      getCapabilities: mockClaudeCapabilities,
+    }));
+    try {
+      await rm(testDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup errors
+    }
+  });
+
+  // Event-type note (Rule 17 -- codebase is ground truth, not spec prose): the
+  // engine's loop idle-timeout branch records a `node_failed` event via
+  // persistLoopNodeFailed. It does NOT emit a `loop_iteration_failed` event for
+  // the idle case (that type is reserved for the wall-timeout and thrown-error
+  // paths). Tests 2 and 3 therefore assert the real `node_failed` event carrying
+  // the idle-ceiling error text. The governing stop condition is the error text
+  // (the '(Nms)' idle marker), which is identical regardless of event label.
+
+  it('idleCeilingProof long silent turn completes under the node idle ceiling', async () => {
+    const prevWall = process.env.ARCHON_LOOP_ITERATION_WALL_MS;
+    const prevIdle = process.env.ARCHON_LOOP_ITERATION_IDLE_MS;
+    // Node idle_timeout override is 400ms; wall is generous (2000ms). The model
+    // turn is silent for 150ms (longer than a 50ms old-limit analog) before it
+    // yields the completion signal -- the 400ms override must let it finish. Env
+    // idle is left unset to prove the node override (not env) is what governs.
+    process.env.ARCHON_LOOP_ITERATION_WALL_MS = '2000';
+    delete process.env.ARCHON_LOOP_ITERATION_IDLE_MS;
+    try {
+      mockSendQueryDag.mockImplementation(async function* () {
+        await new Promise<void>(resolve => setTimeout(resolve, 150));
+        yield { type: 'assistant', content: 'looks good PLAN_REVIEW_APPROVED' };
+        yield { type: 'result', sessionId: 'idle-override-complete-session' };
+      });
+
+      const store = createMockStore();
+      const mockDeps = createMockDeps(store);
+      const platform = createMockPlatform();
+      const workflowRun = makeWorkflowRun('idle-ceiling-override-complete-run');
+      const artifactsDir = join(testDir, 'artifacts-idle-complete');
+      const logDir = join(testDir, 'logs-idle-complete');
+
+      await executeDagWorkflow(
+        mockDeps,
+        platform,
+        'conv-dag',
+        testDir,
+        {
+          name: 'idle-ceiling-override-complete',
+          nodes: [
+            {
+              id: 'plan-review',
+              idle_timeout: 400,
+              loop: {
+                prompt: 'review the plan',
+                until: 'PLAN_REVIEW_APPROVED',
+                max_iterations: 1,
+              },
+            },
+          ],
+        },
+        workflowRun,
+        'claude',
+        undefined,
+        artifactsDir,
+        logDir,
+        'main',
+        'docs/',
+        minimalConfig
+      );
+
+      const events = (store.createWorkflowEvent as ReturnType<typeof mock>).mock.calls.map(
+        call =>
+          call[0] as { event_type: string; step_name?: string; data?: Record<string, unknown> }
+      );
+      // No idle-timeout failure was recorded anywhere.
+      expect(events.some(e => String(e.data?.error ?? '').includes('exceeded idle timeout'))).toBe(
+        false
+      );
+      // The loop completed on its single iteration.
+      const completed = events.filter(
+        e => e.event_type === 'loop_iteration_completed' && e.step_name === 'plan-review'
+      );
+      expect(completed).toHaveLength(1);
+      expect(completed[0]?.data?.iteration).toBe(1);
+      expect(
+        events.some(e => e.event_type === 'node_completed' && e.step_name === 'plan-review')
+      ).toBe(true);
+      expect(mockSendQueryDag).toHaveBeenCalledTimes(1);
+    } finally {
+      if (prevWall === undefined) delete process.env.ARCHON_LOOP_ITERATION_WALL_MS;
+      else process.env.ARCHON_LOOP_ITERATION_WALL_MS = prevWall;
+      if (prevIdle === undefined) delete process.env.ARCHON_LOOP_ITERATION_IDLE_MS;
+      else process.env.ARCHON_LOOP_ITERATION_IDLE_MS = prevIdle;
+    }
+  });
+
+  it('idleCeilingProof truly silent iteration still fails at the node idle ceiling', async () => {
+    const prevWall = process.env.ARCHON_LOOP_ITERATION_WALL_MS;
+    const prevIdle = process.env.ARCHON_LOOP_ITERATION_IDLE_MS;
+    // Node idle_timeout override is 400ms; wall is 2000ms. The model never
+    // yields, so idle must fire at the 400ms ceiling -- well before the wall.
+    process.env.ARCHON_LOOP_ITERATION_WALL_MS = '2000';
+    delete process.env.ARCHON_LOOP_ITERATION_IDLE_MS;
+    try {
+      mockSendQueryDag.mockImplementation(async function* () {
+        // Never yields; also never observes abort -- a genuinely silent stream.
+        await new Promise<void>(() => {});
+        yield { type: 'assistant', content: 'never' };
+      });
+
+      const store = createMockStore();
+      const mockDeps = createMockDeps(store);
+      const platform = createMockPlatform();
+      const workflowRun = makeWorkflowRun('idle-ceiling-override-silent-run');
+      const artifactsDir = join(testDir, 'artifacts-idle-silent');
+      const logDir = join(testDir, 'logs-idle-silent');
+
+      const startedAt = Date.now();
+      await executeDagWorkflow(
+        mockDeps,
+        platform,
+        'conv-dag',
+        testDir,
+        {
+          name: 'idle-ceiling-override-silent',
+          nodes: [
+            {
+              id: 'plan-review',
+              idle_timeout: 400,
+              loop: {
+                prompt: 'review the plan',
+                until: 'PLAN_REVIEW_APPROVED',
+                max_iterations: 1,
+              },
+            },
+          ],
+        },
+        workflowRun,
+        'claude',
+        undefined,
+        artifactsDir,
+        logDir,
+        'main',
+        'docs/',
+        minimalConfig
+      );
+      const elapsedMs = Date.now() - startedAt;
+
+      const events = (store.createWorkflowEvent as ReturnType<typeof mock>).mock.calls.map(
+        call =>
+          call[0] as { event_type: string; step_name?: string; data?: Record<string, unknown> }
+      );
+      const failed = events.filter(
+        e => e.event_type === 'node_failed' && e.step_name === 'plan-review'
+      );
+      expect(failed).toHaveLength(1);
+      const errText = String(failed[0]?.data?.error ?? '');
+      expect(errText).toContain('exceeded idle timeout (400ms)');
+      // Failed at the idle ceiling, not the wall ceiling.
+      expect(errText).not.toMatch(/wall timeout/i);
+      expect(
+        events.some(e => e.event_type === 'node_wall_breach' && e.step_name === 'plan-review')
+      ).toBe(false);
+      // The loop did not complete.
+      expect(
+        events.some(e => e.event_type === 'node_completed' && e.step_name === 'plan-review')
+      ).toBe(false);
+      // Idle fired at its 400ms ceiling, before the 2000ms wall.
+      expect(elapsedMs).toBeGreaterThanOrEqual(400);
+      expect(elapsedMs).toBeLessThan(2000);
+    } finally {
+      if (prevWall === undefined) delete process.env.ARCHON_LOOP_ITERATION_WALL_MS;
+      else process.env.ARCHON_LOOP_ITERATION_WALL_MS = prevWall;
+      if (prevIdle === undefined) delete process.env.ARCHON_LOOP_ITERATION_IDLE_MS;
+      else process.env.ARCHON_LOOP_ITERATION_IDLE_MS = prevIdle;
+    }
+  });
+
+  it('idleCeilingProof default ceiling still fails a silent node with no override', async () => {
+    const prevWall = process.env.ARCHON_LOOP_ITERATION_WALL_MS;
+    const prevIdle = process.env.ARCHON_LOOP_ITERATION_IDLE_MS;
+    // No node idle_timeout override; the env default analog is 50ms. The model
+    // is silent for 150ms before it would yield -- the 50ms default must still
+    // fail the node closed, proving the default detector was NOT loosened.
+    process.env.ARCHON_LOOP_ITERATION_IDLE_MS = '50';
+    process.env.ARCHON_LOOP_ITERATION_WALL_MS = '2000';
+    try {
+      mockSendQueryDag.mockImplementation(async function* () {
+        await new Promise<void>(resolve => setTimeout(resolve, 150));
+        yield { type: 'assistant', content: 'looks good PLAN_REVIEW_APPROVED' };
+        yield { type: 'result', sessionId: 'idle-default-session' };
+      });
+
+      const store = createMockStore();
+      const mockDeps = createMockDeps(store);
+      const platform = createMockPlatform();
+      const workflowRun = makeWorkflowRun('idle-ceiling-default-silent-run');
+      const artifactsDir = join(testDir, 'artifacts-idle-default');
+      const logDir = join(testDir, 'logs-idle-default');
+
+      await executeDagWorkflow(
+        mockDeps,
+        platform,
+        'conv-dag',
+        testDir,
+        {
+          name: 'idle-ceiling-default-silent',
+          nodes: [
+            {
+              id: 'plan-review',
+              loop: {
+                prompt: 'review the plan',
+                until: 'PLAN_REVIEW_APPROVED',
+                max_iterations: 1,
+              },
+            },
+          ],
+        },
+        workflowRun,
+        'claude',
+        undefined,
+        artifactsDir,
+        logDir,
+        'main',
+        'docs/',
+        minimalConfig
+      );
+
+      const events = (store.createWorkflowEvent as ReturnType<typeof mock>).mock.calls.map(
+        call =>
+          call[0] as { event_type: string; step_name?: string; data?: Record<string, unknown> }
+      );
+      const failed = events.filter(
+        e => e.event_type === 'node_failed' && e.step_name === 'plan-review'
+      );
+      expect(failed).toHaveLength(1);
+      expect(String(failed[0]?.data?.error ?? '')).toContain('exceeded idle timeout (50ms)');
+      expect(
+        events.some(e => e.event_type === 'node_completed' && e.step_name === 'plan-review')
+      ).toBe(false);
+    } finally {
+      if (prevWall === undefined) delete process.env.ARCHON_LOOP_ITERATION_WALL_MS;
+      else process.env.ARCHON_LOOP_ITERATION_WALL_MS = prevWall;
+      if (prevIdle === undefined) delete process.env.ARCHON_LOOP_ITERATION_IDLE_MS;
+      else process.env.ARCHON_LOOP_ITERATION_IDLE_MS = prevIdle;
+    }
+  });
+
+  it('idleCeilingProof default resolves to exactly 180000 ms', () => {
+    const prevIdle = process.env.ARCHON_LOOP_ITERATION_IDLE_MS;
+    delete process.env.ARCHON_LOOP_ITERATION_IDLE_MS;
+    try {
+      // No node override and no env override -> engine default 3 * 60 * 1000.
+      expect(resolveLoopIterationIdleTimeoutMs(undefined)).toBe(180000);
+    } finally {
+      if (prevIdle === undefined) delete process.env.ARCHON_LOOP_ITERATION_IDLE_MS;
+      else process.env.ARCHON_LOOP_ITERATION_IDLE_MS = prevIdle;
+    }
+  });
+
+  async function* streamActivityThenComplete(): AsyncGenerator<{
+    type: string;
+    content?: string;
+    sessionId?: string;
+  }> {
+    const started = Date.now();
+    while (Date.now() - started < 400) {
+      await new Promise<void>(resolve => setTimeout(resolve, 20));
+      yield { type: 'assistant', content: 'still working\n' };
+    }
+    yield { type: 'assistant', content: 'COMPLETE\n' };
+    yield { type: 'result', sessionId: 'wall-activity-session' };
+  }
+
+  function restoreLoopTimerEnv(prevWall: string | undefined, prevIdle: string | undefined): void {
+    if (prevWall === undefined) delete process.env.ARCHON_LOOP_ITERATION_WALL_MS;
+    else process.env.ARCHON_LOOP_ITERATION_WALL_MS = prevWall;
+    if (prevIdle === undefined) delete process.env.ARCHON_LOOP_ITERATION_IDLE_MS;
+    else process.env.ARCHON_LOOP_ITERATION_IDLE_MS = prevIdle;
+  }
+
+  it('still-producing iteration survives until its wall', async () => {
+    const prevWall = process.env.ARCHON_LOOP_ITERATION_WALL_MS;
+    const prevIdle = process.env.ARCHON_LOOP_ITERATION_IDLE_MS;
+    delete process.env.ARCHON_LOOP_ITERATION_WALL_MS;
+    delete process.env.ARCHON_LOOP_ITERATION_IDLE_MS;
+    try {
+      mockSendQueryDag.mockImplementation(streamActivityThenComplete);
+
+      const store = createMockStore();
+      const mockDeps = createMockDeps(store);
+      const platform = createMockPlatform();
+      const workflowRun = makeWorkflowRun('productive-wall-survive-run');
+      const artifactsDir = join(testDir, 'artifacts-productive-wall');
+      const logDir = join(testDir, 'logs-productive-wall');
+
+      await executeDagWorkflow(
+        mockDeps,
+        platform,
+        'conv-dag',
+        testDir,
+        {
+          name: 'productive-wall-survive',
+          nodes: [
+            {
+              id: 'implement',
+              idle_timeout: 100,
+              wall_timeout_ms: 1000,
+              loop: {
+                prompt: 'implement the plan',
+                until: 'COMPLETE',
+                max_iterations: 1,
+              },
+            },
+          ],
+        },
+        workflowRun,
+        'claude',
+        undefined,
+        artifactsDir,
+        logDir,
+        'main',
+        'docs/',
+        minimalConfig
+      );
+
+      const events = (store.createWorkflowEvent as ReturnType<typeof mock>).mock.calls.map(
+        call =>
+          call[0] as { event_type: string; step_name?: string; data?: Record<string, unknown> }
+      );
+      expect(events.some(e => e.event_type === 'node_wall_breach')).toBe(false);
+      const recordedErrors = events.map(e => String(e.data?.error ?? '')).join('\n');
+      expect(recordedErrors).not.toMatch(/wall timeout/i);
+      expect(recordedErrors).not.toMatch(/idle timeout/i);
+      expect(
+        events.some(e => e.event_type === 'node_completed' && e.step_name === 'implement')
+      ).toBe(true);
+    } finally {
+      restoreLoopTimerEnv(prevWall, prevIdle);
+    }
+  });
+
+  it('still-producing iteration records attempt-1 wall breach when the wall is shorter than the stream', async () => {
+    const prevWall = process.env.ARCHON_LOOP_ITERATION_WALL_MS;
+    const prevIdle = process.env.ARCHON_LOOP_ITERATION_IDLE_MS;
+    delete process.env.ARCHON_LOOP_ITERATION_WALL_MS;
+    delete process.env.ARCHON_LOOP_ITERATION_IDLE_MS;
+    try {
+      mockSendQueryDag.mockImplementation(streamActivityThenComplete);
+
+      const store = createMockStore();
+      const mockDeps = createMockDeps(store);
+      const platform = createMockPlatform();
+      const workflowRun = makeWorkflowRun('productive-wall-breach-run');
+      const artifactsDir = join(testDir, 'artifacts-productive-breach');
+      const logDir = join(testDir, 'logs-productive-breach');
+
+      await executeDagWorkflow(
+        mockDeps,
+        platform,
+        'conv-dag',
+        testDir,
+        {
+          name: 'productive-wall-breach',
+          nodes: [
+            {
+              id: 'implement',
+              idle_timeout: 100,
+              wall_timeout_ms: 150,
+              loop: {
+                prompt: 'implement the plan',
+                until: 'COMPLETE',
+                max_iterations: 1,
+              },
+            },
+          ],
+        },
+        workflowRun,
+        'claude',
+        undefined,
+        artifactsDir,
+        logDir,
+        'main',
+        'docs/',
+        minimalConfig
+      );
+
+      const events = (store.createWorkflowEvent as ReturnType<typeof mock>).mock.calls.map(
+        call =>
+          call[0] as { event_type: string; step_name?: string; data?: Record<string, unknown> }
+      );
+      const attemptOneBreaches = events.filter(
+        e =>
+          e.event_type === 'node_wall_breach' &&
+          e.step_name === 'implement' &&
+          e.data?.attempt === 1
+      );
+      expect(attemptOneBreaches).toHaveLength(1);
+      const failed = events.filter(
+        e => e.event_type === 'loop_iteration_failed' && e.step_name === 'implement'
+      );
+      expect(failed).toHaveLength(1);
+      expect(String(failed[0]?.data?.error ?? '')).toMatch(/wall timeout twice/i);
+      expect(
+        events.some(e => e.event_type === 'node_completed' && e.step_name === 'implement')
+      ).toBe(false);
+    } finally {
+      restoreLoopTimerEnv(prevWall, prevIdle);
+    }
+  });
+
+  it('silent iteration still dies at idle before the wall', async () => {
+    const prevWall = process.env.ARCHON_LOOP_ITERATION_WALL_MS;
+    const prevIdle = process.env.ARCHON_LOOP_ITERATION_IDLE_MS;
+    delete process.env.ARCHON_LOOP_ITERATION_WALL_MS;
+    delete process.env.ARCHON_LOOP_ITERATION_IDLE_MS;
+    try {
+      mockSendQueryDag.mockImplementation(async function* () {
+        await new Promise<void>(() => {});
+        yield { type: 'assistant', content: 'never' };
+      });
+
+      const store = createMockStore();
+      const mockDeps = createMockDeps(store);
+      const platform = createMockPlatform();
+      const workflowRun = makeWorkflowRun('silent-idle-before-wall-run');
+      const artifactsDir = join(testDir, 'artifacts-silent-idle');
+      const logDir = join(testDir, 'logs-silent-idle');
+
+      const startedAt = Date.now();
+      await executeDagWorkflow(
+        mockDeps,
+        platform,
+        'conv-dag',
+        testDir,
+        {
+          name: 'silent-idle-before-wall',
+          nodes: [
+            {
+              id: 'implement',
+              idle_timeout: 100,
+              wall_timeout_ms: 5000,
+              loop: {
+                prompt: 'implement the plan',
+                until: 'COMPLETE',
+                max_iterations: 1,
+              },
+            },
+          ],
+        },
+        workflowRun,
+        'claude',
+        undefined,
+        artifactsDir,
+        logDir,
+        'main',
+        'docs/',
+        minimalConfig
+      );
+      const elapsedMs = Date.now() - startedAt;
+
+      const events = (store.createWorkflowEvent as ReturnType<typeof mock>).mock.calls.map(
+        call =>
+          call[0] as { event_type: string; step_name?: string; data?: Record<string, unknown> }
+      );
+      const failed = events.filter(
+        e => e.event_type === 'node_failed' && e.step_name === 'implement'
+      );
+      expect(failed).toHaveLength(1);
+      const errText = String(failed[0]?.data?.error ?? '');
+      expect(errText).toContain('exceeded idle timeout (100ms)');
+      expect(errText).not.toMatch(/wall timeout/i);
+      expect(elapsedMs).toBeLessThan(5000);
+    } finally {
+      restoreLoopTimerEnv(prevWall, prevIdle);
     }
   });
 });
@@ -2827,6 +3404,79 @@ describe('executeDagWorkflow -- bash nodes', () => {
     expect(mockSendQueryDag.mock.calls.length).toBe(0);
   });
 
+  it('bash and script nodes do not inherit the personal GitHub token names, even from config.envVars (bdc-xo#5464)', async () => {
+    const names = [
+      'GH_TOKEN',
+      'GITHUB_TOKEN',
+      'MERGE_MANAGER_GH_TOKEN',
+      'GH_AUTH_TOKEN_INTERNAL',
+      'ARCHON_GITHUB_PERMISSION_FALLBACK_TOKEN',
+    ];
+    const saved = Object.fromEntries(names.map(n => [n, process.env[n]]));
+    for (const n of names) process.env[n] = 'ghp_synthetic_lane_env_test';
+    try {
+      const mockDeps = createMockDeps();
+      const platform = createMockPlatform();
+      const workflowRun = makeWorkflowRun('lane-env-run-id', {
+        workflow_name: 'lane-env-test',
+        conversation_id: 'conv-lane-env',
+        user_message: 'lane env test',
+      });
+      const artifactsDir = join(testDir, 'artifacts');
+      await mkdir(artifactsDir, { recursive: true });
+      // Configuration tries to put every name back and to switch the fallback off.
+      const configEnv: Record<string, string> = {
+        ...Object.fromEntries(names.map(n => [n, 'ghp_from_config'])),
+        ARCHON_GITHUB_NO_PERMISSION_FALLBACK: '0',
+        LANE_TEST_KEEP: 'kept',
+      };
+      const pattern =
+        '^(' + names.join('|') + '|ARCHON_GITHUB_NO_PERMISSION_FALLBACK|LANE_TEST_KEEP)=';
+      const nodes: DagNode[] = [
+        {
+          id: 'bash-env',
+          bash: `env | grep -E '${pattern}' | sort > "$ARTIFACTS_DIR/bash-env.txt" || true`,
+        },
+        {
+          id: 'script-env',
+          script:
+            'require("fs").writeFileSync("script-env.txt", Object.entries(process.env).filter(([k]) => /' +
+            pattern +
+            '/.test(k + "=")).map(([k, v]) => k + "=" + v).sort().join(String.fromCharCode(10)))',
+          runtime: 'bun',
+        },
+      ];
+      await executeDagWorkflow(
+        mockDeps,
+        platform,
+        'conv-lane-env',
+        testDir,
+        { name: 'lane-env', nodes },
+        workflowRun,
+        'claude',
+        undefined,
+        artifactsDir,
+        join(testDir, 'logs'),
+        'main',
+        'docs/',
+        { ...minimalConfig, envVars: configEnv }
+      );
+      for (const file of [join(artifactsDir, 'bash-env.txt'), join(testDir, 'script-env.txt')]) {
+        const listed = (await readFile(file, 'utf8'))
+          .split(/\r?\n/)
+          .map(l => l.trim())
+          .filter(Boolean);
+        // Only the two safe names remain, and the fallback is forced on after config.
+        expect(listed).toEqual(['ARCHON_GITHUB_NO_PERMISSION_FALLBACK=1', 'LANE_TEST_KEEP=kept']);
+      }
+    } finally {
+      for (const n of names) {
+        if (saved[n] === undefined) delete process.env[n];
+        else process.env[n] = saved[n];
+      }
+    }
+  });
+
   it('bash node stdout is available for downstream $nodeId.output substitution', async () => {
     const mockDeps = createMockDeps();
     const platform = createMockPlatform();
@@ -3230,6 +3880,159 @@ describe('executeDagWorkflow -- bash nodes', () => {
     );
     expect(scriptTexts).toEqual(['echo ok']);
     execSpy.mockRestore();
+  });
+
+  // Fix A3 review (#1462): dprep moved to scripts/lane/dprep.sh. Standalone CLI and
+  // source runs have no /app/scripts/lane/, so the engine must materialize the
+  // bundled copy and export ARCHON_LANE_SCRIPTS_DIR. This runs the REAL lane prep
+  // stub (the dprep core extracted from the canonical lane YAML) through the engine
+  // with stub bun/pnpm/npm on PATH and BDC_DPREP_SCRIPT unset, and asserts each
+  // lockfile kind installs.
+  it('lane prep stub installs bun/pnpm/npm deps from the bundled dprep.sh without /app', async () => {
+    const laneYaml = (
+      await readFile(
+        join(
+          import.meta.dir,
+          '..',
+          '..',
+          '..',
+          '.archon/workflows/defaults/bdc-feature-development-codex.yaml'
+        ),
+        'utf8'
+      )
+    ).replace(/\r\n/g, '\n');
+    const begin = laneYaml.indexOf('# ---- BEGIN dprep core');
+    const end = laneYaml.indexOf('# ---- END dprep core', begin);
+    expect(begin).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(begin);
+    const stub = laneYaml
+      .slice(laneYaml.indexOf('\n', begin) + 1, end)
+      .split('\n')
+      .map(line => line.replace(/^ {6}/, ''))
+      .join('\n');
+    expect(stub).toContain('ARCHON_LANE_SCRIPTS_DIR');
+
+    const stubBin = join(testDir, 'stub-bin');
+    const record = join(testDir, 'pm-calls.log');
+    await mkdir(stubBin, { recursive: true });
+    for (const pm of ['bun', 'pnpm', 'npm']) {
+      await writeFile(
+        join(stubBin, pm),
+        `#!/usr/bin/env bash\nprintf '${pm} %s\\n' "$*" >> "${record}"\nmkdir -p node_modules\n`,
+        { mode: 0o755 }
+      );
+    }
+    const kinds: Record<string, string> = {
+      bun: 'bun.lock',
+      pnpm: 'pnpm-lock.yaml',
+      npm: 'package-lock.json',
+    };
+    for (const [kind, lock] of Object.entries(kinds)) {
+      await mkdir(join(testDir, kind), { recursive: true });
+      await writeFile(join(testDir, kind, 'package.json'), '{}\n');
+      await writeFile(join(testDir, kind, lock), '{}\n');
+    }
+
+    const seen: { laneDir: string; bundled: string; stdout: string }[] = [];
+    const realBash = !isWindows && !(await stat('/app/scripts/lane/dprep.sh').catch(() => null));
+    const execSpy = spyOn(git, 'execFileAsync').mockImplementation(
+      async (command: string, args: string[], opts?: { cwd?: string; env?: NodeJS.ProcessEnv }) => {
+        expect(command).toBe('bash');
+        const env = { ...(opts?.env ?? {}) };
+        const laneDir = env.ARCHON_LANE_SCRIPTS_DIR ?? '';
+        const bundled = laneDir ? await readFile(join(laneDir, 'dprep.sh'), 'utf8') : '';
+        let stdout = '';
+        if (realBash) {
+          delete env.BDC_DPREP_SCRIPT;
+          env.PATH = `${stubBin}:${env.PATH ?? ''}`;
+          const proc = Bun.spawnSync(['bash', args[0]], {
+            cwd: opts?.cwd,
+            env,
+            stdout: 'pipe',
+            stderr: 'pipe',
+          });
+          stdout = proc.stdout.toString();
+        }
+        seen.push({ laneDir, bundled, stdout });
+        return { stdout, stderr: '' };
+      }
+    );
+
+    const nodes = Object.keys(kinds).map(kind => ({
+      id: `prep-${kind}`,
+      bash: `cd "$WORKTREE_PATH/${kind}" || exit 1\n${stub}\ndprep_ensure_js_deps\n`,
+    }));
+    await executeDagWorkflow(
+      createMockDeps(),
+      createMockPlatform(),
+      'conv-lane-scripts',
+      testDir,
+      { name: 'lane-scripts-test', nodes },
+      makeWorkflowRun('lane-scripts-run-id'),
+      'claude',
+      undefined,
+      join(testDir, 'artifacts'),
+      join(testDir, 'logs'),
+      'main',
+      'docs/',
+      minimalConfig
+    );
+    execSpy.mockRestore();
+
+    const { BUNDLED_LANE_SCRIPTS } = await import('./defaults/bundled-defaults');
+    const source = (
+      await readFile(join(import.meta.dir, '..', '..', '..', 'scripts/lane/dprep.sh'), 'utf8')
+    ).replace(/\r\n/g, '\n');
+    expect(BUNDLED_LANE_SCRIPTS['dprep.sh']).toBe(source);
+    expect(seen).toHaveLength(3);
+    for (const s of seen) {
+      expect(s.laneDir).toContain(join(testDir, 'artifacts'));
+      expect(s.bundled).toBe(source);
+      // Per-node copy is removed after the node finishes.
+      expect(await stat(s.laneDir).catch(() => null)).toBeNull();
+    }
+    if (realBash) {
+      const calls = (await readFile(record, 'utf8')).trim().split('\n').sort();
+      expect(calls).toEqual([
+        'bun install --frozen-lockfile',
+        'npm ci --no-audit --no-fund',
+        'pnpm install --frozen-lockfile',
+      ]);
+      const out = seen.map(s => s.stdout).join('\n');
+      expect(out).toContain('dprep: npm ci (package-lock.json)');
+      expect(out).not.toContain('dprep.sh missing');
+      for (const kind of Object.keys(kinds)) {
+        expect((await stat(join(testDir, kind, 'node_modules'))).isDirectory()).toBe(true);
+      }
+    }
+  });
+
+  it('bash nodes that do not read ARCHON_LANE_SCRIPTS_DIR get no lane scripts dir', async () => {
+    const envs: NodeJS.ProcessEnv[] = [];
+    const execSpy = spyOn(git, 'execFileAsync').mockImplementation(
+      async (_command: string, _args: string[], opts?: { env?: NodeJS.ProcessEnv }) => {
+        envs.push(opts?.env ?? {});
+        return { stdout: 'ok\n', stderr: '' };
+      }
+    );
+    await executeDagWorkflow(
+      createMockDeps(),
+      createMockPlatform(),
+      'conv-no-lane-scripts',
+      testDir,
+      { name: 'no-lane-scripts-test', nodes: [{ id: 'step', bash: 'echo ok' }] },
+      makeWorkflowRun('no-lane-scripts-run-id'),
+      'claude',
+      undefined,
+      join(testDir, 'artifacts'),
+      join(testDir, 'logs'),
+      'main',
+      'docs/',
+      minimalConfig
+    );
+    execSpy.mockRestore();
+    expect(envs).toHaveLength(1);
+    expect(envs[0].ARCHON_LANE_SCRIPTS_DIR).toBeUndefined();
   });
 
   it('undefined ${input.X} token is left unchanged in bash script', async () => {
@@ -7919,6 +8722,109 @@ describe('executeDagWorkflow -- credit exhaustion', () => {
     );
   });
 
+  it('ExecutorRecordsBothModels', async () => {
+    const routedQuery = mock(function* () {
+      yield {
+        type: 'provider_route',
+        route: 'failover',
+        fromProvider: 'codex',
+        fromModel: 'gpt-5.6-terra',
+        toProvider: 'codex',
+        toModel: 'gpt-5.6-sol',
+        reasonCode: 'provider_model_capacity',
+      };
+      yield { type: 'assistant', content: 'Recovered on the fallback model.' };
+      yield { type: 'result' };
+    });
+    mockGetAgentProviderDag.mockReturnValue({
+      sendQuery: routedQuery,
+      getType: () => 'codex',
+      getCapabilities: mockCodexCapabilities,
+    });
+
+    const attempts: Array<Parameters<IWorkflowStore['createProviderAttempt']>[0]> = [];
+    const store = createMockStore();
+    (store.listProviderAttempts as Mock<() => Promise<typeof attempts>>).mockImplementation(
+      async () => attempts
+    );
+    (store.createProviderAttempt as Mock<() => Promise<boolean>>).mockImplementation(
+      async attempt => {
+        attempts.push(attempt as (typeof attempts)[number]);
+        return true;
+      }
+    );
+    const platform = createMockPlatform();
+
+    await executeDagWorkflow(
+      createMockDeps(store),
+      platform,
+      'conv-capacity-route',
+      testDir,
+      {
+        name: 'capacity-route-test',
+        nodes: [
+          {
+            id: 'review',
+            prompt: 'Review this change.',
+            provider: 'codex',
+            model: 'gpt-5.6-terra',
+            fallbackModel: 'gpt-5.6-sol',
+          },
+        ],
+      },
+      makeWorkflowRun('capacity-route-run'),
+      'codex',
+      undefined,
+      join(testDir, 'artifacts'),
+      join(testDir, 'logs'),
+      'main',
+      'docs/',
+      { ...minimalConfig, assistant: 'codex' }
+    );
+
+    expect(
+      attempts.map(attempt => [attempt.attemptNumber, attempt.provider, attempt.model])
+    ).toEqual([
+      [1, 'codex', 'gpt-5.6-terra'],
+      [2, 'codex', 'gpt-5.6-sol'],
+    ]);
+    expect(store.completeProviderAttempt).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        attemptId: attempts[0]?.attemptId,
+        outcomeClass: 'availability',
+        reasonCode: 'provider_model_capacity',
+      })
+    );
+    expect(store.completeProviderAttempt).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        attemptId: attempts[1]?.attemptId,
+        outcomeClass: 'success',
+      })
+    );
+    expect(store.createWorkflowEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event_type: 'node_failover',
+        data: expect.objectContaining({
+          attempt_id: attempts[0]?.attemptId,
+          route: 'failover',
+          from_provider: 'codex',
+          from_model: 'gpt-5.6-terra',
+          to_provider: 'codex',
+          to_model: 'gpt-5.6-sol',
+          reason_code: 'provider_model_capacity',
+        }),
+      })
+    );
+    const messages = (platform.sendMessage as ReturnType<typeof mock>).mock.calls.map(
+      (call: unknown[]) => call[1] as string
+    );
+    expect(
+      messages.some(message => message.includes('fallbackModel') && message.includes('unsupported'))
+    ).toBe(false);
+  });
+
   it('enforces one total provider-call ceiling across composed retry policies', async () => {
     const store = createMockStore();
     const priorAttempt = {
@@ -7998,6 +8904,11 @@ describe('executeDagWorkflow -- credit exhaustion', () => {
     (store.releaseRunLease as Mock<() => Promise<boolean>>).mockResolvedValue(true);
     (store.getWorkflowRunStatus as Mock<() => Promise<WorkflowRun['status']>>).mockImplementation(
       async () => status
+    );
+    // withRunLease reads the final run state before releasing (unknown state keeps
+    // the lease, WO-HARNESS-REPAIR-HOLDER-TEARDOWN-01); a waiting run releases.
+    (store.getWorkflowRun as Mock<() => Promise<WorkflowRun>>).mockImplementation(async () =>
+      makeWorkflowRun('credit-exhaustion-run', { status })
     );
     (store.updateWorkflowRun as Mock<() => Promise<void>>).mockImplementation(
       async (_runId: string, updates: { status?: WorkflowRun['status'] }) => {
@@ -11274,6 +12185,79 @@ describe('agent persona dispatch', () => {
     await writeFile(join(testDir, '.archon', 'agents', `${name}.md`), content, 'utf-8');
   }
 
+  it('Cursor YAML plan-review preserves strict Terra through actual loop and persona execution', async () => {
+    const { registerCursorAgentProvider } =
+      await import('../../providers/src/community/cursor/registration');
+    registerCursorAgentProvider();
+    // openrouter: the D0 Kimi review failover target the cursor lane declares
+    // (WO-HARNESS-PERSONA-MODEL-DECLARED-01).
+    const { registerGrokAgentProvider } = await import('@archon/providers/community/grok');
+    registerGrokAgentProvider();
+    try {
+      const repoRoot = join(import.meta.dir, '../../..');
+      const file = 'bdc-feature-development-cursor.yaml';
+      const actual = parseWorkflow(
+        await readFile(join(repoRoot, '.archon/workflows/defaults', file), 'utf8'),
+        file
+      );
+      if (!actual.workflow)
+        throw new Error(actual.error?.error ?? 'actual_cursor_workflow_missing');
+      const selected = actual.workflow.nodes.find(candidate => candidate.id === 'plan-review');
+      if (!selected || !('loop' in selected)) throw new Error('actual_plan_review_loop_missing');
+      const personaName = selected.agent ?? selected.persona;
+      if (!personaName) throw new Error('actual_plan_review_persona_missing');
+      await writeFile(
+        join(testDir, '.archon/agents', `${personaName}.md`),
+        await readFile(join(repoRoot, '.archon/agents', `${personaName}.md`), 'utf8')
+      );
+      const store = createMockStore();
+      const deps = createMockDeps(store);
+      const captured = mock(async function* () {
+        yield { type: 'assistant' as const, content: 'PLAN_REVIEW_APPROVED' };
+        yield { type: 'result' as const, sessionId: 'offline-cursor-terra-loop' };
+      });
+      const originalProvider = deps.getAgentProvider;
+      deps.getAgentProvider = mock((id: string) => {
+        if (id !== 'codex-native-strict') throw new Error(`unexpected_test_provider:${id}`);
+        return { ...originalProvider(id), sendQuery: captured };
+      });
+      await executeDagWorkflow(
+        deps,
+        createMockPlatform(),
+        'offline-cursor-terra',
+        testDir,
+        // Only remove upstream test-fixture dependencies/condition. Keep the actual
+        // loop/model/provider/persona/prompt so the production dispatch path runs.
+        {
+          name: 'isolated-cursor-terra-loop',
+          nodes: [{ ...selected, depends_on: [], when: undefined }],
+        },
+        makeWorkflowRun(),
+        actual.workflow.provider!,
+        actual.workflow.model,
+        join(testDir, 'artifacts'),
+        join(testDir, 'logs'),
+        'main',
+        'docs/',
+        {
+          ...minimalConfig,
+          assistant: 'cursor',
+          assistants: { cursor: { model: 'grok-4.7-high' }, 'codex-native-strict': {} },
+        }
+      );
+      expect(captured).toHaveBeenCalledTimes(1);
+      const options = (captured.mock.calls as unknown[][])[0][3] as Record<string, unknown>;
+      expect(options.model).toBe('gpt-6.1-terra');
+      expect(options.systemPrompt).toContain(
+        'You are the War Council Architect for Blue Devil Collectibles.'
+      );
+      expect(store.completeWorkflowRun).toHaveBeenCalled();
+    } finally {
+      clearRegistry();
+      registerBuiltinProviders();
+    }
+  });
+
   for (const provider of ['codex-native-strict', 'claude']) {
     for (const loop of [false, true]) {
       it(`Astra lane binds ${provider} ${loop ? 'loop' : 'prompt'} with a separate persona`, async () => {
@@ -11401,6 +12385,61 @@ describe('agent persona dispatch', () => {
     // Persona model (sonnet) wins over node model (opus)
     expect(optionsArg.model).toBe('sonnet');
   });
+
+  for (const [label, pin, explicitModel, expected] of [
+    ['pinned review persona', 'opus', undefined, 'haiku'],
+    ['unpinned review persona', undefined, undefined, 'haiku'],
+    ['explicit node model wins', 'opus', 'sonnet', 'sonnet'],
+  ] as const) {
+    it(`configured Claude assistant precedence: ${label}`, async () => {
+      await writeAgentFile('assistant-precedence-reviewer', pin);
+      const store = createMockStore();
+      await executeDagWorkflow(
+        createMockDeps(store),
+        createMockPlatform(),
+        'conv-assistant-precedence',
+        testDir,
+        {
+          name: 'assistant-precedence',
+          nodes: [
+            {
+              id: 'plan-review',
+              agent: 'assistant-precedence-reviewer',
+              prompt: 'Review.',
+            } as unknown as DagNode,
+          ],
+        },
+        makeWorkflowRun('assistant-precedence-run'),
+        'codex',
+        undefined,
+        join(testDir, 'artifacts'),
+        join(testDir, 'logs'),
+        'main',
+        'docs/',
+        {
+          ...minimalConfig,
+          assistants: { ...minimalConfig.assistants, claude: { model: 'haiku' } },
+        },
+        undefined,
+        undefined,
+        undefined,
+        {
+          nodes: {
+            'plan-review': {
+              provider: 'claude',
+              ...(explicitModel ? { model: explicitModel } : {}),
+            },
+          },
+        }
+      );
+      expect(mockSendQueryDag).toHaveBeenCalledTimes(1);
+      const options = mockSendQueryDag.mock.calls[0][3] as Record<string, unknown>;
+      expect(options.model).toBe(expected);
+      expect(store.createProviderAttempt).toHaveBeenCalledWith(
+        expect.objectContaining({ provider: 'claude', model: expected })
+      );
+    });
+  }
 
   it('Claude node override supplies the model for a persona without one', async () => {
     await writeAgentFile('provider-agnostic-test-agent');
@@ -14662,15 +15701,20 @@ describe('silent node detection (WO-HARNESS-SILENT-NODE-DETECTION-01)', () => {
     expect(progress?.data?.chunks_seen).toBe(1);
   });
 
-  it('a chatty healthy node is not killed and its progress is throttled', async () => {
+  it('a healthy stream emits progress at deterministic throttle boundaries', async () => {
     const prev = process.env.ARCHON_NODE_PROGRESS_EVENT_MS;
+    const originalNow = Date.now;
+    const base = originalNow();
+    let progressNow = base;
+    Date.now = () => progressNow;
     process.env.ARCHON_NODE_PROGRESS_EVENT_MS = '50';
     try {
       mockSendQueryDag.mockImplementation(async function* () {
-        const started = Date.now();
-        while (Date.now() - started < 400) {
+        // This fixture checks chunk/throttle boundaries, not real idle timing.
+        // Real silence and cancellation retain their separate timer controls.
+        for (const offset of [0, 10, 20, 49, 50, 60, 99, 100]) {
+          progressNow = base + offset;
           yield { type: 'assistant', content: 'working' };
-          await new Promise(resolve => setTimeout(resolve, 20));
         }
         yield { type: 'result', sessionId: 'chatty-session' };
       });
@@ -14690,8 +15734,7 @@ describe('silent node detection (WO-HARNESS-SILENT-NODE-DETECTION-01)', () => {
       );
       expect(failed).toHaveLength(0);
       expect(completed).toHaveLength(1);
-      expect(progress.length).toBeGreaterThanOrEqual(2);
-      expect(progress.length).toBeLessThanOrEqual(10);
+      expect(progress.map(event => event.data?.chunks_seen)).toEqual([1, 5, 8]);
       expect(progress[0]?.data?.provider).toBe('claude');
       expect(progress[0]?.data?.last_chunk_type).toBe('assistant');
       expect(progress[0]?.data?.chunks_seen).toBe(1);
@@ -14701,9 +15744,40 @@ describe('silent node detection (WO-HARNESS-SILENT-NODE-DETECTION-01)', () => {
         expect(event.data?.last_chunk_type).not.toBe('');
       }
     } finally {
+      Date.now = originalNow;
       if (prev === undefined) delete process.env.ARCHON_NODE_PROGRESS_EVENT_MS;
       else process.env.ARCHON_NODE_PROGRESS_EVENT_MS = prev;
     }
+  });
+
+  it('a healthy node survives slow status persistence between provider chunks', async () => {
+    let processingFirstChunk = false;
+    let delayedStatusRead = false;
+    mockSendQueryDag.mockImplementation(async function* () {
+      processingFirstChunk = true;
+      yield { type: 'assistant', content: 'working' };
+      await new Promise(resolve => setTimeout(resolve, 20));
+      yield { type: 'result', sessionId: 'slow-consumer-session' };
+    });
+
+    const store = createMockStore();
+    (store.getWorkflowRunStatus as ReturnType<typeof mock>).mockImplementation(async () => {
+      if (processingFirstChunk && !delayedStatusRead) {
+        delayedStatusRead = true;
+        await new Promise(resolve => setTimeout(resolve, 400));
+      }
+      return 'running' as const;
+    });
+    await runPromptNode(store, 'slow-consumer-node', 200, 'silent-slow-consumer');
+
+    const events = eventsOf(store);
+    expect(delayedStatusRead).toBe(true);
+    expect(
+      events.filter(e => e.event_type === 'node_failed' && e.step_name === 'slow-consumer-node')
+    ).toHaveLength(0);
+    expect(
+      events.filter(e => e.event_type === 'node_completed' && e.step_name === 'slow-consumer-node')
+    ).toHaveLength(1);
   });
 
   it('cancel lands while the provider is silent', async () => {
@@ -14838,6 +15912,1606 @@ describe('cancel-poll interval cleanup (WO-HARNESS-SILENT-NODE-DETECTION-01)', (
       clearSpy.mockRestore();
       if (prev === undefined) delete process.env.ARCHON_NODE_CANCEL_POLL_MS;
       else process.env.ARCHON_NODE_CANCEL_POLL_MS = prev;
+    }
+  });
+});
+
+describe('v2 binding-only preparation', () => {
+  let cwd: string;
+  let deps: WorkflowDeps;
+  let platform: IWorkflowPlatform;
+  let config: WorkflowConfig;
+  let workflow: DagBindingWorkflow;
+  const captured = mock(async function* () {
+    yield { type: 'assistant' as const, content: '<promise>COMPLETE</promise>' };
+    yield { type: 'result' as const, sessionId: 'binding-only-fake-transport' };
+  });
+
+  beforeEach(async () => {
+    cwd = join(tmpdir(), `dag-binding-v2-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    await mkdir(join(cwd, '.archon', 'agents'), { recursive: true });
+    await mkdir(join(cwd, '.archon', 'commands'), { recursive: true });
+    await mkdir(join(cwd, 'artifacts'), { recursive: true });
+    await mkdir(join(cwd, 'logs'), { recursive: true });
+    clearAgentRegistryCache();
+    captured.mockClear();
+    mockLoadContext.mockClear();
+    mockLogFn.mockClear();
+    deps = createMockDeps();
+    deps.getAgentProvider = mock(() => ({
+      sendQuery: captured,
+      getType: () => 'codex',
+      getCapabilities: mockCodexCapabilities,
+    }));
+    platform = createMockPlatform();
+    config = structuredClone(minimalConfig);
+    config.assistants.codex = { model: 'assistant-choice' };
+    workflow = { name: 'binding-component', nodes: [{ id: 'work', prompt: 'Work.' }] };
+  });
+
+  afterEach(async () => {
+    clearAgentRegistryCache();
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  async function persona(body: string, model?: string): Promise<void> {
+    await writeFile(
+      join(cwd, '.archon', 'agents', 'owned.md'),
+      `---\nname: owned\n${model ? `model: ${model}\n` : ''}tools: [Read]\n---\n${body}\n`
+    );
+  }
+
+  function run(
+    handle?: PreparedDagBindings,
+    override?: import('./model-override').ModelOverride,
+    runRecord = makeWorkflowRun()
+  ): Promise<string | undefined> {
+    return executeDagWorkflow(
+      deps,
+      platform,
+      'binding-conversation',
+      cwd,
+      workflow,
+      runRecord,
+      'codex',
+      'workflow-choice',
+      join(cwd, 'artifacts'),
+      join(cwd, 'logs'),
+      'main',
+      'docs/',
+      config,
+      undefined,
+      undefined,
+      undefined,
+      override,
+      handle
+    );
+  }
+
+  function noExecutionEffects(): void {
+    expect(deps.getAgentProvider).not.toHaveBeenCalled();
+    expect(captured).not.toHaveBeenCalled();
+    expect(platform.sendMessage).not.toHaveBeenCalled();
+    expect(mockLoadContext).not.toHaveBeenCalled();
+    for (const method of Object.values(deps.store)) {
+      if (typeof method === 'function') expect(method).not.toHaveBeenCalled();
+    }
+  }
+
+  function options(index = 0): Record<string, unknown> {
+    return (captured.mock.calls as unknown[][])[index][3] as Record<string, unknown>;
+  }
+
+  it('refuses a declared missing persona even with a fresh empty registry and no execution effects', async () => {
+    workflow.nodes = [{ id: 'work', prompt: 'Work.', persona: 'missing' }];
+    await expect(
+      prepareDagBindings(cwd, workflow, 'codex', 'workflow-choice', config)
+    ).rejects.toThrow('agent_not_found');
+    noExecutionEffects();
+  });
+
+  for (const forbidden of ['claude', 'codex-native-strict']) {
+    it(`refuses a false conditional branch declaring ${forbidden}`, async () => {
+      workflow.nodes = [
+        { id: 'hidden', prompt: 'Never fire.', when: 'false', provider: forbidden },
+      ];
+      await expect(
+        prepareDagBindings(cwd, workflow, 'codex', 'workflow-choice', config)
+      ).rejects.toThrow('codex');
+      noExecutionEffects();
+    });
+  }
+
+  it('refuses forbidden workflow and failover declarations even when node overrides resolve to codex', async () => {
+    workflow.nodes = [
+      { id: 'work', prompt: 'Work.', provider: 'codex', failover_provider: 'claude' },
+    ];
+    await expect(prepareDagBindings(cwd, workflow, 'codex', undefined, config)).rejects.toThrow(
+      'codex'
+    );
+    workflow.nodes = [{ id: 'work', prompt: 'Work.', provider: 'codex' }];
+    await expect(
+      prepareDagBindings(cwd, workflow, 'codex-native-strict', undefined, config)
+    ).rejects.toThrow('codex');
+    noExecutionEffects();
+  });
+
+  for (const drift of [
+    'cwd',
+    'node',
+    'config',
+    'override',
+    'workflow-provider',
+    'workflow-model',
+    'own-undefined',
+  ]) {
+    it(`refuses ${drift} drift before lease reads, writes, messages or providers`, async () => {
+      const override = { nodes: { work: { provider: 'codex', model: 'override-choice' } } };
+      const prepared = await prepareDagBindings(
+        cwd,
+        workflow,
+        'codex',
+        'workflow-choice',
+        config,
+        override
+      );
+      const originalCwd = cwd;
+      if (drift === 'cwd') cwd = join(cwd, 'other');
+      if (drift === 'node') workflow.nodes[0].model = 'changed';
+      if (drift === 'config') config.assistants.codex.model = 'changed';
+      if (drift === 'override') override.nodes.work.model = 'changed';
+      if (drift === 'own-undefined') workflow.nodes[0].systemPrompt = undefined;
+      try {
+        const promise =
+          drift === 'workflow-provider' || drift === 'workflow-model'
+            ? executeDagWorkflow(
+                deps,
+                platform,
+                'binding-conversation',
+                cwd,
+                workflow,
+                makeWorkflowRun(),
+                drift === 'workflow-provider' ? 'claude' : 'codex',
+                drift === 'workflow-model' ? undefined : 'workflow-choice',
+                join(cwd, 'artifacts'),
+                join(cwd, 'logs'),
+                'main',
+                'docs/',
+                config,
+                undefined,
+                undefined,
+                undefined,
+                override,
+                prepared
+              )
+            : run(prepared, override);
+        await expect(promise).rejects.toThrow('prepared');
+        noExecutionEffects();
+      } finally {
+        cwd = originalCwd;
+      }
+    });
+  }
+
+  it('rejects fabricated and copied opaque handles before lease', async () => {
+    const prepared = await prepareDagBindings(cwd, workflow, 'codex', 'workflow-choice', config);
+    for (const forged of [{}, { ...prepared }]) {
+      await expect(run(forged as PreparedDagBindings)).rejects.toThrow('prepared');
+    }
+    noExecutionEffects();
+    expect(Object.isFrozen(prepared)).toBe(true);
+    expect(Object.keys(prepared)).toEqual([]);
+  });
+
+  it('uses a fresh snapshot despite ordinary stale cache and consumes it after disk changes', async () => {
+    workflow.nodes = [{ id: 'work', prompt: 'Work.', persona: 'owned' }];
+    await persona('STALE ordinary persona.');
+    await run();
+    expect(options().systemPrompt).toContain('STALE ordinary persona.');
+    await persona('FRESH prepared persona.');
+    const prepared = await prepareDagBindings(cwd, workflow, 'codex', 'workflow-choice', config);
+    await persona('LATER separate invocation.');
+    await run(prepared);
+    expect(options(1).systemPrompt).toContain('FRESH prepared persona.');
+    const later = await prepareDagBindings(cwd, workflow, 'codex', 'workflow-choice', config);
+    await run(later);
+    expect(options(2).systemPrompt).toContain('LATER separate invocation.');
+    await run();
+    expect(options(3).systemPrompt).toContain('STALE ordinary persona.');
+    expect(deps.getAgentProvider).toHaveBeenCalledTimes(4);
+    expect(deps.getAgentProvider).toHaveBeenCalledWith('codex');
+  });
+
+  for (const kind of ['prompt', 'command', 'loop']) {
+    it(`preserves ${kind} model, own-property options and declared telemetry through actual execution`, async () => {
+      await persona('Owned role.');
+      await writeFile(join(cwd, '.archon', 'commands', 'owned-task.md'), 'Command body.');
+      workflow = {
+        name: 'binding-component',
+        effort: 'high',
+        nodes: [
+          {
+            id: 'work',
+            persona: 'owned',
+            model: 'node-choice',
+            systemPrompt: 'Node role.',
+            ...(kind === 'loop'
+              ? { loop: { prompt: 'Loop.', until: 'COMPLETE', max_iterations: 1 } }
+              : kind === 'command'
+                ? { command: 'owned-task' }
+                : { prompt: 'Work.' }),
+          } as DagNode,
+        ],
+      };
+      const override = { nodes: { work: { provider: 'codex', model: 'override-choice' } } };
+      const prepared = await prepareDagBindings(
+        cwd,
+        workflow,
+        'codex',
+        'workflow-choice',
+        config,
+        override
+      );
+      noExecutionEffects();
+      await run(prepared, override);
+      expect(captured).toHaveBeenCalledTimes(1);
+      expect(options().model).toBe(kind === 'loop' ? undefined : 'override-choice');
+      expect(Object.hasOwn(options(), 'model')).toBe(true);
+      expect(options().systemPrompt).toBe('Owned role.\n\nNode role.');
+      const nodeConfig = options().nodeConfig as Record<string, unknown>;
+      expect(nodeConfig.effort).toBe('high');
+      expect(nodeConfig.allowed_tools).toEqual(kind === 'loop' ? undefined : ['Read']);
+      expect(options().assistantConfig).toEqual({ model: 'assistant-choice' });
+      expect(mockLoadContext).not.toHaveBeenCalled();
+      expect(deps.store.createWorkflowEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event_type: 'node_completed',
+          step_name: 'work',
+          data: expect.objectContaining({
+            declared_model_id: 'override-choice',
+            ...(kind === 'loop' ? {} : { requested_model_id: 'override-choice' }),
+          }),
+        })
+      );
+      expect(deps.getAgentProvider).toHaveBeenCalledWith('codex');
+    });
+  }
+
+  it('preserves prompt override-aware persona handling but rejects loop persona model pins', async () => {
+    await persona('Pinned role.', 'opus');
+    const override = { nodes: { work: { provider: 'codex', model: 'override-choice' } } };
+    workflow.nodes = [{ id: 'work', prompt: 'Work.', persona: 'owned' }];
+    const prepared = await prepareDagBindings(
+      cwd,
+      workflow,
+      'codex',
+      'workflow-choice',
+      config,
+      override
+    );
+    await run(prepared, override);
+    expect(options().model).toBe('override-choice');
+    workflow.nodes = [
+      {
+        id: 'work',
+        persona: 'owned',
+        loop: { prompt: 'Loop.', until: 'COMPLETE', max_iterations: 1 },
+      },
+    ];
+    await expect(
+      prepareDagBindings(cwd, workflow, 'codex', 'workflow-choice', config, override)
+    ).rejects.toThrow("must not declare 'model:'");
+  });
+
+  it('prepares approval rejection using synthetic ID overrides and workflow defaults without inheriting gate persona', async () => {
+    workflow.nodes = [
+      {
+        id: 'gate',
+        persona: 'missing',
+        approval: {
+          message: 'Approve?',
+          on_reject: { prompt: 'Fix $rejection_reason', max_attempts: 2 },
+        },
+      } as DagNode,
+    ];
+    const override = {
+      nodes: { 'gate:on_reject': { provider: 'codex', model: 'rejection-choice' } },
+    };
+    const prepared = await prepareDagBindings(
+      cwd,
+      workflow,
+      'codex',
+      'workflow-choice',
+      config,
+      override
+    );
+    noExecutionEffects();
+    await run(
+      prepared,
+      override,
+      makeWorkflowRun('reject-binding-run', {
+        metadata: {
+          approval: { type: 'approval', nodeId: 'gate', message: 'Approve?' },
+          rejection_reason: 'Change it.',
+        },
+      })
+    );
+    expect(captured).toHaveBeenCalledTimes(1);
+    expect(options().model).toBe('rejection-choice');
+    expect(options().systemPrompt).toBeUndefined();
+    expect(deps.getAgentProvider).toHaveBeenCalledWith('codex');
+  });
+
+  it('loads one fresh registry for all branches and does not rerun binding diagnostics or load context until execution', async () => {
+    await writeFile(
+      join(cwd, '.archon', 'agents', 'owned.md'),
+      '---\nname: owned\ntools: [Read]\ncontext:\n  oracle:\n    - owned-test-query\n---\nPrivate role.\n'
+    );
+    workflow.nodes = [
+      { id: 'work', prompt: 'Work.', persona: 'owned' },
+      {
+        id: 'loop-work',
+        depends_on: ['work'],
+        persona: 'owned',
+        loop: { prompt: 'Loop.', until: 'COMPLETE', max_iterations: 1 },
+      },
+    ];
+    const diagnostics = (tag: string): number =>
+      (mockLogFn.mock.calls as unknown[][]).filter(call => call[1] === tag).length;
+    const prepared = await prepareDagBindings(cwd, workflow, 'codex', 'workflow-choice', config);
+    expect(diagnostics('agent.registry_loaded')).toBe(1);
+    expect(diagnostics('agent.resolved')).toBe(2);
+    noExecutionEffects();
+    // Malformed later files would make any hidden registry reload fail.
+    await writeFile(join(cwd, '.archon', 'agents', 'broken.md'), 'malformed');
+    await run(prepared);
+    expect(captured).toHaveBeenCalledTimes(2);
+    expect(diagnostics('agent.registry_loaded')).toBe(1);
+    expect(diagnostics('agent.resolved')).toBe(2);
+    expect(mockLoadContext).toHaveBeenCalledTimes(1);
+    expect(options().systemPrompt).toBe('WIKI+ORACLE CONTEXT BLOCK\n\nPrivate role.');
+    expect(options(1).systemPrompt).toBe('Private role.');
+    expect(
+      mockLogFn.mock.calls
+        .flat()
+        .some(value => typeof value === 'string' && value.includes('Private role.'))
+    ).toBe(false);
+  });
+
+  it('owns execution input copies across caller mutation during the lease read', async () => {
+    workflow.nodes = [{ id: 'work', prompt: 'Original task.', model: 'original-model' }];
+    config.envVars = { OWNED_TEST_VALUE: 'original-value' };
+    const prepared = await prepareDagBindings(cwd, workflow, 'codex', 'workflow-choice', config);
+    (deps.store.getRunAuthority as Mock<() => Promise<null>>).mockImplementation(async () => {
+      workflow.nodes[0].model = 'caller-mutation';
+      (workflow.nodes[0] as { prompt: string }).prompt = 'Changed task.';
+      config.envVars!.OWNED_TEST_VALUE = 'changed-value';
+      return null;
+    });
+    await run(prepared);
+    expect(options().model).toBe('original-model');
+    expect(options().env).toEqual({ OWNED_TEST_VALUE: 'original-value' });
+    expect((captured.mock.calls as unknown[][])[0][0]).toContain('Original task.');
+    expect((captured.mock.calls as unknown[][])[0][0]).not.toContain('Changed task.');
+  });
+
+  it('separates a real synthetic-looking node from the approval rejection binding', async () => {
+    workflow.nodes = [
+      { id: 'gate:on_reject', prompt: 'Real node.', model: 'real-node-choice' },
+      {
+        id: 'gate',
+        depends_on: ['gate:on_reject'],
+        approval: {
+          message: 'Approve?',
+          on_reject: { prompt: 'Rejection task.' },
+        },
+      },
+    ];
+    const prepared = await prepareDagBindings(cwd, workflow, 'codex', 'workflow-choice', config);
+    await run(
+      prepared,
+      undefined,
+      makeWorkflowRun('collision-run', {
+        metadata: {
+          approval: { type: 'approval', nodeId: 'gate', message: 'Approve?' },
+          rejection_reason: 'Fix.',
+        },
+      })
+    );
+    expect(captured).toHaveBeenCalledTimes(2);
+    expect(options().model).toBe('real-node-choice');
+    expect(options(1).model).toBe('workflow-choice');
+  });
+
+  it('preserves absent model properties and explicit empty tool restrictions', async () => {
+    await persona('Owned role.');
+    workflow.nodes = [{ id: 'work', prompt: 'Work.', persona: 'owned', allowed_tools: [] }];
+    const prepared = await prepareDagBindings(cwd, workflow, 'codex', undefined, config);
+    await executeDagWorkflow(
+      deps,
+      platform,
+      'no-model',
+      cwd,
+      workflow,
+      makeWorkflowRun(),
+      'codex',
+      undefined,
+      join(cwd, 'artifacts'),
+      join(cwd, 'logs'),
+      'main',
+      'docs/',
+      config,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      prepared
+    );
+    expect(Object.hasOwn(options(), 'model')).toBe(false);
+    expect((options().nodeConfig as Record<string, unknown>).allowed_tools).toEqual([]);
+    expect(options().assistantConfig).toEqual({ model: 'assistant-choice' });
+  });
+
+  for (const kind of ['prompt', 'loop']) {
+    for (const withOverride of [false, true]) {
+      it(`ordinary ${kind} availability failover preserves selected model asymmetry with override=${withOverride}`, async () => {
+        workflow.nodes = [
+          {
+            id: 'work',
+            provider: 'claude',
+            model: 'primary-node-choice',
+            failover_provider: 'codex',
+            ...(kind === 'loop'
+              ? { loop: { prompt: 'Loop.', until: 'COMPLETE', max_iterations: 1 } }
+              : { prompt: 'Work.', retry: { max_attempts: 1, delay_ms: 1000 } }),
+          } as DagNode,
+        ];
+        let queryCalls = 0;
+        const transport = mock(async function* () {
+          if (queryCalls++ === 0) throw new Error('network connection lost');
+          yield { type: 'assistant' as const, content: '<promise>COMPLETE</promise>' };
+          yield { type: 'result' as const, sessionId: 'ordinary-failover-fake' };
+        });
+        deps.getAgentProvider = mock((provider: string) => ({
+          sendQuery: transport,
+          getType: () => provider,
+          getCapabilities: mockClaudeCapabilities,
+        }));
+        await executeDagWorkflow(
+          deps,
+          platform,
+          'ordinary-failover',
+          cwd,
+          workflow,
+          makeWorkflowRun(),
+          'claude',
+          'workflow-choice',
+          join(cwd, 'artifacts'),
+          join(cwd, 'logs'),
+          'main',
+          'docs/',
+          config,
+          undefined,
+          undefined,
+          undefined,
+          withOverride
+            ? { nodes: { work: { provider: 'claude', model: 'primary-override' } } }
+            : undefined
+        );
+        expect(transport).toHaveBeenCalledTimes(2);
+        const secondOptions = (transport.mock.calls as unknown[][]).at(-1)![3] as Record<
+          string,
+          unknown
+        >;
+        expect(secondOptions.model).toBe(
+          kind === 'prompt' && withOverride ? 'primary-override' : 'assistant-choice'
+        );
+        const factoryCalls = (deps.getAgentProvider as Mock<(provider: string) => unknown>).mock
+          .calls;
+        expect(factoryCalls.map(call => call[0])).toEqual([
+          'claude',
+          kind === 'prompt' && withOverride ? 'claude' : 'codex',
+        ]);
+        expect(deps.store.createWorkflowEvent).toHaveBeenCalledWith(
+          expect.objectContaining({ event_type: 'node_failover' })
+        );
+      });
+    }
+  }
+
+  for (const kind of ['prompt', 'loop']) {
+    for (const failover of [undefined, 'codex']) {
+      it(`prepared ${kind} quota exhaustion with target=${String(failover)} waits without a failover factory call`, async () => {
+        workflow.nodes = [
+          {
+            id: 'work',
+            failover_provider: failover,
+            ...(kind === 'loop'
+              ? { loop: { prompt: 'Loop.', until: 'COMPLETE', max_iterations: 1 } }
+              : { prompt: 'Work.' }),
+          } as DagNode,
+        ];
+        const transport = mock(async function* () {
+          yield {
+            type: 'result' as const,
+            sessionId: 'quota-fake',
+            isError: true,
+            errorSubtype: 'rate_limit_error',
+            errors: ['quota exhausted; resets later'],
+            tokens: { input: 0, output: 0, total: 0 },
+            cost: 0,
+          };
+        });
+        deps.getAgentProvider = mock(() => ({
+          sendQuery: transport,
+          getType: () => 'codex',
+          getCapabilities: mockCodexCapabilities,
+        }));
+        (deps.store.scheduleProviderWait as Mock<() => Promise<boolean>>).mockResolvedValue(true);
+        (deps.store.upsertRunOutcome as Mock<() => Promise<boolean>>).mockResolvedValue(true);
+        const prepared = await prepareDagBindings(
+          cwd,
+          workflow,
+          'codex',
+          'workflow-choice',
+          config
+        );
+        noExecutionEffects();
+        await run(prepared);
+        expect(transport).toHaveBeenCalledTimes(1);
+        expect(deps.getAgentProvider).toHaveBeenCalledTimes(1);
+        expect(deps.store.scheduleProviderWait).toHaveBeenCalledWith(
+          expect.objectContaining({ provider: 'codex', reasonCode: 'provider_quota_wait' })
+        );
+        const events = (deps.store.createWorkflowEvent as Mock<() => Promise<void>>).mock
+          .calls as unknown[][];
+        expect(
+          events.some(call => (call[0] as { event_type: string }).event_type === 'node_failover')
+        ).toBe(false);
+      });
+    }
+  }
+
+  it('ordinary prompt completes assistant lookup and canonicalization after context loading', async () => {
+    const alias = 'binding-timing-alias';
+    registerProviderAlias(alias, 'codex');
+    await writeFile(
+      join(cwd, '.archon', 'agents', 'owned.md'),
+      '---\nname: owned\ncontext:\n  oracle:\n    - timing-test\n---\nTiming role.'
+    );
+    workflow.nodes = [{ id: 'work', prompt: 'Work.', provider: alias, persona: 'owned' }];
+    config.assistants[alias] = { model: 'before-context' };
+    config.envVars = { TIMING_OPTION: 'before-context' };
+    const beforeContextConfig = structuredClone(config);
+    mockLoadContext.mockImplementation(async () => {
+      expect(
+        (mockLogFn.mock.calls as unknown[][]).filter(call => call[1] === 'agent.resolved')
+      ).toHaveLength(1);
+      config.envVars = { TIMING_OPTION: 'after-context' };
+      config.assistants[alias] = { model: 'after-context' };
+      clearRegistry();
+      registerBuiltinProviders();
+      registerProviderAlias(alias, 'claude');
+      return 'TIMING CONTEXT';
+    });
+    try {
+      await run();
+      expect(captured).toHaveBeenCalledTimes(1);
+      expect(options().model).toBe('before-context');
+      expect(options().assistantConfig).toEqual({ model: 'after-context' });
+      expect(options().env).toEqual({ TIMING_OPTION: 'after-context' });
+      expect(
+        (mockLogFn.mock.calls as unknown[][]).filter(call => call[1] === 'agent.resolved')
+      ).toHaveLength(1);
+      expect((options().nodeConfig as Record<string, unknown>).systemPrompt).toBe(
+        'TIMING CONTEXT\n\nTiming role.'
+      );
+      expect(deps.getAgentProvider).toHaveBeenCalledWith('claude');
+      expect(options().systemPrompt).toBe('TIMING CONTEXT\n\nTiming role.');
+    } finally {
+      config = beforeContextConfig;
+      mockLoadContext.mockImplementation(() => Promise.resolve('WIKI+ORACLE CONTEXT BLOCK'));
+      clearRegistry();
+      registerBuiltinProviders();
+    }
+  });
+
+  it('ordinary loop captures static options after factory construction but before awaited registry resolution', async () => {
+    await persona('Loop timing role.');
+    workflow.nodes = [
+      {
+        id: 'work',
+        persona: 'owned',
+        loop: { prompt: 'Loop.', until: 'COMPLETE', max_iterations: 1 },
+      },
+    ];
+    config.envVars = { LOOP_OPTION: 'before-registry' };
+    const realLoad = agentRegistry.loadAgentRegistry;
+    const loader = spyOn(agentRegistry, 'loadAgentRegistry').mockImplementation(async directory => {
+      expect(deps.getAgentProvider).toHaveBeenCalledTimes(1);
+      const registry = await realLoad(directory);
+      config.assistants.codex = { model: 'after-registry' };
+      config.envVars = { LOOP_OPTION: 'after-registry' };
+      return registry;
+    });
+    try {
+      await run();
+      expect(captured).toHaveBeenCalledTimes(1);
+      expect(options().assistantConfig).toEqual({ model: 'assistant-choice' });
+      expect(options().env).toEqual({ LOOP_OPTION: 'before-registry' });
+      expect(options().model).toBeUndefined();
+      expect(Object.hasOwn(options(), 'model')).toBe(true);
+    } finally {
+      loader.mockRestore();
+    }
+  });
+
+  it('retries a prepared prompt using its selected binding without rereading a changed persona', async () => {
+    await persona('Retry selected role.');
+    workflow.nodes = [{ id: 'work', prompt: 'Work.', persona: 'owned' }];
+    const prepared = await prepareDagBindings(cwd, workflow, 'codex', 'workflow-choice', config);
+    let attempts = 0;
+    const retryTransport = mock(async function* () {
+      if (attempts++ === 0) {
+        await persona('Changed incompatible role.', 'opus');
+        yield {
+          type: 'result' as const,
+          isError: true,
+          errorSubtype: 'success',
+          errors: ['validator rejected response'],
+          tokens: { input: 1, output: 1, total: 2 },
+          cost: 0.01,
+        };
+        return;
+      }
+      yield { type: 'assistant' as const, content: 'Completed work.' };
+      yield { type: 'result' as const, sessionId: 'retry-fake' };
+    });
+    deps.getAgentProvider = mock(() => ({
+      sendQuery: retryTransport,
+      getType: () => 'codex',
+      getCapabilities: mockCodexCapabilities,
+    }));
+    await run(prepared);
+    expect(retryTransport).toHaveBeenCalledTimes(2);
+    for (const call of retryTransport.mock.calls as unknown[][]) {
+      expect((call[3] as Record<string, unknown>).model).toBe('workflow-choice');
+      expect((call[3] as Record<string, unknown>).systemPrompt).toBe('Retry selected role.');
+    }
+    expect(
+      (mockLogFn.mock.calls as unknown[][]).filter(call => call[1] === 'agent.resolved')
+    ).toHaveLength(1);
+    expect(deps.store.completeWorkflowRun).toHaveBeenCalled();
+  });
+
+  it('prepared context decoration retains captured options and isolates transport mutations from later use', async () => {
+    await writeFile(
+      join(cwd, '.archon', 'agents', 'owned.md'),
+      '---\nname: owned\ncontext:\n  oracle:\n    - owned-test-query\n---\nCaptured role.'
+    );
+    workflow.nodes = [{ id: 'work', prompt: 'Work.', persona: 'owned' }];
+    config.envVars = { CAPTURED_OPTION: 'captured-value' };
+    const originalConfig = structuredClone(config);
+    const prepared = await prepareDagBindings(cwd, workflow, 'codex', 'workflow-choice', config);
+    mockLoadContext.mockImplementation(async () => {
+      config.assistants.codex = { model: 'context-mutation' };
+      config.envVars = { CAPTURED_OPTION: 'context-mutation' };
+      return 'CAPTURED CONTEXT';
+    });
+    try {
+      await run(prepared);
+      expect(options().assistantConfig).toEqual({ model: 'assistant-choice' });
+      expect(options().env).toEqual({ CAPTURED_OPTION: 'captured-value' });
+      expect(options().systemPrompt).toBe('CAPTURED CONTEXT\n\nCaptured role.');
+      (options().assistantConfig as Record<string, unknown>).model = 'transport-mutation';
+      (options().nodeConfig as Record<string, unknown>).systemPrompt = 'transport-mutation';
+      config = structuredClone(originalConfig);
+      await run(prepared);
+      expect(options(1).assistantConfig).toEqual({ model: 'assistant-choice' });
+      expect((options(1).nodeConfig as Record<string, unknown>).systemPrompt).toBe(
+        'CAPTURED CONTEXT\n\nCaptured role.'
+      );
+    } finally {
+      config = originalConfig;
+      mockLoadContext.mockImplementation(() => Promise.resolve('WIKI+ORACLE CONTEXT BLOCK'));
+    }
+  });
+
+  for (const kind of ['prompt', 'command']) {
+    for (const replacedField of ['systemPrompt', 'allowed_tools']) {
+      it(`ordinary ${kind} preserves pre-registry capture when ${replacedField} is replaced`, async () => {
+        await persona('Registry timing role.');
+        await writeFile(join(cwd, '.archon', 'commands', 'registry-timing.md'), 'Command body.');
+        const originalAllowedTools: string[] = [];
+        const selectedNode = {
+          id: 'work',
+          persona: 'owned',
+          systemPrompt: 'Before registry.',
+          allowed_tools: originalAllowedTools,
+          ...(kind === 'command' ? { command: 'registry-timing' } : { prompt: 'Work.' }),
+        } as DagNode;
+        workflow.nodes = [selectedNode];
+        const realLoad = agentRegistry.loadAgentRegistry;
+        const loader = spyOn(agentRegistry, 'loadAgentRegistry').mockImplementation(
+          async directory => {
+            expect(deps.getAgentProvider).not.toHaveBeenCalled();
+            const registry = await realLoad(directory);
+            if (replacedField === 'systemPrompt') selectedNode.systemPrompt = 'After registry.';
+            else selectedNode.allowed_tools = undefined;
+            return registry;
+          }
+        );
+        try {
+          await run();
+          expect(loader).toHaveBeenCalledTimes(1);
+          expect(captured).toHaveBeenCalledTimes(1);
+          const nodeConfig = options().nodeConfig as Record<string, unknown>;
+          expect(options().systemPrompt).toBe('Registry timing role.\n\nBefore registry.');
+          expect(nodeConfig.systemPrompt).toBe('Registry timing role.\n\nBefore registry.');
+          expect(nodeConfig.allowed_tools).toEqual([]);
+          expect(nodeConfig.allowed_tools).toBe(originalAllowedTools);
+          expect(selectedNode.systemPrompt).toBe(
+            replacedField === 'systemPrompt' ? 'After registry.' : 'Before registry.'
+          );
+          expect(selectedNode.allowed_tools).toBe(
+            replacedField === 'allowed_tools' ? undefined : originalAllowedTools
+          );
+        } finally {
+          loader.mockRestore();
+          selectedNode.systemPrompt = 'Before registry.';
+          selectedNode.allowed_tools = originalAllowedTools;
+        }
+      });
+    }
+  }
+
+  it('leaves missing and same-provider quota targets as wait without preparation attempts', async () => {
+    for (const failover of [undefined, 'codex']) {
+      workflow.nodes = [{ id: 'work', prompt: 'Work.', failover_provider: failover }];
+      await prepareDagBindings(cwd, workflow, 'codex', 'workflow-choice', config);
+    }
+    noExecutionEffects();
+  });
+
+  describe('v2 literal provider identity', () => {
+    it('admits only the two exact literals before alias resolution', () => {
+      for (const id of ['codex', 'codex-native-strict'])
+        expect(isCodexOnlyV2ProviderId(id)).toBe(true);
+      for (const id of [
+        undefined,
+        null,
+        false,
+        true,
+        0,
+        {},
+        [],
+        '',
+        'Codex',
+        'codex ',
+        ' codex',
+        'codex-opr',
+        'codex-native-strict-extra',
+        'claude',
+      ]) {
+        expect(isCodexOnlyV2ProviderId(id)).toBe(false);
+      }
+    });
+    for (const provider of ['codex', 'codex-native-strict']) {
+      it(`admits the literal ${provider} without changing the declaration`, async () => {
+        workflow.nodes = [{ id: 'work', prompt: 'Work.', provider }];
+        const original = structuredClone(workflow);
+        const handle = await prepareDagBindings(
+          cwd,
+          workflow,
+          provider,
+          'workflow-choice',
+          config,
+          undefined,
+          'codex-only-v2'
+        );
+        expect(Object.isFrozen(handle)).toBe(true);
+        expect(workflow).toEqual(original);
+        noExecutionEffects();
+      });
+    }
+
+    for (const policy of [
+      undefined,
+      null,
+      false,
+      true,
+      0,
+      1,
+      '',
+      'codex-only-v1',
+      'CODEX-ONLY-V2',
+      {},
+      [],
+    ]) {
+      if (policy === undefined) continue;
+      it(`rejects invalid policy ${JSON.stringify(policy)} before cloning or reading the registry`, async () => {
+        // A clone failure would hide an incorrectly ordered policy check.
+        const uncloneable = { ...config, testOnlyFunction: () => undefined };
+        const loader = spyOn(agentRegistry, 'loadAgentRegistry');
+        try {
+          await expect(
+            prepareDagBindings(
+              cwd,
+              workflow,
+              'codex',
+              undefined,
+              uncloneable,
+              undefined,
+              policy as 'codex-only-v2'
+            )
+          ).rejects.toThrow('identity_policy');
+          expect(loader).not.toHaveBeenCalled();
+          noExecutionEffects();
+        } finally {
+          loader.mockRestore();
+        }
+      });
+    }
+
+    for (const explicitUndefined of [false, true]) {
+      it(`retains default strict refusal with explicit undefined=${explicitUndefined}`, async () => {
+        workflow.nodes = [{ id: 'work', prompt: 'Work.', provider: 'codex-native-strict' }];
+        const pending = explicitUndefined
+          ? prepareDagBindings(cwd, workflow, 'codex', undefined, config, undefined, undefined)
+          : prepareDagBindings(cwd, workflow, 'codex', undefined, config);
+        await expect(pending).rejects.toThrow('exact logical codex');
+        noExecutionEffects();
+      });
+    }
+
+    const forbiddenIds: unknown[] = [
+      '',
+      'Codex',
+      'CODEX',
+      ' codex',
+      'codex ',
+      'codex-native-strict ',
+      'codex-native-strict-extra',
+      'codex-opr',
+      'claude',
+      'unknown',
+      null,
+      false,
+      0,
+      {},
+    ];
+    for (const forbidden of forbiddenIds) {
+      it(`refuses raw declaration ${JSON.stringify(forbidden)} even when resolution or node type hides it`, async () => {
+        const id = forbidden as string;
+        const base = { name: 'literal-matrix', nodes: [{ id: 'work', prompt: 'Work.' }] };
+        const cases: {
+          workflow: DagBindingWorkflow;
+          provider?: string;
+          override?: import('./model-override').ModelOverride;
+        }[] = [
+          { workflow: { ...base, provider: id } as DagBindingWorkflow },
+          { workflow: base, provider: id },
+          { workflow: { ...base, failover_provider: id } },
+          { workflow: base, override: { workflow: { provider: id, model: 'override' } } },
+          {
+            workflow: {
+              ...base,
+              nodes: [{ id: 'work', prompt: 'Work.', provider: id, when: 'false' }],
+            },
+          },
+          {
+            workflow: { ...base, nodes: [{ id: 'work', prompt: 'Work.', failover_provider: id }] },
+          },
+          { workflow: base, override: { nodes: { work: { provider: id, model: 'override' } } } },
+          {
+            workflow: {
+              ...base,
+              nodes: [{ id: 'work', bash: 'echo safe', provider: id } as DagNode],
+            },
+          },
+          {
+            workflow: {
+              ...base,
+              nodes: [{ id: 'work', cancel: 'safe', provider: id } as unknown as DagNode],
+            },
+          },
+          {
+            workflow: {
+              ...base,
+              nodes: [{ id: 'work', script: 'safe', provider: id } as unknown as DagNode],
+            },
+          },
+          {
+            workflow: {
+              ...base,
+              nodes: [
+                {
+                  id: 'work',
+                  evidence: { kind: 'manifest_v2' },
+                  provider: id,
+                } as unknown as DagNode,
+              ],
+            },
+          },
+          {
+            workflow: {
+              ...base,
+              nodes: [
+                {
+                  id: 'work',
+                  approval: { message: 'Approve?', on_reject: { prompt: 'Fix.' } },
+                  provider: id,
+                } as DagNode,
+              ],
+            },
+          },
+          {
+            workflow: { ...base, nodes: [{ id: 'work', approval: { message: 'Approve?' } }] },
+            override: { nodes: { work: { provider: id, model: 'override' } } },
+          },
+          {
+            workflow: {
+              ...base,
+              nodes: [
+                { id: 'work', approval: { message: 'Approve?', on_reject: { prompt: 'Fix.' } } },
+              ],
+            },
+            override: { nodes: { 'work:on_reject': { provider: id, model: 'override' } } },
+          },
+          {
+            workflow: {
+              ...base,
+              nodes: [{ id: 'work', bash: 'echo safe', failover_provider: id } as DagNode],
+            },
+          },
+        ];
+        for (const candidate of cases) {
+          await expect(
+            prepareDagBindings(
+              cwd,
+              candidate.workflow,
+              Object.hasOwn(candidate, 'provider') ? candidate.provider! : 'codex',
+              'workflow-choice',
+              config,
+              candidate.override,
+              'codex-only-v2'
+            )
+          ).rejects.toThrow('prepared_dag_bindings');
+        }
+        noExecutionEffects();
+      });
+    }
+
+    it('checks override providers that have no executable owner and permits undefined inheritance', async () => {
+      for (const provider of ['codex', 'codex-native-strict', undefined]) {
+        workflow = {
+          name: 'raw-root',
+          provider,
+          nodes: [
+            { id: 'work', prompt: 'Work.', provider: undefined, failover_provider: undefined },
+          ],
+        } as DagBindingWorkflow;
+        const handle = await prepareDagBindings(
+          cwd,
+          workflow,
+          'codex',
+          undefined,
+          config,
+          { nodes: { unused: { provider, model: 'unused' } } },
+          'codex-only-v2'
+        );
+        expect(Object.isFrozen(handle)).toBe(true);
+      }
+      await expect(
+        prepareDagBindings(
+          cwd,
+          workflow,
+          'codex',
+          undefined,
+          config,
+          { nodes: { unused: { provider: 'claude', model: 'unused' } } },
+          'codex-only-v2'
+        )
+      ).rejects.toThrow('prepared_dag_bindings');
+      noExecutionEffects();
+    });
+
+    it('accepts literal declarations on skipped and synthetic owners without inheriting their identity', async () => {
+      workflow = {
+        name: 'skipped-identities',
+        provider: 'codex-native-strict',
+        failover_provider: 'codex-native-strict',
+        nodes: [
+          { id: 'shell', bash: 'echo safe', provider: 'codex-native-strict' } as DagNode,
+          { id: 'script', script: 'safe', provider: 'codex-native-strict' } as unknown as DagNode,
+          {
+            id: 'cancel',
+            cancel: 'safe',
+            provider: 'codex-native-strict',
+          } as unknown as DagNode,
+          {
+            id: 'evidence',
+            evidence: { kind: 'manifest_v2' },
+            provider: 'codex-native-strict',
+          } as unknown as DagNode,
+          {
+            id: 'gate',
+            provider: 'codex-native-strict',
+            persona: 'missing',
+            approval: { message: 'Approve?', on_reject: { prompt: 'Fix.' } },
+          } as DagNode,
+        ],
+      } as DagBindingWorkflow;
+      const handle = await prepareDagBindings(
+        cwd,
+        workflow,
+        'codex',
+        'workflow-choice',
+        config,
+        { nodes: { shell: { provider: 'codex-native-strict', model: 'unused' } } },
+        'codex-only-v2'
+      );
+      expect(describePreparedDagBindings(handle)).toEqual([
+        expect.objectContaining({
+          ownerIndex: 4,
+          ownerNodeId: 'gate',
+          role: 'approval-rejection',
+          declaredProvider: 'codex',
+          effectiveProvider: 'codex',
+          requestModel: { kind: 'value', value: 'workflow-choice' },
+        }),
+      ]);
+      noExecutionEffects();
+    });
+
+    for (const kind of ['prompt', 'loop']) {
+      it(`refuses a forbidden canonical ${kind} identity after a registry change without constructing providers`, async () => {
+        workflow.nodes = [
+          {
+            id: 'work',
+            provider: 'codex-native-strict',
+            ...(kind === 'loop'
+              ? { loop: { prompt: 'Loop.', until: 'COMPLETE', max_iterations: 1 } }
+              : { prompt: 'Work.' }),
+          } as DagNode,
+        ];
+        const realLoad = agentRegistry.loadAgentRegistry;
+        const claude = getRegistration('claude');
+        const loader = spyOn(agentRegistry, 'loadAgentRegistry').mockImplementation(
+          async directory => {
+            const registry = await realLoad(directory);
+            clearRegistry();
+            registerProvider(claude);
+            registerProviderAlias('codex-native-strict', 'claude');
+            return registry;
+          }
+        );
+        try {
+          await expect(
+            prepareDagBindings(
+              cwd,
+              workflow,
+              'codex',
+              'workflow-choice',
+              config,
+              undefined,
+              'codex-only-v2'
+            )
+          ).rejects.toThrow('prepared_dag_bindings');
+          noExecutionEffects();
+        } finally {
+          loader.mockRestore();
+          clearRegistry();
+          registerBuiltinProviders();
+        }
+      });
+    }
+  });
+
+  describe('v2 strict binding parity', () => {
+    async function prepare(
+      override?: import('./model-override').ModelOverride,
+      model: string | undefined = 'workflow-choice'
+    ): Promise<PreparedDagBindings> {
+      return prepareDagBindings(cwd, workflow, 'codex', model, config, override, 'codex-only-v2');
+    }
+
+    it('rejects forged, copied and default-policy handles without reinterpreting them', async () => {
+      const legacy = await prepareDagBindings(cwd, workflow, 'codex', 'workflow-choice', config);
+      const v2 = await prepare();
+      for (const handle of [{}, { ...v2 }, legacy]) {
+        expect(() => describePreparedDagBindings(handle as PreparedDagBindings)).toThrow(
+          'prepared_dag_bindings'
+        );
+      }
+      expect(describePreparedDagBindings(v2)).toHaveLength(1);
+      noExecutionEffects();
+    });
+
+    for (const provider of ['codex', 'codex-native-strict']) {
+      for (const kind of ['prompt', 'command', 'loop']) {
+        for (const withOverride of [false, true]) {
+          it(`preserves original ${provider} ${kind} persona/options with override=${withOverride}`, async () => {
+            await persona('PRIVATE parity role.');
+            await writeFile(join(cwd, '.archon', 'commands', 'parity.md'), 'Command body.');
+            config.assistants.codex = { model: 'ordinary-assistant', parityMarker: 'ordinary-key' };
+            config.assistants['codex-native-strict'] = {
+              model: 'strict-assistant',
+              parityMarker: 'strict-key',
+            };
+            workflow = {
+              name: 'parity',
+              effort: 'high',
+              nodes: [
+                {
+                  id: 'work',
+                  provider,
+                  persona: 'owned',
+                  model: 'node-choice',
+                  systemPrompt: 'Node role.',
+                  ...(kind === 'loop'
+                    ? { loop: { prompt: 'Loop.', until: 'COMPLETE', max_iterations: 1 } }
+                    : kind === 'command'
+                      ? { command: 'parity' }
+                      : { prompt: 'Work.' }),
+                } as DagNode,
+              ],
+            };
+            const override = withOverride
+              ? { nodes: { work: { provider, model: 'override-choice' } } }
+              : undefined;
+            const handle = await prepare(override);
+            const rows = describePreparedDagBindings(handle);
+            const selectedModel = withOverride ? 'override-choice' : 'node-choice';
+            const loopUndefined = kind === 'loop' && provider === 'codex';
+            expect(rows).toEqual([
+              {
+                ownerIndex: 0,
+                ownerNodeId: 'work',
+                role: 'primary',
+                declaredProvider: provider,
+                effectiveProvider: provider,
+                canonicalProvider: provider,
+                factoryRequestedProvider: provider,
+                logicalProvider: 'codex',
+                requiredTransport: 'codex-native-strict',
+                prePersonaModel: { kind: 'value', value: selectedModel },
+                resolvedModel: loopUndefined
+                  ? { kind: 'undefined' }
+                  : { kind: 'value', value: selectedModel },
+                declaredModel: { kind: 'value', value: selectedModel },
+                requestModel: loopUndefined
+                  ? { kind: 'undefined' }
+                  : { kind: 'value', value: selectedModel },
+              },
+            ]);
+            noExecutionEffects();
+            await run(handle, override);
+            expect(captured).toHaveBeenCalledTimes(1);
+            expect(deps.getAgentProvider).toHaveBeenCalledWith(provider);
+            expect(Object.hasOwn(options(), 'model')).toBe(true);
+            expect(options().model).toBe(loopUndefined ? undefined : selectedModel);
+            expect(options().assistantConfig).toEqual(config.assistants[provider]);
+            expect(options().systemPrompt).toBe('PRIVATE parity role.\n\nNode role.');
+            expect((options().nodeConfig as Record<string, unknown>).effort).toBe('high');
+          });
+        }
+      }
+    }
+
+    for (const provider of ['codex', 'codex-native-strict']) {
+      it(`preserves ${provider} workflow override and assistant selection without rewriting raw keys`, async () => {
+        config.assistants.codex = { model: 'ordinary-assistant' };
+        config.assistants['codex-native-strict'] = { model: 'strict-assistant' };
+        workflow.nodes = [{ id: 'work', prompt: 'Work.', provider }];
+        const selected = provider === 'codex' ? 'workflow-choice' : 'strict-assistant';
+        const handle = await prepare();
+        expect(describePreparedDagBindings(handle)[0].prePersonaModel).toEqual({
+          kind: 'value',
+          value: selected,
+        });
+        await run(handle);
+        expect(options().model).toBe(selected);
+        const override = { workflow: { provider, model: 'workflow-override' } };
+        const overridden = await prepare(override);
+        expect(describePreparedDagBindings(overridden)[0].requestModel).toEqual({
+          kind: 'value',
+          value: 'workflow-override',
+        });
+        await run(overridden, override);
+        expect(options(1).model).toBe('workflow-override');
+        expect(options(1).assistantConfig).toEqual(config.assistants[provider]);
+      });
+    }
+
+    it('records the inherited declaration separately from an effective node override', async () => {
+      workflow.nodes = [{ id: 'work', prompt: 'Work.' }];
+      const override = {
+        nodes: { work: { provider: 'codex-native-strict', model: 'node-override' } },
+      };
+      const handle = await prepare(override);
+      expect(describePreparedDagBindings(handle)[0]).toMatchObject({
+        declaredProvider: 'codex',
+        effectiveProvider: 'codex-native-strict',
+        canonicalProvider: 'codex-native-strict',
+        factoryRequestedProvider: 'codex-native-strict',
+      });
+      await run(handle, override);
+      expect(deps.getAgentProvider).toHaveBeenCalledWith('codex-native-strict');
+      expect(options().model).toBe('node-override');
+    });
+
+    for (const provider of ['codex', 'codex-native-strict']) {
+      for (const kind of ['prompt', 'loop']) {
+        it(`retains pinned-persona refusal for ${provider} ${kind} and the existing prompt override exception`, async () => {
+          await persona('Pinned role.', 'opus');
+          workflow.nodes = [
+            {
+              id: 'work',
+              provider,
+              persona: 'owned',
+              ...(kind === 'loop'
+                ? { loop: { prompt: 'Loop.', until: 'COMPLETE', max_iterations: 1 } }
+                : { prompt: 'Work.' }),
+            } as DagNode,
+          ];
+          await expect(prepare()).rejects.toThrow("must not declare 'model:'");
+          const override = { nodes: { work: { provider, model: 'override-choice' } } };
+          if (kind === 'loop')
+            await expect(prepare(override)).rejects.toThrow("must not declare 'model:'");
+          else {
+            const handle = await prepare(override);
+            expect(describePreparedDagBindings(handle)[0].requestModel).toEqual({
+              kind: 'value',
+              value: 'override-choice',
+            });
+            await run(handle, override);
+            expect(options().model).toBe('override-choice');
+          }
+        });
+      }
+    }
+
+    it('distinguishes absent requests from own undefined and exact empty strings without changing options', async () => {
+      config.assistants = { codex: {} };
+      workflow.nodes = [
+        { id: 'absent', prompt: 'Work.' },
+        {
+          id: 'undefined',
+          depends_on: ['absent'],
+          persona: 'owned',
+          loop: { prompt: 'Loop.', until: 'COMPLETE', max_iterations: 1 },
+        },
+        { id: 'empty', depends_on: ['undefined'], prompt: 'Work.', model: '' },
+      ];
+      await persona('Unpinned role.');
+      const handle = await prepareDagBindings(
+        cwd,
+        workflow,
+        'codex',
+        undefined,
+        config,
+        undefined,
+        'codex-only-v2'
+      );
+      const rows = describePreparedDagBindings(handle);
+      expect(rows[0]).toMatchObject({
+        prePersonaModel: { kind: 'undefined' },
+        resolvedModel: { kind: 'undefined' },
+        declaredModel: { kind: 'undefined' },
+        requestModel: { kind: 'absent' },
+      });
+      expect(rows[1]).toMatchObject({
+        prePersonaModel: { kind: 'undefined' },
+        resolvedModel: { kind: 'undefined' },
+        declaredModel: { kind: 'undefined' },
+        requestModel: { kind: 'undefined' },
+      });
+      expect(rows[2]).toMatchObject({
+        prePersonaModel: { kind: 'value', value: '' },
+        resolvedModel: { kind: 'value', value: '' },
+        declaredModel: { kind: 'value', value: '' },
+        requestModel: { kind: 'absent' },
+      });
+      await executeDagWorkflow(
+        deps,
+        platform,
+        'presence',
+        cwd,
+        workflow,
+        makeWorkflowRun(),
+        'codex',
+        undefined,
+        join(cwd, 'artifacts'),
+        join(cwd, 'logs'),
+        'main',
+        'docs/',
+        config,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        handle
+      );
+      expect(Object.hasOwn(options(0), 'model')).toBe(false);
+      expect(Object.hasOwn(options(1), 'model')).toBe(true);
+      expect(options(1).model).toBeUndefined();
+      expect(Object.hasOwn(options(2), 'model')).toBe(false);
+      expect(JSON.parse(JSON.stringify(rows))).toEqual(rows);
+      expect(rows[0].requestModel).not.toEqual(rows[1].requestModel);
+    });
+
+    for (const invalidModel of [null, 0, false, {}, []]) {
+      it(`refuses non-string evidence model ${JSON.stringify(invalidModel)} without coercion`, async () => {
+        const handle = await prepare({ nodes: { work: { model: invalidModel as string } } });
+        expect(() => describePreparedDagBindings(handle)).toThrow('model');
+        noExecutionEffects();
+      });
+    }
+
+    it('orders owner indexes and roles and separates synthetic collisions without leaking owner identity', async () => {
+      workflow.nodes = [
+        {
+          id: 'first',
+          prompt: 'Work.',
+          provider: 'codex',
+          failover_provider: 'codex-native-strict',
+          failover_model: 'failover-choice',
+        },
+        {
+          id: 'gate:on_reject',
+          depends_on: ['first'],
+          prompt: 'Real node.',
+          provider: 'codex-native-strict',
+          model: 'real-node',
+        },
+        {
+          id: 'gate',
+          depends_on: ['gate:on_reject'],
+          provider: 'codex-native-strict',
+          persona: 'missing',
+          approval: { message: 'Approve?', on_reject: { prompt: 'Fix.' } },
+        } as DagNode,
+      ];
+      const handle = await prepare();
+      const rows = describePreparedDagBindings(handle);
+      expect(rows.map(row => [row.ownerIndex, row.ownerNodeId, row.role])).toEqual([
+        [0, 'first', 'primary'],
+        [0, 'first', 'availability'],
+        [0, 'first', 'quota'],
+        [1, 'gate:on_reject', 'primary'],
+        [2, 'gate', 'approval-rejection'],
+      ]);
+      expect(rows[1]).toMatchObject({
+        declaredProvider: 'codex-native-strict',
+        requestModel: { kind: 'value', value: 'failover-choice' },
+      });
+      expect(rows[3]).toMatchObject({
+        declaredProvider: 'codex-native-strict',
+        requestModel: { kind: 'value', value: 'real-node' },
+      });
+      expect(rows[4]).toMatchObject({
+        declaredProvider: 'codex',
+        effectiveProvider: 'codex',
+        requestModel: { kind: 'value', value: 'workflow-choice' },
+      });
+      await run(
+        handle,
+        undefined,
+        makeWorkflowRun('v2-collision', {
+          metadata: {
+            approval: { type: 'approval', nodeId: 'gate', message: 'Approve?' },
+            rejection_reason: 'Fix.',
+          },
+        })
+      );
+      expect(captured).toHaveBeenCalledTimes(3);
+      expect(options(1).model).toBe('real-node');
+      expect(options(2).model).toBe('workflow-choice');
+      expect(options(2).systemPrompt).toBeUndefined();
+    });
+
+    for (const provider of ['codex', 'codex-native-strict']) {
+      for (const kind of ['prompt', 'loop']) {
+        it(`executes ${kind} availability failover to ${provider} with its original selected binding`, async () => {
+          const primaryProvider = provider === 'codex' ? 'codex-native-strict' : 'codex';
+          workflow.nodes = [
+            {
+              id: 'work',
+              provider: primaryProvider,
+              model: 'primary-choice',
+              failover_provider: provider,
+              failover_model: 'target-choice',
+              ...(kind === 'loop'
+                ? { loop: { prompt: 'Loop.', until: 'COMPLETE', max_iterations: 1 } }
+                : { prompt: 'Work.', retry: { max_attempts: 1, delay_ms: 1000 } }),
+            } as DagNode,
+          ];
+          const override = {
+            nodes: { work: { provider: primaryProvider, model: 'primary-override' } },
+          };
+          let attempts = 0;
+          const transport = mock(async function* () {
+            if (attempts++ === 0) throw new Error('network connection lost');
+            yield { type: 'assistant' as const, content: '<promise>COMPLETE</promise>' };
+            yield { type: 'result' as const, sessionId: 'parity-failover-fake' };
+          });
+          deps.getAgentProvider = mock((id: string) => ({
+            sendQuery: transport,
+            getType: () => id,
+            getCapabilities: mockCodexCapabilities,
+          }));
+          const handle = await prepare(override);
+          const rows = describePreparedDagBindings(handle);
+          expect(rows.map(row => row.role)).toEqual(['primary', 'availability', 'quota']);
+          expect(rows[1]).toMatchObject({
+            declaredProvider: provider,
+            effectiveProvider: kind === 'loop' ? provider : primaryProvider,
+            requestModel: {
+              kind: 'value',
+              value: kind === 'loop' ? 'target-choice' : 'primary-override',
+            },
+          });
+          await run(handle, override);
+          expect(transport).toHaveBeenCalledTimes(2);
+          expect(
+            (deps.getAgentProvider as Mock<(id: string) => unknown>).mock.calls.map(call => call[0])
+          ).toEqual([primaryProvider, kind === 'loop' ? provider : primaryProvider]);
+          expect(
+            ((transport.mock.calls as unknown[][])[1][3] as Record<string, unknown>).model
+          ).toBe(kind === 'loop' ? 'target-choice' : 'primary-override');
+        });
+      }
+    }
+
+    it('returns fresh deeply frozen JSON-safe snapshots using only captured private records', async () => {
+      await persona('PRIVATE body that must never be exposed.');
+      config.envVars = { PRIVATE_TEST_CREDENTIAL: 'private-value' };
+      workflow.nodes = [
+        {
+          id: 'work',
+          prompt: 'PRIVATE prompt.',
+          persona: 'owned',
+          provider: 'codex-native-strict',
+          model: 'assistant-choice',
+        },
+      ];
+      const handle = await prepare();
+      const loader = spyOn(agentRegistry, 'loadAgentRegistry');
+      const beforeLogs = mockLogFn.mock.calls.length;
+      try {
+        const first = describePreparedDagBindings(handle);
+        const second = describePreparedDagBindings(handle);
+        expect(first).toEqual(second);
+        expect(first).not.toBe(second);
+        expect(first[0]).not.toBe(second[0]);
+        expect(first[0].prePersonaModel).not.toBe(second[0].prePersonaModel);
+        expect(Object.isFrozen(first)).toBe(true);
+        for (const row of first) {
+          expect(Object.isFrozen(row)).toBe(true);
+          for (const key of [
+            'prePersonaModel',
+            'resolvedModel',
+            'declaredModel',
+            'requestModel',
+          ] as const) {
+            expect(Object.isFrozen(row[key])).toBe(true);
+          }
+        }
+        expect(Object.keys(first[0]).sort()).toEqual(
+          [
+            'ownerIndex',
+            'ownerNodeId',
+            'role',
+            'declaredProvider',
+            'effectiveProvider',
+            'canonicalProvider',
+            'factoryRequestedProvider',
+            'logicalProvider',
+            'requiredTransport',
+            'prePersonaModel',
+            'resolvedModel',
+            'declaredModel',
+            'requestModel',
+          ].sort()
+        );
+        expect(JSON.stringify(first)).not.toContain('PRIVATE');
+        expect(JSON.stringify(first)).not.toContain('private-value');
+        expect(Reflect.set(first[0], 'effectiveProvider', 'claude')).toBe(false);
+        expect(Reflect.set(first[0].requestModel, 'value', 'mutated')).toBe(false);
+        const copy = structuredClone(first);
+        (copy[0] as unknown as Record<string, unknown>).effectiveProvider = 'claude';
+        expect(describePreparedDagBindings(handle)).toEqual(second);
+        expect(loader).not.toHaveBeenCalled();
+        expect(mockLogFn.mock.calls.length).toBe(beforeLogs);
+        noExecutionEffects();
+        await run(handle);
+        expect(deps.getAgentProvider).toHaveBeenCalledWith('codex-native-strict');
+        expect(options().model).toBe('assistant-choice');
+        expect(options().systemPrompt).toBe('PRIVATE body that must never be exposed.');
+      } finally {
+        loader.mockRestore();
+      }
+    });
+
+    it('keeps projection as snapshot evidence while actual execution refuses stale input before lease', async () => {
+      const handle = await prepare();
+      const before = describePreparedDagBindings(handle);
+      workflow.nodes[0].model = 'caller-mutation';
+      expect(describePreparedDagBindings(handle)).toEqual(before);
+      await expect(run(handle)).rejects.toThrow('prepared_dag_bindings');
+      noExecutionEffects();
+    });
+
+    it('reuses the captured fresh registry after later file changes without accessor reloads', async () => {
+      workflow.nodes = [
+        {
+          id: 'work',
+          provider: 'codex-native-strict',
+          prompt: 'Work.',
+          persona: 'owned',
+          model: 'snapshot-choice',
+        },
+      ];
+      await persona('Captured strict role.');
+      const handle = await prepare();
+      const before = describePreparedDagBindings(handle);
+      await persona('Changed incompatible role.', 'opus');
+      expect(describePreparedDagBindings(handle)).toEqual(before);
+      await run(handle);
+      expect(options().systemPrompt).toBe('Captured strict role.');
+      expect(options().model).toBe('snapshot-choice');
+      await expect(prepare()).rejects.toThrow("must not declare 'model:'");
+    });
+
+    for (const drift of [
+      'cwd',
+      'config',
+      'override',
+      'workflow-provider',
+      'workflow-model',
+      'own-undefined',
+    ]) {
+      it(`preserves prelease ${drift} drift refusal for a v2 handle`, async () => {
+        const override = {
+          nodes: { work: { provider: 'codex-native-strict', model: 'strict-choice' } },
+        };
+        const handle = await prepare(override);
+        const originalCwd = cwd;
+        if (drift === 'cwd') cwd = join(cwd, 'changed');
+        if (drift === 'config') config.assistants.codex.model = 'changed';
+        if (drift === 'override') override.nodes.work.model = 'changed';
+        if (drift === 'own-undefined') workflow.nodes[0].systemPrompt = undefined;
+        try {
+          const pending =
+            drift === 'workflow-provider' || drift === 'workflow-model'
+              ? executeDagWorkflow(
+                  deps,
+                  platform,
+                  'v2-drift',
+                  cwd,
+                  workflow,
+                  makeWorkflowRun(),
+                  drift === 'workflow-provider' ? 'codex-native-strict' : 'codex',
+                  drift === 'workflow-model' ? undefined : 'workflow-choice',
+                  join(cwd, 'artifacts'),
+                  join(cwd, 'logs'),
+                  'main',
+                  'docs/',
+                  config,
+                  undefined,
+                  undefined,
+                  undefined,
+                  override,
+                  handle
+                )
+              : run(handle, override);
+          await expect(pending).rejects.toThrow('prepared_dag_bindings');
+          noExecutionEffects();
+        } finally {
+          cwd = originalCwd;
+        }
+      });
     }
   });
 });

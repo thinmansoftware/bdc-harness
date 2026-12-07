@@ -28,8 +28,10 @@
  * the route, submitting a live review, and merging remain separately gated.
  */
 import { checkGitHubWebhookSignature } from '@archon/adapters/forge/github/webhook-signature';
+import type { MergeHoldReleaseSubject } from '@archon/core/db/overseer';
 import { createLogger } from '@archon/paths';
 import type { JudgeLadderBreaker } from './judge-ladder-health';
+import { MERGE_HOLD_LABEL } from './merge-holds';
 
 const log = createLogger('overseer/pr-review-ingest');
 
@@ -70,11 +72,13 @@ export interface IngestResult {
 /** Minimal shape of the inbound pull_request webhook payload. */
 export interface PullRequestWebhookPayload {
   action?: string;
+  label?: { name?: string };
   number?: number;
   pull_request?: {
     number?: number;
     draft?: boolean;
     state?: string;
+    updated_at?: string;
     head?: { sha?: string; ref?: string };
     base?: { ref?: string; sha?: string };
     user?: { login?: string; type?: string };
@@ -406,6 +410,9 @@ export interface IngestDeps {
    * against this; a match is refused before any reviewer invocation.
    */
   reviewerIdentity: string;
+  recordHoldRelease?(
+    input: MergeHoldReleaseSubject & { removedAt: string }
+  ): Promise<string | null>;
   /** Prior review work for (owner, repo, prNumber), newest first. */
   listPriorReviewWork(input: {
     owner: string;
@@ -427,6 +434,7 @@ export interface IngestDeps {
     prNumber: number;
     headSha: string;
     baseRef: string;
+    baseSha?: string;
     author: string;
     repeatReason: string | null;
     headCiGreen: boolean;
@@ -629,6 +637,50 @@ export async function ingestPullRequestEvent(
   if (request.eventType !== 'pull_request') {
     return finishIgnored(deps, deliveryId, 'ignored_event', 'event_type_not_pull_request');
   }
+  if (
+    payload.action === 'unlabeled' &&
+    payload.label?.name === MERGE_HOLD_LABEL &&
+    deps.recordHoldRelease
+  ) {
+    const pr = payload.pull_request;
+    const owner = payload.repository?.owner?.login;
+    const repo = payload.repository?.name;
+    const fullName = payload.repository?.full_name;
+    const headSha = pr?.head?.sha;
+    if (
+      typeof owner !== 'string' ||
+      typeof repo !== 'string' ||
+      typeof fullName !== 'string' ||
+      fullName.toLowerCase() !== `${owner}/${repo}`.toLowerCase() ||
+      pr?.state !== 'open' ||
+      pr.draft ||
+      typeof pr.number !== 'number' ||
+      (payload.number !== undefined && payload.number !== pr.number) ||
+      typeof headSha !== 'string' ||
+      typeof pr.updated_at !== 'string'
+    ) {
+      return finishIgnored(deps, deliveryId, 'ignored_event', 'invalid_hold_release_context');
+    }
+    const messageId = await deps.recordHoldRelease({
+      owner,
+      repo,
+      headSha,
+      prNumber: pr.number,
+      removedAt: pr.updated_at,
+    });
+    if (!messageId) {
+      return finishIgnored(deps, deliveryId, 'ignored_event', 'invalid_hold_release_identity');
+    }
+    // A recorded wake-up is the receipt for this delivery. Neither review
+    // work nor a GitHub read is needed at ingress.
+    return {
+      disposition: 'queued',
+      status: 200,
+      reason: 'merge_hold_release_recorded',
+      messageId,
+      headSha,
+    };
+  }
   if (!isReviewableAction(payload.action)) {
     return finishIgnored(deps, deliveryId, 'ignored_event', 'action_not_reviewable');
   }
@@ -638,6 +690,7 @@ export async function ingestPullRequestEvent(
   const prNumber = payload.pull_request?.number ?? payload.number ?? 0;
   const headSha = payload.pull_request?.head?.sha ?? '';
   const baseRef = payload.pull_request?.base?.ref ?? '';
+  let baseSha = payload.pull_request?.base?.sha ?? '';
   const author = payload.pull_request?.user?.login ?? '';
 
   if (!owner || !repo || !prNumber || !headSha) {
@@ -808,12 +861,13 @@ export async function ingestPullRequestEvent(
   if (deps.fetchPullRequestMergeability) {
     let mergeableState: string | undefined;
     let liveBaseRef = baseRef;
-    let liveBaseSha = payload.pull_request?.base?.sha ?? '';
+    let liveBaseSha = baseSha;
     try {
       const live = await deps.fetchPullRequestMergeability({ owner, repo, prNumber });
       mergeableState = live.mergeableState;
       if (live.baseRef) liveBaseRef = live.baseRef;
       if (live.baseSha) liveBaseSha = live.baseSha;
+      baseSha = liveBaseSha;
     } catch {
       // GitHub returns `unknown` while it is still computing mergeability.
       // A fetch error is the same class: not evidence of a conflict. Blocking
@@ -959,6 +1013,7 @@ export async function ingestPullRequestEvent(
       prNumber,
       headSha,
       baseRef,
+      baseSha,
       author,
       repeatReason,
       headCiGreen,

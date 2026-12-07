@@ -11,7 +11,7 @@ test('plans all nine direct lanes and four conductor probes exactly', () => {
     matches: [
       {
         name: 'bdc-feature-development-grok',
-        source: 'project',
+        source: 'bundled',
         revision: 'sha256:bdc-feature-development-grok',
         capabilityIssues: [],
       },
@@ -27,24 +27,24 @@ test('plans all nine direct lanes and four conductor probes exactly', () => {
     },
     {
       probeId: 'generic-code',
-      expectedTier: 'codex',
-      expectedWorkflow: 'bdc-feature-development-codex',
-      tier: 'codex',
-      workflowName: 'bdc-feature-development-codex',
+      expectedTier: 'cursor',
+      expectedWorkflow: 'bdc-feature-development-cursor',
+      tier: 'cursor',
+      workflowName: 'bdc-feature-development-cursor',
     },
     {
       probeId: 'security-code',
-      expectedTier: 'claude',
-      expectedWorkflow: 'bdc-feature-development',
-      tier: 'claude',
-      workflowName: 'bdc-feature-development',
+      expectedTier: 'cursor',
+      expectedWorkflow: 'bdc-feature-development-cursor',
+      tier: 'cursor',
+      workflowName: 'bdc-feature-development-cursor',
     },
     {
       probeId: 'infra',
-      expectedTier: 'claude',
-      expectedWorkflow: 'bdc-feature-development',
-      tier: 'claude',
-      workflowName: 'bdc-feature-development',
+      expectedTier: 'cursor',
+      expectedWorkflow: 'bdc-feature-development-cursor',
+      tier: 'cursor',
+      workflowName: 'bdc-feature-development-cursor',
     },
   ]);
 });

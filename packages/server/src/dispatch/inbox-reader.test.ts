@@ -2,33 +2,86 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { DUTY_OFFICER_NUDGE_MARKER } from './duty-officer-clock';
 import { readWorkerHeartbeatAlarmConfig } from './worker-heartbeat-alarm';
-import { classifyInboxMessage } from './inbox-reader-rules';
+import { mergeReceiptMailboxBody } from '@archon/overseer/merge-manager';
+import {
+  classifyInboxMessage,
+  INBOX_READER_RULES,
+  type DutyOfficerSubjectEvidence,
+  type InboxMessage,
+} from './inbox-reader-rules';
 import {
   buildReportFromSurfaceLines,
+  createDutyOfficerSubjectPoller,
+  readDutyOfficerSubjectDefault,
   resolveInboxReaderConfig,
   runInboxReader,
   shouldStartOperatorInboxConsumer,
   type InboxReaderConfig,
   type InboxReaderDeps,
 } from './inbox-reader';
-import { F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12 } from './inbox-reader.fixtures';
+import {
+  F1,
+  F2,
+  F3,
+  F4,
+  F5,
+  F6,
+  F7,
+  F8,
+  F9,
+  F10,
+  F11,
+  F12,
+  F13,
+  MERGE_NOTICE_BODY,
+} from './inbox-reader.fixtures';
 
 const roots: string[] = [];
+
+test('repeated issue polling defers the subject without reusing disposal proof', async () => {
+  let now = Date.parse('2026-12-03T00:00:00Z');
+  const calls: number[] = [];
+  const poll = createDutyOfficerSubjectPoller(
+    async issue => {
+      calls.push(issue.number);
+      // The issue reopened while it was deferred.
+      return { ok: true, state: calls.length === 1 ? 'closed' : 'open', comments: [] };
+    },
+    () => now
+  );
+  const subject = { owner: 'thinmansoftware', repo: 'bdc-xo', number: 12 };
+  expect(await poll(subject)).toMatchObject({ ok: true, state: 'closed' });
+  now += 5 * 60_000;
+  expect(await poll(subject)).toEqual({ ok: false });
+  expect(await poll({ ...subject, number: 13 })).toMatchObject({ ok: true });
+  expect(calls).toEqual([12, 13]);
+  now += 15 * 60_000;
+  expect(await poll(subject)).toMatchObject({ ok: true, state: 'open' });
+  expect(calls).toEqual([12, 13, 12]);
+});
 afterEach(async () => {
   while (roots.length) await rm(roots.pop() as string, { recursive: true, force: true });
 });
 
-async function harness(rows: (typeof F1)[], mode: 'dry-run' | 'enforce' = 'enforce') {
-  const root = await mkdtemp(join(tmpdir(), 'inbox-reader-'));
-  roots.push(root);
+async function harness(
+  rows: (typeof F1)[],
+  mode: 'dry-run' | 'enforce' = 'enforce',
+  evidence?: Map<string, DutyOfficerSubjectEvidence | 'fail'>,
+  root?: string
+) {
+  const resolvedRoot = root ?? (await mkdtemp(join(tmpdir(), 'inbox-reader-')));
+  if (!roots.includes(resolvedRoot)) roots.push(resolvedRoot);
   const disposed: Array<Record<string, unknown>> = [];
+  const evidenceCalls: string[] = [];
+  const warnings: unknown[] = [];
   const config: InboxReaderConfig = {
     ...resolveInboxReaderConfig({ INBOX_READER_MODE: mode }),
     recipients: [...new Set(rows.map(row => row.recipient))] as ('xo' | 'operator')[],
   };
   const deps: InboxReaderDeps = {
-    root,
+    root: resolvedRoot,
     now: () => new Date('2026-09-29T12:00:00.000Z'),
     listMessages: async ({ recipient, limit }) =>
       rows.filter(row => row.recipient === recipient).slice(0, limit),
@@ -38,10 +91,63 @@ async function harness(rows: (typeof F1)[], mode: 'dry-run' | 'enforce' = 'enfor
     },
     registerWorker: async () => undefined,
     heartbeatWorker: async () => undefined,
-    log: { info: () => {}, warn: () => {}, error: () => {} },
+    log: {
+      info: () => {},
+      warn: data => {
+        warnings.push(data);
+      },
+      error: () => {},
+    },
   };
+  if (evidence) {
+    deps.readDutyOfficerSubject = async issue => {
+      const key = `${issue.owner}/${issue.repo}#${issue.number}`;
+      evidenceCalls.push(key);
+      const entry = evidence.get(key);
+      if (entry === undefined || entry === 'fail') throw new Error('lookup failed');
+      return entry;
+    };
+  }
   const result = await runInboxReader(deps, config);
-  return { root, disposed, result };
+  return { root: resolvedRoot, disposed, result, evidenceCalls, warnings };
+}
+
+function dutyOfficerRow(
+  id: string,
+  subjectKey: string | null,
+  overrides: Partial<InboxMessage> = {}
+): InboxMessage {
+  return {
+    id,
+    sender: 'dispatch',
+    task_type: 'agent_message',
+    recipient: 'xo',
+    priority: 'normal',
+    subject_key: subjectKey,
+    body: JSON.stringify({
+      kind: 'duty_officer_escalation',
+      source_id: id,
+      task_type: 'agent_message',
+      subject_key: subjectKey,
+      thread_ref: subjectKey,
+      transport: null,
+      reason: 'mechanical_escalate',
+      excerpt: 'idle item',
+    }),
+    created_at: '2026-09-28T00:00:00.000Z',
+    status: 'queued',
+    acknowledged_at: null,
+    addressed_at: null,
+    route_disposition: null,
+    ...overrides,
+  };
+}
+
+function duplicateReviewSection(markdown: string): string {
+  const marker = '## XO duplicate review';
+  const start = markdown.indexOf(marker);
+  if (start < 0) throw new Error('missing duplicate review section');
+  return markdown.slice(start).trim();
 }
 
 describe('inbox reader', () => {
@@ -537,5 +643,558 @@ describe('inbox reader', () => {
     const runFiles = await readdir(join(root, 'runs'));
     expect(runFiles).not.toContain('20260901T120000Z-old.json');
     expect(runFiles).toContain('20260929T110000Z-new.json');
+  });
+});
+
+describe('review receipts requiring an owner', () => {
+  const stopped = [
+    'non_auto_finding_present',
+    'remediation_attempts_exhausted',
+    'remediation_not_configured',
+    'emit_failed',
+    'attempt_slot_already_claimed',
+  ];
+  const badProofs: unknown[] = [
+    undefined,
+    null,
+    {},
+    { emitted: false },
+    { emitted: 'true', attempt: 1 },
+    { emitted: true },
+    { emitted: true, attempt: 0 },
+    { emitted: true, attempt: -1 },
+    { emitted: true, attempt: 1.5 },
+    { emitted: true, attempt: '1' },
+    { emitted: true, attempt: Number.MAX_SAFE_INTEGER + 1 },
+    ...stopped.map(reason => ({ emitted: false, reason })),
+  ];
+  for (const [index, remediation] of badProofs.entries()) {
+    test(`does not expire changes requested without a proven repair handoff (${index})`, async () => {
+      const row = {
+        ...F1,
+        body: JSON.stringify({
+          kind: 'pr_review_submit_receipt',
+          disposition: 'changes_requested',
+          event: 'REQUEST_CHANGES',
+          remediation,
+        }),
+      };
+      expect(classifyInboxMessage(row).class).toBe('ACTIONABLE');
+      const { disposed, result } = await harness([row]);
+      expect(disposed).toHaveLength(0);
+      expect(result.digest?.actionable).toHaveLength(1);
+    });
+  }
+  for (const needsOperator of [true, null, 'false', 1, {}]) {
+    test(`preserves explicit operator intent ${JSON.stringify(needsOperator)}`, async () => {
+      const row = { ...F1, body: JSON.stringify({ ...JSON.parse(F1.body), needsOperator }) };
+      expect(classifyInboxMessage(row).class).toBe('ACTIONABLE');
+      const { disposed } = await harness([row]);
+      expect(disposed).toHaveLength(0);
+    });
+  }
+  for (const [disposition, event] of [
+    ['approved', 'REQUEST_CHANGES'],
+    ['changes_requested', 'APPROVE'],
+  ]) {
+    test(`does not expire mismatched ${disposition}/${event}`, async () => {
+      const row = {
+        ...F1,
+        body: JSON.stringify({
+          kind: 'pr_review_submit_receipt',
+          disposition,
+          event,
+          remediation: { emitted: true, attempt: 1 },
+        }),
+      };
+      expect(classifyInboxMessage(row).class).toBe('ACTIONABLE');
+      const { disposed } = await harness([row]);
+      expect(disposed).toHaveLength(0);
+    });
+  }
+  for (const [kind, disposition] of [
+    ['pr_review_ingest_receipt', 'queued'],
+    ['pr_review_submit_receipt', 'checks_pending'],
+  ]) {
+    test(`operator intent outranks intermediate ${kind}/${disposition}`, async () => {
+      const row = { ...F1, body: JSON.stringify({ kind, disposition, needsOperator: true }) };
+      expect(classifyInboxMessage(row).class).toBe('ACTIONABLE');
+      const { disposed, result } = await harness([row]);
+      expect(disposed).toHaveLength(0);
+      expect(result.digest?.actionable).toHaveLength(1);
+    });
+  }
+  test('successful repair handoff stays informational and can expire', async () => {
+    const row = {
+      ...F1,
+      body: JSON.stringify({
+        kind: 'pr_review_submit_receipt',
+        disposition: 'changes_requested',
+        event: 'REQUEST_CHANGES',
+        remediation: { emitted: true, attempt: 1 },
+        needsOperator: false,
+      }),
+    };
+    expect(classifyInboxMessage(row).class).toBe('INFO_DUPLICATE');
+    const { disposed } = await harness([row]);
+    expect(disposed).toHaveLength(1);
+    expect(disposed[0]?.disposition).toBe('expired');
+  });
+});
+
+describe('duty officer duplicate escalations', () => {
+  test('closed or overtaken XO escalations are INFO_DUPLICATE and stay out of disposal', async () => {
+    const closed = 'gh:thinmansoftware/bdc-xo#1001';
+    const open = 'gh:thinmansoftware/bdc-xo#1002';
+    const rows = [
+      dutyOfficerRow('closed-normal', closed),
+      dutyOfficerRow('closed-blocker', closed, { priority: 'blocker' }),
+      dutyOfficerRow('open-normal', open),
+      dutyOfficerRow('open-blocker', open, { priority: 'blocker' }),
+    ];
+    const evidence = new Map<string, DutyOfficerSubjectEvidence | 'fail'>([
+      ['thinmansoftware/bdc-xo#1001', { ok: true, state: 'closed', comments: [] }],
+      [
+        'thinmansoftware/bdc-xo#1002',
+        {
+          ok: true,
+          state: 'open',
+          comments: [
+            {
+              body: 'later human note',
+              created_at: '2026-09-28T08:00:00.000Z',
+            },
+            {
+              body: 'Duty Officer status is already in the thread',
+              created_at: '2026-09-28T06:00:00.000Z',
+            },
+          ],
+        },
+      ],
+    ]);
+    const { disposed, result, evidenceCalls } = await harness(rows, 'enforce', evidence);
+    expect(result.errors).toEqual([]);
+    expect(result.digest?.counts.xo).toMatchObject({ INFO_DUPLICATE: 4, ACTIONABLE: 0 });
+    expect(result.digest?.counts_by_rule.info_duty_officer_duplicate).toBe(4);
+    expect(result.digest?.counts_by_rule.blocker_priority).toBeUndefined();
+    expect(result.digest?.actionable).toEqual([]);
+    expect(result.digest?.disposal_plan).toEqual([]);
+    expect(disposed).toEqual([]);
+    expect(evidenceCalls).toEqual(['thinmansoftware/bdc-xo#1001', 'thinmansoftware/bdc-xo#1002']);
+    expect(result.digest?.duty_officer_duplicate_review).toEqual([
+      {
+        id: 'closed-normal',
+        subject_key: closed,
+        evidence: 'closed',
+        comment_created_at: null,
+      },
+      {
+        id: 'closed-blocker',
+        subject_key: closed,
+        evidence: 'closed',
+        comment_created_at: null,
+      },
+      {
+        id: 'open-normal',
+        subject_key: open,
+        evidence: 'newer_comment',
+        comment_created_at: '2026-09-28T06:00:00.000Z',
+      },
+      {
+        id: 'open-blocker',
+        subject_key: open,
+        evidence: 'newer_comment',
+        comment_created_at: '2026-09-28T06:00:00.000Z',
+      },
+    ]);
+  });
+
+  test('unproven or unrelated rows keep their baseline classification', async () => {
+    const createdAt = '2026-09-28T00:00:00.000Z';
+    const rows = [
+      dutyOfficerRow('eq-2001', 'gh:thinmansoftware/bdc-xo#2001', { created_at: createdAt }),
+      dutyOfficerRow('null-subject', null),
+      dutyOfficerRow('wo-subject', 'wo:WO-EXAMPLE'),
+      dutyOfficerRow('throw-2004', 'gh:thinmansoftware/bdc-xo#2004'),
+      dutyOfficerRow('other-kind-2003', 'gh:thinmansoftware/bdc-xo#2003', {
+        body: JSON.stringify({ kind: 'handoff', note: 'not an escalation' }),
+      }),
+      dutyOfficerRow('non-xo-2003', 'gh:thinmansoftware/bdc-xo#2003', { recipient: 'operator' }),
+      dutyOfficerRow('nudge-2002', 'gh:thinmansoftware/bdc-xo#2002', { priority: 'blocker' }),
+      dutyOfficerRow('plain-blocker-2003', 'gh:thinmansoftware/bdc-xo#2003', {
+        body: 'production is down',
+        priority: 'blocker',
+      }),
+    ];
+    const evidence = new Map<string, DutyOfficerSubjectEvidence | 'fail'>([
+      [
+        'thinmansoftware/bdc-xo#2001',
+        {
+          ok: true,
+          state: 'open',
+          comments: [
+            { body: 'same time', created_at: createdAt },
+            { body: 'older note', created_at: '2026-09-27T12:00:00.000Z' },
+          ],
+        },
+      ],
+      [
+        'thinmansoftware/bdc-xo#2002',
+        {
+          ok: true,
+          state: 'open',
+          comments: [
+            {
+              body: `${DUTY_OFFICER_NUDGE_MARKER}\nDuty Officer nudge: idle`,
+              created_at: '2026-09-28T06:00:00.000Z',
+            },
+          ],
+        },
+      ],
+      ['thinmansoftware/bdc-xo#2003', { ok: true, state: 'closed', comments: [] }],
+      ['thinmansoftware/bdc-xo#2004', 'fail'],
+    ]);
+    const { result, evidenceCalls, warnings } = await harness(rows, 'enforce', evidence);
+    expect(result.digest).not.toBeNull();
+    expect(result.errors).toEqual([]);
+    expect(result.digest?.duty_officer_duplicate_review).toEqual([]);
+    expect(result.digest?.disposal_plan).toEqual([]);
+    expect(result.digest?.counts_by_rule.info_duty_officer_duplicate).toBeUndefined();
+    expect(evidenceCalls).toEqual([
+      'thinmansoftware/bdc-xo#2001',
+      'thinmansoftware/bdc-xo#2004',
+      'thinmansoftware/bdc-xo#2002',
+    ]);
+    expect(warnings).toEqual([
+      { owner: 'thinmansoftware', repo: 'bdc-xo', number: 2004, errorName: 'Error' },
+    ]);
+    const ruleById = new Map(result.digest?.actionable.map(item => [item.id, item.rule_id]));
+    expect(ruleById.get('eq-2001')).toBe('unknown_sender');
+    expect(ruleById.get('null-subject')).toBe('unknown_sender');
+    expect(ruleById.get('wo-subject')).toBe('unknown_sender');
+    expect(ruleById.get('throw-2004')).toBe('unknown_sender');
+    expect(ruleById.get('other-kind-2003')).toBe('unknown_sender');
+    expect(ruleById.get('non-xo-2003')).toBe('unknown_sender');
+    expect(ruleById.get('nudge-2002')).toBe('blocker_priority');
+    expect(ruleById.get('plain-blocker-2003')).toBe('blocker_priority');
+    expect(result.digest?.actionable).toHaveLength(8);
+  });
+
+  test('dry-run duplicate review is repeatable and enforce does not dispose duplicates', async () => {
+    const subject = 'gh:thinmansoftware/bdc-xo#3001';
+    const rows = [
+      dutyOfficerRow('acked-dup', subject, {
+        created_at: '2026-09-01T00:00:00.000Z',
+        acknowledged_at: '2026-09-02T00:00:00.000Z',
+      }),
+      dutyOfficerRow('open-dup', subject, { created_at: '2026-09-01T00:00:00.000Z' }),
+    ];
+    const evidence = new Map<string, DutyOfficerSubjectEvidence | 'fail'>([
+      ['thinmansoftware/bdc-xo#3001', { ok: true, state: 'closed', comments: [] }],
+    ]);
+    const root = await mkdtemp(join(tmpdir(), 'inbox-reader-'));
+    const expectedReview = [
+      {
+        id: 'open-dup',
+        subject_key: subject,
+        evidence: 'closed',
+        comment_created_at: null,
+      },
+    ];
+    const runs: Awaited<ReturnType<typeof harness>>[] = [];
+    const markdowns: string[] = [];
+    for (const mode of ['dry-run', 'dry-run', 'enforce'] as const) {
+      runs.push(await harness(rows, mode, evidence, root));
+      markdowns.push(await Bun.file(join(root, 'latest.md')).text());
+    }
+    const sections = markdowns.map(duplicateReviewSection);
+    for (const [index, run] of runs.entries()) {
+      expect(run.disposed).toEqual([]);
+      expect(run.evidenceCalls).toEqual(['thinmansoftware/bdc-xo#3001']);
+      expect(run.result.errors).toEqual([]);
+      expect(run.result.digest?.mode).toBe(index === 2 ? 'enforce' : 'dry-run');
+      expect(run.result.digest?.counts.xo).toMatchObject({
+        INFO_DUPLICATE: 2,
+        ACTIONABLE: 0,
+        acked_open: 1,
+      });
+      expect(run.result.digest?.disposal_plan).toEqual([]);
+      expect(run.result.digest?.disposal_results).toEqual([]);
+      expect(run.result.digest?.duty_officer_duplicate_review).toEqual(expectedReview);
+    }
+    expect(markdowns[0]).toContain('Mode: dry-run');
+    expect(markdowns[1]).toContain('Mode: dry-run');
+    expect(markdowns[2]).toContain('Mode: enforce');
+    expect(sections[0]).toBe(sections[1]);
+    expect(sections[2]).toBe(sections[0]);
+    expect(sections[0]).toBe(`## XO duplicate review\n\n- open-dup ${subject} closed`);
+    expect(sections[0]).not.toContain('acked-dup');
+  });
+
+  test('security-detector comments do not prove blocker escalations duplicate', async () => {
+    const commentOnly = 'gh:thinmansoftware/bdc-xo#4001';
+    const issueMarker = 'gh:thinmansoftware/bdc-xo#4002';
+    const humanAfter = 'gh:thinmansoftware/bdc-xo#4003';
+    const rows = [
+      dutyOfficerRow('detector-comment-blocker', commentOnly, { priority: 'blocker' }),
+      dutyOfficerRow('detector-issue-blocker', issueMarker, { priority: 'blocker' }),
+      dutyOfficerRow('human-after-detector', humanAfter, { priority: 'blocker' }),
+    ];
+    const evidence = new Map<string, DutyOfficerSubjectEvidence | 'fail'>([
+      [
+        'thinmansoftware/bdc-xo#4001',
+        {
+          ok: true,
+          state: 'open',
+          comments: [
+            {
+              body: '<!-- security-detector -->\nverdict: alarm\nreasons: none',
+              created_at: '2026-09-28T06:00:00.000Z',
+            },
+          ],
+        },
+      ],
+      [
+        'thinmansoftware/bdc-xo#4002',
+        {
+          ok: true,
+          state: 'open',
+          comments: [
+            {
+              body: '<!-- security-detector-issue -->\nverdict: alarm',
+              created_at: '2026-09-28T06:00:00.000Z',
+            },
+          ],
+        },
+      ],
+      [
+        'thinmansoftware/bdc-xo#4003',
+        {
+          ok: true,
+          state: 'open',
+          comments: [
+            {
+              body: '<!-- security-detector -->\nverdict: clean',
+              created_at: '2026-09-28T06:00:00.000Z',
+            },
+            {
+              body: 'operator replied on the issue',
+              created_at: '2026-09-28T07:00:00.000Z',
+            },
+          ],
+        },
+      ],
+    ]);
+    const { result } = await harness(rows, 'enforce', evidence);
+    expect(result.errors).toEqual([]);
+    expect(result.digest?.counts_by_rule.info_duty_officer_duplicate).toBe(1);
+    expect(result.digest?.counts_by_rule.blocker_priority).toBe(2);
+    expect(result.digest?.duty_officer_duplicate_review).toEqual([
+      {
+        id: 'human-after-detector',
+        subject_key: humanAfter,
+        evidence: 'newer_comment',
+        comment_created_at: '2026-09-28T07:00:00.000Z',
+      },
+    ]);
+    const ruleById = new Map(result.digest?.actionable.map(item => [item.id, item.rule_id]));
+    expect(ruleById.get('detector-comment-blocker')).toBe('blocker_priority');
+    expect(ruleById.get('detector-issue-blocker')).toBe('blocker_priority');
+    expect(ruleById.has('human-after-detector')).toBe(false);
+  });
+});
+
+function githubJson(body: unknown, link?: string): Response {
+  const headers = new Headers();
+  if (link !== undefined) headers.set('link', link);
+  return new Response(JSON.stringify(body), { status: 200, headers });
+}
+
+describe('duty officer subject comment reads', () => {
+  const issue = { owner: 'thinmansoftware', repo: 'bdc-xo', number: 9 };
+
+  test('missing or non-string comment fields are not proof', async () => {
+    const pages = [
+      [{ body: null, created_at: '2026-09-28T06:00:00.000Z' }],
+      [{ created_at: '2026-09-28T06:00:00.000Z' }],
+      [{ body: 'note', created_at: null }],
+      [{ body: 'note' }],
+      [
+        { body: 'visible human note', created_at: '2026-09-28T06:00:00.000Z' },
+        { body: null, created_at: '2026-09-28T07:00:00.000Z' },
+      ],
+    ];
+    for (const comments of pages) {
+      const evidence = await readDutyOfficerSubjectDefault(issue, async url =>
+        url.includes('/comments') ? githubJson(comments) : githubJson({ state: 'open' })
+      );
+      expect(evidence).toEqual({ ok: false });
+    }
+  });
+
+  test('a string body is kept even when it is empty', async () => {
+    const evidence = await readDutyOfficerSubjectDefault(issue, async url =>
+      url.includes('/comments')
+        ? githubJson([{ body: '', created_at: '2026-09-28T06:00:00.000Z' }])
+        : githubJson({ state: 'open' })
+    );
+    expect(evidence).toEqual({
+      ok: true,
+      state: 'open',
+      comments: [{ body: '', created_at: '2026-09-28T06:00:00.000Z' }],
+    });
+  });
+
+  test('an empty comment page still follows the next link', async () => {
+    const seen: string[] = [];
+    const evidence = await readDutyOfficerSubjectDefault(issue, async url => {
+      seen.push(url);
+      if (!url.includes('/comments')) return githubJson({ state: 'open' });
+      if (url.includes('page=2')) {
+        return githubJson([{ body: 'human follow-up', created_at: '2026-09-28T06:00:00.000Z' }]);
+      }
+      return githubJson(
+        [],
+        '<https://api.github.com/repos/thinmansoftware/bdc-xo/issues/9/comments?per_page=100&page=2>; rel="next"'
+      );
+    });
+    expect(evidence).toEqual({
+      ok: true,
+      state: 'open',
+      comments: [{ body: 'human follow-up', created_at: '2026-09-28T06:00:00.000Z' }],
+    });
+    expect(seen.some(url => url.includes('page=2'))).toBe(true);
+  });
+
+  test('an empty comment page without a next link is a complete read', async () => {
+    const evidence = await readDutyOfficerSubjectDefault(issue, async url =>
+      url.includes('/comments') ? githubJson([]) : githubJson({ state: 'open' })
+    );
+    expect(evidence).toEqual({ ok: true, state: 'open', comments: [] });
+  });
+});
+
+describe('overseer merge notices (bdc-xo#7211)', () => {
+  const lines = MERGE_NOTICE_BODY.split('\n');
+  const variant = (id: string, values: Partial<InboxMessage>): InboxMessage =>
+    ({ ...F13, id, ...values }) as InboxMessage;
+
+  test('R6 is listed with its plan number', () => {
+    expect(INBOX_READER_RULES).toContainEqual({
+      id: 'info_merge_notice',
+      class: 'INFO_DUPLICATE',
+      number: 'R6',
+    });
+  });
+
+  test('the exact merge notice is INFO_DUPLICATE info_merge_notice', () => {
+    expect(classifyInboxMessage(F13)).toMatchObject({
+      class: 'INFO_DUPLICATE',
+      rule_id: 'info_merge_notice',
+    });
+  });
+
+  test('bodies written by mergeReceiptMailboxBody for both paths match R6', () => {
+    for (const path of ['merge manager', 'merge bridge'] as const) {
+      const body = mergeReceiptMailboxBody({
+        ref: { owner: 'thinmansoftware', repo: 'bdc-xo', number: 7211 },
+        prUrl: 'https://github.com/thinmansoftware/bdc-xo/pull/7211',
+        baseBranch: 'main',
+        headSha: 'a'.repeat(40),
+        mergeSha: 'b'.repeat(40),
+        path,
+      });
+      expect(classifyInboxMessage(variant(`gen-${path}`, { body })).rule_id).toBe(
+        'info_merge_notice'
+      );
+    }
+  });
+
+  const negatives: [string, Partial<InboxMessage>][] = [
+    ['blocker priority', { priority: 'blocker' }],
+    ['missing priority', { priority: undefined }],
+    ['high priority', { priority: 'high' }],
+    ['sentence removed', { body: lines.slice(0, 4).join('\n') }],
+    ['sentence reworded', { body: [...lines.slice(0, 4), 'No action is needed yet.'].join('\n') }],
+    ['trailing instruction', { body: `${MERGE_NOTICE_BODY}\nRevert it now.` }],
+    ['trailing newline', { body: `${MERGE_NOTICE_BODY}\n` }],
+    ['leading text', { body: `Note: ${MERGE_NOTICE_BODY}` }],
+    ['CRLF line ends', { body: lines.join('\r\n') }],
+    ['lines joined on one line', { body: lines.join(' ') }],
+    [
+      'URL and subject disagree',
+      {
+        body: MERGE_NOTICE_BODY.replace(
+          '(thinmansoftware/bdc-harness#1645)',
+          '(thinmansoftware/bdc-harness#1646)'
+        ),
+      },
+    ],
+    [
+      'not a github.com URL',
+      { body: MERGE_NOTICE_BODY.replace('https://github.com/', 'https://github.example.com/') },
+    ],
+    [
+      'merge commit unknown',
+      {
+        body: MERGE_NOTICE_BODY.replace(
+          'Merge commit: 27f41929a0b1c2d3e4f5061728394a5b6c7d8e9f',
+          'Merge commit: unknown'
+        ),
+      },
+    ],
+    [
+      'short head sha',
+      {
+        body: MERGE_NOTICE_BODY.replace(
+          'Head: 9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c',
+          'Head: 9b8c7d6e'
+        ),
+      },
+    ],
+    ['path text changed', { body: MERGE_NOTICE_BODY.replace('the merge manager', 'a person') }],
+    [
+      'extra line in the middle',
+      { body: [...lines.slice(0, 2), 'Merge it again.', ...lines.slice(2)].join('\n') },
+    ],
+    [
+      'merge retries exhausted at normal priority',
+      {
+        body: [
+          'Merge retries exhausted: unknown (verdict v1) was not merged after 3 attempts.',
+          'Head: 9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c',
+          'Last reason: transient_exhausted:open_pr_not_found',
+          'No action is needed.',
+        ].join('\n'),
+      },
+    ],
+    ['unknown overseer agent_message', { body: 'Overseer note: the queue looks long today.' }],
+    ['another sender', { sender: 'codex' }],
+    ['taskmaster sender', { sender: 'taskmaster' }],
+    ['run_report task type', { task_type: 'run_report' }],
+  ];
+  for (const [label, values] of negatives) {
+    test(`stays ACTIONABLE: ${label}`, () => {
+      expect(classifyInboxMessage(variant(`neg-${label}`, values)).class).toBe('ACTIONABLE');
+    });
+  }
+
+  test('enforce expires only the exact merge notice, under R6, and counts it', async () => {
+    const rows = [
+      F13,
+      ...negatives.map(([label, values], index) => variant(`neg-${index}-${label}`, values)),
+    ];
+    const { disposed, result } = await harness(rows);
+    expect(disposed.map(item => item.id)).toEqual([F13.id]);
+    expect(disposed[0]).toMatchObject({ disposition: 'expired', requireNoReceipt: true });
+    expect(result.digest?.counts_by_rule.info_merge_notice).toBe(1);
+    expect(result.digest?.counts.operator?.INFO_DUPLICATE).toBe(1);
+    expect(result.digest?.disposal_plan).toEqual([
+      expect.objectContaining({
+        id: F13.id,
+        rule_id: 'info_merge_notice',
+        reason: expect.stringMatching(/^inbox-reader R6 info_merge_notice: /),
+      }),
+    ]);
   });
 });

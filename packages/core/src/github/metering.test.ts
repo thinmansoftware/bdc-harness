@@ -4,9 +4,13 @@ import {
   assertGitHubPoolAvailable,
   assertPersistedGitHubPoolAvailable,
   flushGitHubApiMeter,
+  enableGitHubCallSiteLog,
+  isGitHubCallSiteLogEnabled,
+  normalizeGitHubEndpoint,
   recordGitHubApiCall,
   resetGitHubApiMeterForTests,
   observationFromResponse,
+  takeGitHubCallSiteSummary,
 } from './metering';
 import { SqliteAdapter } from '../db/adapters/sqlite';
 
@@ -139,4 +143,143 @@ it('a fresh process sees secondary backoff without corrupting measured quota or 
   } finally {
     await db.close();
   }
+});
+
+it('keeps the core reserve across out-of-order samples and independent writers', async () => {
+  const db = new SqliteAdapter(':memory:');
+  const now = Date.now();
+  const reset = Math.floor(now / 1000) + 60;
+  const sample = (remaining: number, resetTime = reset): void =>
+    recordGitHubApiCall({
+      service: 'overseer',
+      poolId: 'shared-app',
+      resource: 'core',
+      status: 200,
+      remaining,
+      limit: 15000,
+      reset: resetTime,
+    });
+  const guard = () => assertPersistedGitHubPoolAvailable('shared-app', ['core'], db, now, true);
+  try {
+    sample(1499);
+    sample(1500);
+    await flushGitHubApiMeter(db);
+    resetGitHubApiMeterForTests();
+    await expect(guard()).rejects.toThrow('github_core_quota_reserved');
+
+    sample(1500);
+    await flushGitHubApiMeter(db);
+    resetGitHubApiMeterForTests();
+    await expect(guard()).rejects.toThrow('github_core_quota_reserved');
+
+    sample(15000, reset + 3600);
+    await flushGitHubApiMeter(db);
+    resetGitHubApiMeterForTests();
+    await expect(guard()).resolves.toBeUndefined();
+  } finally {
+    await db.close();
+  }
+});
+
+it.each([
+  [false, false],
+  [false, true],
+  [true, false],
+  [true, true],
+])(
+  'keeps the reserve with a partial core sample (partial first: %p, independent writers: %p)',
+  async (partialFirst, independentWriters) => {
+    const db = new SqliteAdapter(':memory:');
+    const now = Date.now();
+    const reset = Math.floor(now / 1000) + 60;
+    const sample = {
+      service: 'overseer',
+      poolId: 'shared-app',
+      resource: 'core',
+      status: 200,
+      reset,
+    } as const;
+    const complete = { ...sample, remaining: 1500, limit: 15000 };
+    const partial = { ...sample, remaining: 1498 };
+    const guard = () => assertPersistedGitHubPoolAvailable('shared-app', ['core'], db, now, true);
+    try {
+      recordGitHubApiCall(partialFirst ? partial : complete);
+      if (independentWriters) {
+        await flushGitHubApiMeter(db);
+        resetGitHubApiMeterForTests();
+      }
+      recordGitHubApiCall(partialFirst ? complete : partial);
+      await expect(guard()).rejects.toThrow('github_core_quota_reserved');
+      await flushGitHubApiMeter(db);
+      resetGitHubApiMeterForTests();
+      await expect(guard()).rejects.toThrow('github_core_quota_reserved');
+      expect((await db.query('SELECT remaining, "limit" FROM github_api_pool_state')).rows).toEqual(
+        [{ remaining: 1498, limit: 15000 }]
+      );
+    } finally {
+      await db.close();
+    }
+  }
+);
+
+describe('call-site attribution (bdc-xo#5449)', () => {
+  it('normalizes expanded urls, route templates and shas (Test 1)', () => {
+    expect(
+      normalizeGitHubEndpoint(
+        'get',
+        'https://api.github.com/repos/thinmansoftware/bdc-xo/pulls/5436/reviews?per_page=100'
+      )
+    ).toBe('GET /repos/{o}/{r}/pulls/:n/reviews');
+    expect(normalizeGitHubEndpoint('GET', '/repos/{owner}/{repo}/pulls/{pull_number}')).toBe(
+      'GET /repos/{owner}/{repo}/pulls/{pull_number}'
+    );
+    const sha = 'a'.repeat(40);
+    expect(normalizeGitHubEndpoint('GET', `/repos/o/r/commits/${sha}/check-runs`)).toBe(
+      'GET /repos/{o}/{r}/commits/:sha/check-runs'
+    );
+    expect(normalizeGitHubEndpoint(undefined, '/graphql')).toBe('GET /graphql');
+  });
+
+  it('counts and ranks endpoints per service and keeps unlabelled calls (Test 2)', () => {
+    resetGitHubApiMeterForTests();
+    const call = (service: 'overseer' | 'taskmaster', endpoint?: string): void =>
+      recordGitHubApiCall({ service, poolId: 'app', resource: 'core', status: 200, endpoint });
+    for (let i = 0; i < 5; i++) call('overseer', 'GET /a');
+    for (let i = 0; i < 2; i++) call('overseer', 'GET /b');
+    for (let i = 0; i < 3; i++) call('taskmaster', 'GET /c');
+    call('taskmaster');
+    const summary = takeGitHubCallSiteSummary();
+    expect(summary.total).toBe(11);
+    expect(summary.byService).toEqual({ overseer: 7, taskmaster: 4 });
+    expect(summary.top.map(row => [row.endpoint, row.calls])).toEqual([
+      ['GET /a', 5],
+      ['GET /c', 3],
+      ['GET /b', 2],
+      ['unlabelled', 1],
+    ]);
+  });
+
+  it('starts a new interval after each take (Test 3)', () => {
+    resetGitHubApiMeterForTests();
+    recordGitHubApiCall({
+      service: 'overseer',
+      poolId: 'app',
+      resource: 'core',
+      status: 200,
+      endpoint: 'GET /a',
+    });
+    expect(takeGitHubCallSiteSummary().total).toBe(1);
+    const again = takeGitHubCallSiteSummary();
+    expect(again.total).toBe(0);
+    expect(again.top).toEqual([]);
+  });
+
+  it('logs the summary only in the server process, which opts in (stdout stays pure JSON in scripts)', () => {
+    resetGitHubApiMeterForTests();
+    expect(isGitHubCallSiteLogEnabled()).toBe(false);
+    enableGitHubCallSiteLog();
+    expect(isGitHubCallSiteLogEnabled()).toBe(true);
+    resetGitHubApiMeterForTests();
+    expect(isGitHubCallSiteLogEnabled()).toBe(false);
+  });
 });

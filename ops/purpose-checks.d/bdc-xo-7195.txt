@@ -1,0 +1,6 @@
+# bdc-xo 7195 (Taskmaster heartbeat is liveness; missing cascade record is ungradable), added 2026-12-07.
+# Format: name|path-in-container|fixed-string|min-count (bdc-xo scripts/harness/README-rebuild.md)
+heartbeat_liveness|/app/packages/server/src/taskmaster/loop.ts|recordTickHeartbeat(state.deadman, nowMs, result.successful)|1
+ungradable_path|/app/packages/server/src/taskmaster/loop.ts|ungradable_missing_cascade_record|1
+status_failures_field|/app/packages/server/src/routes/api.ts|last_tick_failures|1
+alarm_names_case|/app/packages/overseer/src/taskmaster-deadman-check.ts|No tick has completed|1

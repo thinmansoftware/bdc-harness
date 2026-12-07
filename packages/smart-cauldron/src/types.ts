@@ -5,7 +5,9 @@
  * WO: WO-HARNESS-SMART-CAULDRON-V1-PER-RUN-CASCADE-01
  */
 
+import type { GateMisfire } from './gate-misfire.js';
 import type { EntrySelection } from './headroom.js';
+import type { CodexOnlyDispatchBinding } from '../../workflows/src/reliability/dispatch-binding.js';
 
 export type TierName = string; // e.g. "zero", "qwen", "codex", "claude", "frontier"
 
@@ -13,9 +15,11 @@ export type TierOutcome =
   | 'running' // attempt intent persisted before the workflow lane is fired
   | 'won' // gate passed -- cascade stops
   | 'gate-failed' // ran, built, gate failed -- climb
+  | 'environment-unavailable' // declared test capability absent -- blocked, no climb
   | 'infra-error' // auth/transport failure -- alert, do not count as "too hard"
   | 'progress-timeout' // poll watchdog kill -- run never reached terminal; climb like gate-failed
   | 'cancelled' // externally cancelled; stop, do not climb
+  | 'gate-misfire' // harness gate misfire; stop on this tier, do not climb
   | 'refused'; // already-satisfied guard refused to fire this attempt; distinct from won (bdc-xo#2140)
 
 export interface LadderTier {
@@ -65,6 +69,7 @@ export type CascadeStatus =
   | 'frontier-rejected' // operator rejected the premium-tier climb; terminated as needs-human, no fire
   | 'frontier-approved' // operator approved the premium climb; original record handed off to the resumed cascade (resumeCascadeId)
   | 'cancelled' // an attempt was externally cancelled; cascade stopped
+  | 'gate-misfire' // harness gate misfire; stopped on this tier with one notice, no climb
   | 'refused'; // the already-satisfied guard refused to fire (WO already has a landed PR); attempts stays 0. Distinct from 'won': no tier ran, no gate passed --
 // a refusal is not a win and must never be reported as one (bdc-xo#2140).
 
@@ -112,6 +117,8 @@ export interface FrontierApprovalPacket {
 }
 
 export interface CascadeRunRecord {
+  /** Permission provenance for automatic Taskmaster fires; absent for manual/legacy runs. */
+  automaticFireAdmission?: import('@archon/core/db/taskmaster').AutomaticFireProvenance;
   cascadeId: string; // randomUUID
   woId: string;
   project: string | null; // frozen codebase authority; null only for dry-run plans
@@ -120,6 +127,10 @@ export interface CascadeRunRecord {
     tags: string[];
     entryOverride: TierName | null;
     dryRun: boolean;
+    /** Omitted on legacy requests to preserve replay identity. */
+    codexOnly?: true;
+    /** Full comparison identity; its version discriminates restricted protocol replays. */
+    dispatchBinding?: CodexOnlyDispatchBinding;
   };
   createdAt: string;
   status: CascadeStatus;
@@ -158,13 +169,65 @@ export interface CascadeRunRecord {
    * Distinguishes a genuine refusal from a won cascade -- attempts stays 0
    * and no tier ever ran.
    */
-  refusalReason?: {
-    reason: 'already-satisfied';
-    prNumber: number;
-    prState: string;
-    prUrl: string;
-    checkedAtTier: TierName | null;
+  refusalReason?:
+    | {
+        reason: 'already-satisfied';
+        prNumber: number;
+        prState: string;
+        prUrl: string;
+        checkedAtTier: TierName | null;
+      }
+    | {
+        /**
+         * The Cauldron-for-code switch (CAULDRON_FOR_CODE) is off and this WO
+         * classifies as code (bdc-xo#7161). Nothing was fired.
+         */
+        reason: 'cauldron-for-code-off';
+        switchName: 'CAULDRON_FOR_CODE';
+        /** Each source that named a class, as `<source>:<class>`; empty = unknown. */
+        classSources: string[];
+      };
+  /**
+   * Populated ONLY when status === 'gate-misfire': a harness-side gate misfire
+   * ended the cascade on this tier. No climb and no SPEC-REPAIR.
+   */
+  gateMisfire?: GateMisfire & {
+    runId: string | null;
+    tier: TierName;
   };
+  /**
+   * Populated ONLY when the cascade stopped on a conflict-only gate verdict
+   * (blockedReason 'conflict_only' or 'conflict_resolved_by_update'): what the conductor did instead
+   * of climbing. See conflict-only.ts.
+   */
+  conflictOnly?: {
+    outcome: 'updated' | 'conflict_only';
+    runId: string | null;
+    tier: TierName;
+    prUrl: string;
+    headSha: string | null;
+    baseRef: string | null;
+    updateStatus: number | null;
+    files: string[];
+    commented: boolean;
+    alreadyRecorded: boolean;
+    note: string;
+  };
+  /**
+   * Populated when the cascade stopped blocked for a teardown/checkout reason
+   * (WO-HARNESS-REPAIR-HOLDER-TEARDOWN-01): 'checkout_failed_no_climb' or
+   * 'teardown_unconfirmed'; or when a cascade whose entry tier has a
+   * maxClimbsByEntry limit reached that limit and stopped instead of firing
+   * another rung (WO-HARNESS-ZERO-TIER-FENCES-AND-FLOOR-01 fence 3):
+   * 'climb_limit_reached'.
+   */
+  blockedReason?:
+    | 'checkout_failed_no_climb'
+    | 'teardown_unconfirmed'
+    | 'climb_limit_reached'
+    | 'environment_unavailable'
+    | 'conflict_only' // completed run, PR opened, the only failing condition is a merge conflict: no climb
+    | 'conflict_resolved_by_update'; // the same, and the branch update merged the base cleanly: no climb
   supervisorRecovery?: {
     ownerId: string;
     fencingToken: number;
@@ -178,6 +241,24 @@ export interface CascadeRunRecord {
    * (terminate as needs-human) later. See FrontierApprovalPacket.
    */
   frontierApproval?: FrontierApprovalPacket;
+  providerBoundary?: {
+    reason: 'codex-only-capacity';
+    nextTier: TierName | null;
+    sourceEventId: string;
+    sourceEventAt: string;
+    cancellation?: {
+      runId: string;
+      attempted: true;
+      result: 'acknowledged' | 'failed';
+      errorClass: string | null;
+      runStopVerified: false;
+    };
+  };
+  /**
+   * Other OPEN WO PRs passed over when a climb selected the newest one.
+   * Absent when the climb had zero or one open PR, or no climb repair decision.
+   */
+  repairTargetAlternates?: readonly { number: number; headRefName: string }[];
 }
 
 export interface GateVerdict {
@@ -188,6 +269,12 @@ export interface GateVerdict {
   prOpened: boolean;
   prMergeable: boolean | null;
   terminalStatus: string;
+  /**
+   * True ONLY when the run completed, a PR was opened, the validator did not say needs_revision and
+   * the one failing condition is that the PR cannot be merged (WO-HARNESS-CONFLICT-ONLY-GATE-NO-TIER-
+   * CLIMB-01). Such a verdict never climbs. Absent otherwise, so existing verdict shapes are unchanged.
+   */
+  conflictOnly?: boolean;
 }
 
 /**
@@ -209,6 +296,17 @@ export interface PollResult {
   validatorVerdict: 'satisfied' | 'needs_revision' | 'unknown';
   prUrl: string | null;
   prMergeable: boolean | null;
+  /**
+   * Head SHA this run pushed, when read from run metadata (`head_sha` or
+   * `pushed_head_sha`), a `pushed_head=<40 hex>` event line, or the standard
+   * commit-and-push origin verification receipt. Null when absent.
+   */
+  runPushedHeadSha?: string | null;
+  /**
+   * Head SHA of the single open WO PR that matches `runPushedHeadSha`.
+   * Null unless exactly one open WO PR carries that SHA.
+   */
+  openWoPrHeadSha?: string | null;
   servedModelId: string | null;
   /** Last node_completed / node_failed model triple per step. */
   nodeModels?: Record<

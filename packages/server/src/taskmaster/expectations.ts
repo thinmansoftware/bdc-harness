@@ -2,15 +2,46 @@ import { createLogger } from '@archon/paths';
 import { getDatabase } from '@archon/core';
 import {
   createAuthenticatedMessage,
+  findRepeatSuppressor,
   getMessage,
   type CreateAuthenticatedMessageData,
   type DispatchMessage,
 } from '@archon/core/db/dispatch';
 import * as taskmasterDb from '@archon/core/db/taskmaster';
 import { serviceGitHubFetchWithPermissionFallback } from '@archon/core/github/request';
+import { readCascadeRecordById } from '@archon/smart-cauldron/frontier-approval';
 
 const log = createLogger('taskmaster/expectations');
 const DEFAULT_RETRY_DELAY_MS = 15 * 60 * 1000;
+
+/** Closed vocabulary for an unproven cascade. The message is the code alone. */
+export const CASCADE_EVIDENCE_CAUSES = [
+  'missing_cascade_record',
+  'invalid_cascade_scope',
+  'unproven_workflow_run',
+  'cascade_record_io_error',
+  'cascade_evidence_query_error',
+] as const;
+
+export type CascadeEvidenceCause = (typeof CASCADE_EVIDENCE_CAUSES)[number];
+
+const CASCADE_EVIDENCE_CAUSE_LIST: readonly string[] = CASCADE_EVIDENCE_CAUSES;
+
+function closedCascadeEvidenceCause(error: unknown): CascadeEvidenceCause {
+  const message = error instanceof Error ? error.message : '';
+  return CASCADE_EVIDENCE_CAUSE_LIST.includes(message)
+    ? (message as CascadeEvidenceCause)
+    : 'cascade_record_io_error';
+}
+
+function isMissingCascadeFile(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code: unknown }).code === 'ENOENT'
+  );
+}
 
 export type EvidenceSpec =
   | { kind: 'issue_comment_exists'; repo: string; number: number; author?: string; marker?: string }
@@ -33,12 +64,169 @@ export type EvidenceSpec =
 
 type EvidenceScalar = string | number | boolean;
 
+/** Loop-owned evidence only; the public registration schema retains six kinds. */
+export type InternalEvidenceSpec =
+  | EvidenceSpec
+  | {
+      kind: 'cascade_workflow_completed';
+      cascadeId: string;
+      woId: string;
+      project: string;
+    };
+
 export interface EvidenceResult {
   ok: boolean;
   pointer: string | null;
 }
 
+export interface CascadeEvidenceDeps {
+  readCascade?: typeof readCascadeRecordById;
+  query?: ExpectationDeps['query'];
+  /** Production uses the module logger. Tests pass a spy that records only the cause. */
+  log?: { warn: (fields: { cause: CascadeEvidenceCause }, message: string) => void };
+}
+
+/** Exact bound run evidence shared by grading and the loop-owned completion check. */
+export async function readCascadeWorkflowEvidence(
+  identity: { cascadeId: string; woId: string; project: string | undefined },
+  deps: CascadeEvidenceDeps = {}
+): Promise<{
+  earliestRunId: string;
+  completedRunId: string | null;
+  status: string;
+  prOpened: boolean;
+}> {
+  try {
+    if (
+      [identity.cascadeId, identity.woId, identity.project].some(
+        value => typeof value !== 'string' || !value.trim()
+      )
+    )
+      throw new Error('invalid_cascade_scope');
+    const read = deps.readCascade ?? readCascadeRecordById;
+    const query =
+      deps.query ??
+      // Generic query results preserve the existing database dependency contract.
+      // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-parameters
+      (<T>(sql: string, params?: unknown[]): Promise<{ rows: readonly T[] }> =>
+        getDatabase().query<T>(sql, params));
+    const visited = new Set<string>();
+    const runs = new Map<string, string>();
+    let cascadeId: string | null = identity.cascadeId;
+    while (cascadeId !== null) {
+      // Follow explicit approval links only; bounded even for corrupted records.
+      if (visited.has(cascadeId) || visited.size >= 8) throw new Error('invalid_cascade_scope');
+      visited.add(cascadeId);
+      let record: Awaited<ReturnType<typeof read>>;
+      try {
+        record = await read(cascadeId);
+      } catch (error) {
+        throw new Error(
+          isMissingCascadeFile(error) ? 'missing_cascade_record' : 'cascade_record_io_error'
+        );
+      }
+      if (record == null) throw new Error('missing_cascade_record');
+      if (
+        record.cascadeId !== cascadeId ||
+        record.woId !== identity.woId ||
+        record.project !== identity.project ||
+        typeof record.request?.dryRun !== 'boolean' ||
+        record.request.dryRun ||
+        !Array.isArray(record.attempts)
+      )
+        throw new Error('invalid_cascade_scope');
+      for (const attempt of record.attempts) {
+        if (!attempt || typeof attempt.workflowName !== 'string' || !attempt.workflowName)
+          throw new Error('invalid_cascade_scope');
+        if (attempt.runId === null) continue;
+        if (typeof attempt.runId !== 'string' || !attempt.runId.trim())
+          throw new Error('invalid_cascade_scope');
+        const prior = runs.get(attempt.runId);
+        if (prior !== undefined && prior !== attempt.workflowName)
+          throw new Error('invalid_cascade_scope');
+        runs.set(attempt.runId, attempt.workflowName);
+      }
+      if (
+        record.frontierApproval !== undefined &&
+        (!record.frontierApproval ||
+          typeof record.frontierApproval !== 'object' ||
+          !Object.hasOwn(record.frontierApproval, 'resumeCascadeId'))
+      )
+        throw new Error('invalid_cascade_scope');
+      const resume: unknown = record.frontierApproval?.resumeCascadeId;
+      if (resume !== undefined && resume !== null && (typeof resume !== 'string' || !resume.trim()))
+        throw new Error('invalid_cascade_scope');
+      cascadeId = resume ?? null;
+    }
+    // A valid admission without an actual workflow ID is still not ready.
+    if (runs.size === 0) throw new Error('unproven_workflow_run');
+    let firstRunId: string | undefined;
+    let status: string | undefined;
+    let completed = false;
+    let completedRunId: string | null = null;
+    let prOpened = false;
+    for (const [runId, workflowName] of runs) {
+      let result: {
+        rows: readonly {
+          id: string;
+          workflow_name: string;
+          status: string;
+          metadata: string | null;
+        }[];
+      };
+      try {
+        result = await query<{
+          id: string;
+          workflow_name: string;
+          status: string;
+          metadata: string | null;
+        }>(
+          'SELECT id, workflow_name, status, metadata FROM remote_agent_workflow_runs WHERE id = $1 AND workflow_name = $2',
+          [runId, workflowName]
+        );
+      } catch {
+        throw new Error('cascade_evidence_query_error');
+      }
+      const row = result.rows[0];
+      if (
+        result.rows.length !== 1 ||
+        row?.id !== runId ||
+        row.workflow_name !== workflowName ||
+        typeof row.status !== 'string' ||
+        !row.status
+      )
+        throw new Error('unproven_workflow_run');
+      firstRunId ??= runId;
+      status = row.status;
+      completed ||= row.status === 'completed';
+      if (row.status === 'completed') completedRunId ??= runId;
+      try {
+        // Preserve existing PR metadata semantics; this phase changes ownership
+        // binding, not the metadata producer's evidence contract.
+        const metadata = JSON.parse(row.metadata ?? '{}') as Record<string, unknown>;
+        prOpened ||= Boolean(metadata.prUrl ?? metadata.pr_url ?? metadata.pullRequestUrl);
+      } catch {
+        // Malformed metadata proves no PR; known workflow status stays usable.
+      }
+    }
+    if (!firstRunId || !status) throw new Error('unproven_workflow_run');
+    return {
+      earliestRunId: firstRunId,
+      completedRunId,
+      status: completed ? 'completed' : status,
+      prOpened,
+    };
+  } catch (error) {
+    // Fresh closed code only. Callers keep the fail-closed hold and see no upstream text.
+    const code = closedCascadeEvidenceCause(error);
+    if (deps.log) deps.log.warn({ cause: code }, code);
+    else log.warn({ cause: code }, code);
+    throw new Error(code);
+  }
+}
+
 export interface ExpectationDeps {
+  readCascade?: typeof readCascadeRecordById;
   fetch?: typeof fetch;
   // Generic result typing keeps evidence implementations free of unsafe casts.
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-parameters
@@ -82,6 +270,13 @@ export interface ExpectationDeps {
   findEffectByIdempotencyKey?: (
     key: string
   ) => Promise<{ id: string; status: string; createdAt: string } | null>;
+  /**
+   * WO-HARNESS-XO-MAILBOX-LIFECYCLE-01 (decision D1): the open row that the
+   * dispatch cooldown would let suppress this retry, or null. A suppressed
+   * retry writes no row under its key, so the key probe alone would mistake it
+   * for a crashed attempt and replay it every tick instead of counting it.
+   */
+  findRepeatSuppressor?: (data: CreateAuthenticatedMessageData) => Promise<{ id: string } | null>;
   checkEvidence?: (spec: EvidenceSpec) => Promise<EvidenceResult>;
   retryDelayMs?: number;
 }
@@ -225,23 +420,97 @@ export async function checkEvidence(
     return { ok, pointer: ok ? (issue.html_url ?? null) : null };
   }
   if (spec.kind === 'pr_opened') {
-    const qualifier = spec.head_branch
-      ? `head:${spec.head_branch}`
-      : `in:title ${spec.title_prefix ?? ''}`;
-    const response = await serviceGitHubFetchWithPermissionFallback({
-      service: 'taskmaster',
-      fetch: fetchImpl,
-      resource: 'search',
-      url: `https://api.github.com/search/issues?q=${encodeURIComponent(`repo:${spec.repo} is:pr is:open ${qualifier}`)}`,
-    });
-    if (!response.ok) throw new Error(`expectation_github_read_failed:${response.status}`);
-    const result = (await response.json()) as {
-      items?: { html_url?: string; title?: string }[];
-    };
-    const match = result.items?.find(
-      item => !spec.title_prefix || item.title?.startsWith(spec.title_prefix)
-    );
-    return { ok: Boolean(match), pointer: match?.html_url ?? null };
+    if (!/^[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+$/.test(spec.repo) || spec.head_branch?.includes(':'))
+      throw new Error('expectation_pr_scope_unknown');
+    const endpoint = `/repos/${spec.repo}/pulls`;
+    let url: string | null =
+      `https://api.github.com${endpoint}?state=open&per_page=100&sort=created&direction=asc&page=1`;
+    const identities = new Map<number, string>();
+    let pointer: string | null = null;
+    for (let page = 1; url && page <= 100; page++) {
+      const parsed = new URL(url);
+      if (
+        parsed.origin !== 'https://api.github.com' ||
+        parsed.pathname !== endpoint ||
+        parsed.username ||
+        parsed.password ||
+        parsed.hash ||
+        parsed.searchParams.get('state') !== 'open' ||
+        parsed.searchParams.get('per_page') !== '100' ||
+        parsed.searchParams.get('sort') !== 'created' ||
+        parsed.searchParams.get('direction') !== 'asc' ||
+        parsed.searchParams.get('page') !== String(page) ||
+        [...parsed.searchParams.keys()].length !== 5 ||
+        ['state', 'per_page', 'sort', 'direction', 'page'].some(
+          key => parsed.searchParams.getAll(key).length !== 1
+        )
+      )
+        throw new Error('expectation_pr_pagination_invalid');
+      const response = await serviceGitHubFetchWithPermissionFallback({
+        service: 'taskmaster',
+        fetch: fetchImpl,
+        resource: 'core',
+        url,
+      });
+      if (!response.ok) throw new Error(`expectation_github_read_failed:${response.status}`);
+      const rows: unknown = await response.json();
+      if (!Array.isArray(rows) || rows.length > 100) throw new Error('expectation_pr_page_invalid');
+      for (const value of rows) {
+        if (!value || typeof value !== 'object') throw new Error('expectation_pr_row_invalid');
+        const row = value as Record<string, unknown>;
+        const headRef =
+          typeof row.head === 'object' && row.head !== null
+            ? (row.head as Record<string, unknown>).ref
+            : undefined;
+        if (
+          typeof row.number !== 'number' ||
+          !Number.isSafeInteger(row.number) ||
+          row.number <= 0 ||
+          row.state !== 'open' ||
+          typeof row.title !== 'string' ||
+          typeof row.html_url !== 'string' ||
+          (spec.head_branch && (typeof headRef !== 'string' || !headRef.trim()))
+        )
+          throw new Error('expectation_pr_row_invalid');
+        const evidenceUrl = new URL(row.html_url);
+        if (
+          evidenceUrl.origin !== 'https://github.com' ||
+          evidenceUrl.username ||
+          evidenceUrl.password ||
+          evidenceUrl.pathname.toLowerCase() !== `/${spec.repo}/pull/${row.number}`.toLowerCase() ||
+          evidenceUrl.search ||
+          evidenceUrl.hash
+        )
+          throw new Error('expectation_pr_pointer_invalid');
+        const identity = JSON.stringify([row.state, row.title, row.html_url, headRef ?? null]);
+        if (identities.has(row.number) && identities.get(row.number) !== identity)
+          throw new Error('expectation_pr_identity_conflict');
+        identities.set(row.number, identity);
+        if (
+          !pointer &&
+          (!spec.head_branch || headRef === spec.head_branch) &&
+          (!spec.title_prefix || row.title.startsWith(spec.title_prefix))
+        )
+          pointer = row.html_url;
+      }
+      const link = response.headers.get('link');
+      if (
+        link
+          ?.split(',')
+          .some(
+            part =>
+              !/^\s*<[^>]+>\s*;\s*rel=(?:"(?:next|prev|first|last)"|next|prev|first|last)\s*$/.test(
+                part
+              )
+          )
+      )
+        throw new Error('expectation_pr_pagination_invalid');
+      if ((link?.split(',').filter(part => /\brel=(?:"next"|next)\s*$/.test(part)).length ?? 0) > 1)
+        throw new Error('expectation_pr_pagination_invalid');
+      url = nextPageUrl(link);
+      if (!url) return { ok: pointer !== null, pointer };
+    }
+    throw new Error('expectation_pr_probe_capped');
   }
   if (spec.kind === 'lease_holder_is') {
     const result = await query<{ lease_id: string }>(
@@ -347,6 +616,59 @@ export async function defaultFindEffectByIdempotencyKey(
   return row ? { id: row.id, status: row.status, createdAt: row.created_at } : null;
 }
 
+/** The dispatch payload for one redispatch attempt. */
+function redispatchData(
+  expectation: taskmasterDb.TmExpectation,
+  original: DispatchMessage,
+  attempt: number
+): CreateAuthenticatedMessageData {
+  return {
+    correlation_id: original.correlation_id,
+    idempotency_key: redispatchKey(expectation.id, attempt),
+    task_type: original.task_type,
+    recipient: original.recipient,
+    body: original.body,
+    priority: original.priority,
+    subject_key: original.subject_key,
+    repeat_reason: `expectation:${expectation.id}:retry:${String(attempt)}`,
+    // WO-HARNESS-XO-MAILBOX-LIFECYCLE-01 (D1): a retry to a mailbox whose
+    // original is still open and unread inside the cooldown is suppressed.
+    collapse_repeats: true,
+  };
+}
+
+/** Default suppressor probe: the dispatch DAL, as the taskmaster system sender. */
+function defaultFindRepeatSuppressor(
+  data: CreateAuthenticatedMessageData
+): Promise<{ id: string } | null> {
+  return findRepeatSuppressor({ kind: 'system', sender: 'taskmaster' }, data);
+}
+
+/**
+ * Would this retry be suppressed by the dispatch cooldown? An unreadable probe
+ * answers no, so the caller falls back to the replay, which the DAL itself
+ * suppresses again if it must.
+ */
+async function retryIsSuppressed(
+  expectation: taskmasterDb.TmExpectation,
+  original: DispatchMessage,
+  attempt: number,
+  deps: ExpectationDeps
+): Promise<boolean> {
+  try {
+    const suppressor = await (deps.findRepeatSuppressor ?? defaultFindRepeatSuppressor)(
+      redispatchData(expectation, original, attempt)
+    );
+    return suppressor !== null;
+  } catch (error) {
+    log.warn(
+      { err: error as Error, expectationId: expectation.id, attempt },
+      'taskmaster.expectation_suppressor_probe_failed'
+    );
+    return false;
+  }
+}
+
 /** Send (or idempotently replay) one redispatch attempt. Returns the key used. */
 async function sendRedispatch(
   expectation: taskmasterDb.TmExpectation,
@@ -354,22 +676,19 @@ async function sendRedispatch(
   attempt: number,
   deps: ExpectationDeps
 ): Promise<string> {
-  const key = redispatchKey(expectation.id, attempt);
-  const data: CreateAuthenticatedMessageData = {
-    correlation_id: original.correlation_id,
-    idempotency_key: key,
-    task_type: original.task_type,
-    recipient: original.recipient,
-    body: original.body,
-    priority: original.priority,
-    subject_key: original.subject_key,
-    repeat_reason: `expectation:${expectation.id}:retry:${String(attempt)}`,
-  };
-  await (deps.createTask ?? createAuthenticatedMessage)(
+  const data = redispatchData(expectation, original, attempt);
+  const sent = (await (deps.createTask ?? createAuthenticatedMessage)(
     { kind: 'system', sender: 'taskmaster' },
     data
-  );
-  return key;
+  )) as DispatchMessage | null | undefined;
+  // A suppressed retry returns the existing open row; the attempt stays spent.
+  if (sent?.idempotency_key !== undefined && sent.idempotency_key !== data.idempotency_key) {
+    log.info(
+      { expectationId: expectation.id, attempt, existingId: sent.id },
+      'taskmaster.expectation_retry_suppressed'
+    );
+  }
+  return data.idempotency_key;
 }
 
 /**
@@ -385,7 +704,7 @@ async function sendRedispatch(
 export function renderEscalationBody(expectation: taskmasterDb.TmExpectation): string {
   let evidence: string;
   try {
-    const spec = JSON.parse(expectation.evidence_json) as EvidenceSpec;
+    const spec = JSON.parse(expectation.evidence_json) as InternalEvidenceSpec;
     evidence = describeEvidence(spec);
   } catch {
     // Never let an unparseable spec swallow the escalation itself.
@@ -412,8 +731,10 @@ export function renderEscalationBody(expectation: taskmasterDb.TmExpectation): s
 }
 
 /** One evidence spec as a phrase, for the escalation body. */
-function describeEvidence(spec: EvidenceSpec): string {
+function describeEvidence(spec: InternalEvidenceSpec): string {
   switch (spec.kind) {
+    case 'cascade_workflow_completed':
+      return `a completed workflow in cascade ${spec.cascadeId} for ${spec.woId} on ${spec.project}`;
     case 'issue_comment_exists':
       return `a comment on ${spec.repo}#${String(spec.number)}${
         spec.author ? ` by ${spec.author}` : ''
@@ -441,10 +762,27 @@ export async function checkExpectations(now: Date, deps: ExpectationDeps = {}): 
   for (const expectation of active) {
     let evidence: EvidenceResult;
     try {
-      evidence = await (
-        deps.checkEvidence ??
-        ((spec: EvidenceSpec): Promise<EvidenceResult> => checkEvidence(spec, deps))
-      )(JSON.parse(expectation.evidence_json) as EvidenceSpec);
+      const spec = JSON.parse(expectation.evidence_json) as InternalEvidenceSpec;
+      if (spec.kind === 'cascade_workflow_completed') {
+        const bound = await readCascadeWorkflowEvidence(spec, deps);
+        evidence = bound.completedRunId
+          ? { ok: true, pointer: `workflow:${bound.completedRunId}` }
+          : { ok: false, pointer: null };
+      } else {
+        evidence = await (
+          deps.checkEvidence ??
+          ((publicSpec: EvidenceSpec): Promise<EvidenceResult> => checkEvidence(publicSpec, deps))
+        )(spec);
+        // Approval absence is handled by the DO clock, never generic give-up.
+        if (
+          !evidence.ok &&
+          spec.kind === 'db_row_exists' &&
+          spec.table === 'tm_journal' &&
+          typeof spec.where.idempotency_key === 'string' &&
+          spec.where.idempotency_key.startsWith('tm:pending_approval:')
+        )
+          continue;
+      }
     } catch (error) {
       log.warn(
         { err: error as Error, expectationId: expectation.id },
@@ -523,39 +861,57 @@ export async function checkExpectations(now: Date, deps: ExpectationDeps = {}): 
           );
           continue;
         }
-        // MOVE THE DEADLINE WITH THE REPLAY, NOT AFTER IT.
-        //
-        // Recovery only runs once due_at has elapsed, so replaying without
-        // advancing it left the row instantly overdue: the next tick would call
-        // the just-recovered dispatch a failure and burn another retry, or
-        // escalate, without ever granting the configured response interval.
-        // This also serves as the exclusive claim for the replay -- two ticks
-        // seeing the same unsent attempt cannot both send, and a tick racing a
-        // concurrent markMet loses here and sends nothing.
-        const recoveryDueAt = new Date(
-          now.getTime() + (deps.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS)
-        ).toISOString();
-        const claimedRecovery = await (
-          deps.claimRecoveryReplay ?? taskmasterDb.claimRecoveryReplay
-        )(expectation.id, expectation.retries, recoveryDueAt, expectation.due_at);
-        if (claimedRecovery === false) {
+        // WO-HARNESS-XO-MAILBOX-LIFECYCLE-01 (D1): a retry the dispatch cooldown
+        // suppressed wrote no row under its key BY DESIGN. It is a spent
+        // attempt, not a crashed one: skip the replay and fall through to the
+        // deadline decision, so the next retry (or the escalation) follows,
+        // instead of replaying it every tick until the cooldown runs out.
+        const suppressed = await retryIsSuppressed(
+          expectation,
+          original,
+          expectation.retries,
+          deps
+        );
+        if (suppressed) {
+          log.info(
+            { expectationId: expectation.id, attempt: expectation.retries },
+            'taskmaster.expectation_retry_counted_as_suppressed'
+          );
+        } else {
+          // MOVE THE DEADLINE WITH THE REPLAY, NOT AFTER IT.
+          //
+          // Recovery only runs once due_at has elapsed, so replaying without
+          // advancing it left the row instantly overdue: the next tick would call
+          // the just-recovered dispatch a failure and burn another retry, or
+          // escalate, without ever granting the configured response interval.
+          // This also serves as the exclusive claim for the replay -- two ticks
+          // seeing the same unsent attempt cannot both send, and a tick racing a
+          // concurrent markMet loses here and sends nothing.
+          const recoveryDueAt = new Date(
+            now.getTime() + (deps.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS)
+          ).toISOString();
+          const claimedRecovery = await (
+            deps.claimRecoveryReplay ?? taskmasterDb.claimRecoveryReplay
+          )(expectation.id, expectation.retries, recoveryDueAt, expectation.due_at);
+          if (claimedRecovery === false) {
+            log.warn(
+              { expectationId: expectation.id, idempotencyKey: claimedKey },
+              'taskmaster.expectation_recovery_claim_lost'
+            );
+            continue;
+          }
+          await sendRedispatch(expectation, original, expectation.retries, deps);
           log.warn(
-            { expectationId: expectation.id, idempotencyKey: claimedKey },
-            'taskmaster.expectation_recovery_claim_lost'
+            {
+              expectationId: expectation.id,
+              idempotencyKey: claimedKey,
+              attempt: expectation.retries,
+              dueAt: recoveryDueAt,
+            },
+            'taskmaster.expectation_redispatch_recovered'
           );
           continue;
         }
-        await sendRedispatch(expectation, original, expectation.retries, deps);
-        log.warn(
-          {
-            expectationId: expectation.id,
-            idempotencyKey: claimedKey,
-            attempt: expectation.retries,
-            dueAt: recoveryDueAt,
-          },
-          'taskmaster.expectation_redispatch_recovered'
-        );
-        continue;
       }
     }
 
@@ -676,6 +1032,22 @@ export async function checkExpectations(now: Date, deps: ExpectationDeps = {}): 
         continue;
       }
     }
+    // WO-HARNESS-XO-MAILBOX-LIFECYCLE-01 (decision D2): the EXHAUSTED row
+    // carries the subject_key of the item the expectation chases (the original
+    // dispatched row), so it collapses per subject. Without one it keeps no
+    // subject_key and is grouped per expectation by its correlation id. An
+    // unreadable original is treated as having no subject: it must never be
+    // the thing that strands the escalation.
+    let chasedSubject: string | null = null;
+    try {
+      const chased = await (deps.getMessage ?? getMessage)(expectation.dispatch_ref);
+      chasedSubject = chased?.subject_key ?? null;
+    } catch (error) {
+      log.warn(
+        { err: error as Error, expectationId: expectation.id },
+        'taskmaster.expectation_chased_subject_unreadable'
+      );
+    }
     // If this send throws, the row stays 'escalating' and a later tick replays
     // it under this same deterministic key. Nothing is lost and nothing is
     // duplicated.
@@ -710,16 +1082,22 @@ export async function checkExpectations(now: Date, deps: ExpectationDeps = {}): 
         // and the loop did not close.
         recipient: 'xo',
         priority: 'blocker',
-        // NO subject_key. normalizeDispatchSubjectKey accepts exactly three
-        // shapes -- wo:WO-..., digest:YYYY-MM-DD, gh:owner/repo#N -- and THROWS
-        // on anything else. An expectation id is none of them, so setting one
-        // here would make createAuthenticatedMessage throw at the moment of
-        // escalation and leave the row stuck in 'escalating' forever. That is
-        // the same shape of defect as the one this WO is fixing, and the same
-        // shape as the M-129 hardening that silently killed every digest send
-        // from 2026-08-25 onward. The idempotency_key already dedupes the
-        // replay, which is the only thing subject_key would have bought here.
+        // NEVER the expectation id as a subject_key. normalizeDispatchSubjectKey
+        // accepts exactly three shapes -- wo:WO-..., digest:YYYY-MM-DD,
+        // gh:owner/repo#N -- and THROWS on anything else, which would leave the
+        // row stuck in 'escalating' forever (the M-129 digest defect shape).
+        // The chased row's subject_key was already normalized when it was
+        // stored, so it is safe to carry.
+        ...(chasedSubject
+          ? {
+              subject_key: chasedSubject,
+              repeat_reason: `expectation:${expectation.id}:exhausted`,
+            }
+          : {}),
         body: renderEscalationBody(expectation),
+        // WO-HARNESS-XO-MAILBOX-LIFECYCLE-01: collapse with open repeats of
+        // the same subject in the xo mailbox (cooldown, then supersede).
+        collapse_repeats: true,
       }
     );
     // Confirmed sent: close the row.

@@ -67,6 +67,13 @@ export interface DispatchMessage {
   route_disposed_at: string | null;
   supersedes_id: string | null;
   repeat_reason: string | null;
+  /**
+   * The row's own database-assigned insertion order (migration 047), coerced to
+   * a number by normalizeMessage (Postgres returns BIGINT as a string). Null
+   * when never assigned (raw/fixture/import rows on SQLite). Optional so test
+   * doubles that predate it stay valid.
+   */
+  seq?: number | null;
 }
 
 /**
@@ -79,6 +86,28 @@ export interface DispatchMessage {
  */
 export interface SeqCursorMessage extends DispatchMessage {
   cursor_seq: number;
+  // `seq` (inherited from DispatchMessage) is the row's own value, null when it
+  // was never assigned (where `cursor_seq` falls back to rowid on SQLite).
+}
+
+/**
+ * A claimed message plus the claim's insertion boundary.
+ *
+ * `claimBoundarySeq` is MAX(seq) of agent_dispatch_messages read INSIDE the
+ * claim transaction, after the claim UPDATE took the write lock. On SQLite
+ * every later insert is serialized behind that lock and assigned
+ * MAX(COALESCE(seq, rowid)) + 1, so any row inserted after the claim has
+ * seq > claimBoundarySeq. Absent when the store returned no value (empty or
+ * all-NULL seq). Optional so existing callers and doubles are unaffected.
+ *
+ * Postgres caveat: an IDENTITY value is drawn at INSERT time, not COMMIT time,
+ * so an insert that drew a lower value in a transaction still open at the
+ * claim can commit later with seq <= the boundary. Callers that act on the
+ * boundary must tolerate that (the review worker only uses it to skip
+ * redundant work).
+ */
+export interface ClaimedDispatchMessage extends DispatchMessage {
+  claimBoundarySeq?: number;
 }
 
 export interface DispatchWorker {
@@ -93,10 +122,11 @@ export interface DispatchWorker {
 
 interface DispatchMessageRow extends Omit<
   DispatchMessage,
-  'fencing_token' | 'resolved_xo_fencing_token'
+  'fencing_token' | 'resolved_xo_fencing_token' | 'seq'
 > {
   fencing_token: number | string;
   resolved_xo_fencing_token: number | string | null;
+  seq?: number | string | null;
 }
 
 type CompatibleDispatchMessageRow = DispatchMessageRow & {
@@ -236,6 +266,8 @@ function normalizeMessage(row: DispatchMessageRow): DispatchMessage {
     escalated_tg_at: normalizeNullableTimestamp(row.escalated_tg_at),
     escalated_sms_at: normalizeNullableTimestamp(row.escalated_sms_at),
     route_disposed_at: normalizeNullableTimestamp(row.route_disposed_at),
+    // Postgres returns the BIGINT seq as a string; SQLite as a number.
+    seq: row.seq === null || row.seq === undefined ? null : Number(row.seq),
   };
 }
 
@@ -276,6 +308,31 @@ async function getDispatchPrincipal(
     [principalId]
   );
   return result.rows[0] ?? null;
+}
+
+interface DispatchPrincipalListRow extends DispatchPrincipalRow {
+  display_name: string;
+}
+
+export interface DispatchPrincipalListing {
+  principal_id: string;
+  display_name: string;
+  delivery_mode: DispatchDeliveryMode;
+  active: boolean;
+}
+
+export async function listDispatchPrincipals(
+  query: DispatchQueryExecutor = (sql, params) => getDatabase().query(sql, params)
+): Promise<DispatchPrincipalListing[]> {
+  const result = await query<DispatchPrincipalListRow>(
+    'SELECT principal_id, display_name, delivery_mode, active FROM dispatch_principals ORDER BY principal_id ASC'
+  );
+  return result.rows.map(row => ({
+    principal_id: row.principal_id,
+    display_name: row.display_name,
+    delivery_mode: row.delivery_mode,
+    active: isActivePrincipal(row),
+  }));
 }
 
 export async function assessDispatchRecipient(
@@ -374,6 +431,13 @@ export interface CreateAuthenticatedMessageData {
   motion_revision_sha?: string | null;
   subject_key?: string | null;
   repeat_reason?: string | null;
+  /**
+   * WO-HARNESS-XO-MAILBOX-LIFECYCLE-01: collapse repeats of the same subject in
+   * a mailbox. Honoured only for a fixed system sender writing to an active
+   * mailbox principal (drain_on_start or notify_only); ignored otherwise. See
+   * createCollapsedSystemMessage.
+   */
+  collapse_repeats?: boolean;
 }
 
 function bindSenderContext(context: DispatchSenderContext): {
@@ -382,7 +446,15 @@ function bindSenderContext(context: DispatchSenderContext): {
 } {
   if ('kind' in context && context.kind === 'system') {
     const sender = context.sender;
-    if (sender !== 'dispatch' && sender !== 'overseer' && sender !== 'taskmaster') {
+    // Runtime mirror of FixedDispatchSystemSender (dispatch-sender-authority.ts):
+    // 'cauldron-fire' added for WO-HARNESS-T3-COMMAND-CONSUMER-01 so the command
+    // consumer can reply as a fixed system sender.
+    if (
+      sender !== 'dispatch' &&
+      sender !== 'overseer' &&
+      sender !== 'taskmaster' &&
+      sender !== 'cauldron-fire'
+    ) {
       throw new Error('dispatch_internal_sender_invalid');
     }
     return {
@@ -676,10 +748,303 @@ export async function createAuthenticatedMessage(
       ? withOverseerControlPlaneImmediateTransaction(db, enqueue)
       : db.withTransaction(enqueue);
   }
+  if (data.collapse_repeats === true && 'kind' in context && context.kind === 'system') {
+    return createCollapsedSystemMessage(bound, data);
+  }
   return createAuthenticatedMessageWithQuery((sql, params) => db.query(sql, params), {
     bound,
     data,
   });
+}
+
+const DISPATCH_REPEAT_COOLDOWN_DEFAULT_HOURS = 24;
+const HOUR_MS = 3_600_000;
+
+/**
+ * DISPATCH_REPEAT_COOLDOWN_HOURS (WO-HARNESS-XO-MAILBOX-LIFECYCLE-01). Unset or
+ * empty gives 24. A finite number >= 0 is used as given, so 0 disables the
+ * cooldown and every collapsing send writes a row. Anything else gives 24.
+ * Deliberately not `Number(x) || 24`, which would turn 0 into 24.
+ */
+export function dispatchRepeatCooldownHours(
+  env: Record<string, string | undefined> = process.env
+): number {
+  const raw = env.DISPATCH_REPEAT_COOLDOWN_HOURS;
+  if (raw === undefined || raw.trim() === '') return DISPATCH_REPEAT_COOLDOWN_DEFAULT_HOURS;
+  const hours = Number(raw);
+  return Number.isFinite(hours) && hours >= 0 ? hours : DISPATCH_REPEAT_COOLDOWN_DEFAULT_HOURS;
+}
+
+/** One mailbox repeat group: recipient, sender principal and subject. */
+interface RepeatGroup {
+  recipient: string;
+  senderPrincipalId: string;
+  /** The subject: subject_key when set, else correlation_id. */
+  subjectKey: string | null;
+  correlationId: string;
+}
+
+/**
+ * The repeat group for a send, or null when collapse does not apply: only a
+ * fixed system sender (system:*) writing to an active mailbox principal. A
+ * worker_poll recipient (review queues, duty-officer) is never collapsed,
+ * because its rows are work items a worker claims, not notices a person reads.
+ */
+async function resolveRepeatGroup(
+  query: DispatchQueryExecutor,
+  bound: { sender: string; sender_principal_id: string | null },
+  data: CreateAuthenticatedMessageData
+): Promise<RepeatGroup | null> {
+  const senderPrincipalId = bound.sender_principal_id;
+  if (!senderPrincipalId?.startsWith('system:')) return null;
+  const assessment = await assessDispatchRecipientWithQuery(query, data.recipient);
+  if (!assessment.ok || !isMailboxDeliveryMode(assessment.delivery_mode)) return null;
+  return {
+    recipient: assessment.canonical_principal,
+    senderPrincipalId,
+    subjectKey: data.subject_key == null ? null : normalizeDispatchSubjectKey(data.subject_key),
+    correlationId: data.correlation_id,
+  };
+}
+
+/** Open (queued, unread, unaddressed, undisposed) rows of one group, oldest first. */
+async function listOpenRepeats(
+  query: DispatchQueryExecutor,
+  group: RepeatGroup
+): Promise<DispatchMessage[]> {
+  const subjectClause =
+    group.subjectKey === null ? 'subject_key IS NULL AND correlation_id = $3' : 'subject_key = $3';
+  const order =
+    getDatabase().dialect === 'postgres'
+      ? 'ORDER BY created_at ASC, seq ASC'
+      : 'ORDER BY created_at ASC, COALESCE(seq, rowid) ASC';
+  const result = await query<DispatchMessageRow>(
+    `SELECT * FROM agent_dispatch_messages
+     WHERE recipient = $1 AND sender_principal_id = $2 AND ${subjectClause}
+       AND status = 'queued' AND acknowledged_at IS NULL AND addressed_at IS NULL
+       AND route_disposition IS NULL
+     ${order}`,
+    [group.recipient, group.senderPrincipalId, group.subjectKey ?? group.correlationId]
+  );
+  return result.rows.map(normalizeMessage);
+}
+
+const PRIORITY_RANK: Readonly<Record<DispatchMessagePriority, number>> = {
+  blocker: 0,
+  normal: 1,
+  heartbeat: 2,
+};
+
+/**
+ * The newest open row younger than the cooldown that may suppress a send of
+ * `priority`, or null (rows are oldest first). Only a row of the same or a
+ * higher priority suppresses: a blocker is never swallowed by an open normal
+ * row (its escalation would never start); it is written and folds the older
+ * rows in instead.
+ */
+function newestInsideCooldown(
+  rows: DispatchMessage[],
+  cooldownHours: number,
+  priority: DispatchMessagePriority
+): DispatchMessage | null {
+  if (!(cooldownHours > 0)) return null;
+  const cutoff = Date.now() - cooldownHours * HOUR_MS;
+  const sendRank = PRIORITY_RANK[priority] ?? PRIORITY_RANK.normal;
+  let found: DispatchMessage | null = null;
+  for (const row of rows) {
+    const created = Date.parse(row.created_at);
+    const rowRank = PRIORITY_RANK[row.priority] ?? PRIORITY_RANK.normal;
+    if (Number.isFinite(created) && created > cutoff && rowRank <= sendRank) found = row;
+  }
+  return found;
+}
+
+function foldedInLine(olders: DispatchMessage[]): string {
+  return `Folded in: ${String(olders.length)} earlier open notice(s) for this subject (${olders
+    .map(row => row.id)
+    .join(', ')}).`;
+}
+
+/**
+ * The surviving row's body, telling a reader what was folded into it. A JSON
+ * object body (Duty Officer escalations, handoffs) gains a `folded_in` field so
+ * it stays valid JSON; any other body gains the "Folded in:" line.
+ */
+function bodyWithFoldedIn(body: string, olders: DispatchMessage[]): string {
+  if (olders.length === 0) return body;
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return JSON.stringify({
+        ...(parsed as Record<string, unknown>),
+        folded_in: { count: olders.length, ids: olders.map(row => row.id) },
+      });
+    }
+  } catch {
+    // Not JSON: fall through to the plain-text line.
+  }
+  return `${body}\n${foldedInLine(olders)}`;
+}
+
+/**
+ * The open row that would suppress this send under the cooldown, or null.
+ * Read-only: the Taskmaster expectation recovery uses it to tell a suppressed
+ * retry (no row carries its key, by design) from a crashed one.
+ */
+export async function findRepeatSuppressor(
+  context: DispatchSenderContext,
+  data: CreateAuthenticatedMessageData
+): Promise<DispatchMessage | null> {
+  const bound = bindSenderContext(context);
+  const query: DispatchQueryExecutor = (sql, params) => getDatabase().query(sql, params);
+  const group = await resolveRepeatGroup(query, bound, data);
+  if (!group) return null;
+  return newestInsideCooldown(
+    await listOpenRepeats(query, group),
+    dispatchRepeatCooldownHours(),
+    data.priority ?? 'normal'
+  );
+}
+
+/**
+ * Collapse wrapper (WO-HARNESS-XO-MAILBOX-LIFECYCLE-01). In one transaction:
+ * idempotency check; cooldown lookup over the open rows of the same recipient,
+ * sender and subject (subject_key, else correlation_id); then either nothing is
+ * written and the EXISTING open row is returned (a row younger than
+ * DISPATCH_REPEAT_COOLDOWN_HOURS exists), or the new row is inserted with a
+ * "Folded in:" line naming the older open rows, and each of those is superseded
+ * by supersedeRepeatByNewer (status done, route_disposition superseded; never
+ * cancelled). Not for callers inside an outer transaction: SQLite refuses
+ * nested transactions, and none of the emitters runs in one.
+ */
+async function createCollapsedSystemMessage(
+  bound: { sender: string; sender_principal_id: string | null },
+  data: CreateAuthenticatedMessageData
+): Promise<DispatchMessage> {
+  const db = getDatabase();
+  const cooldownHours = dispatchRepeatCooldownHours();
+  const run = async (query: DispatchQueryExecutor): Promise<DispatchMessage> => {
+    const existing = await findIdempotentMessage(query, data.idempotency_key, bound);
+    const existingRow = existing.rows[0];
+    if (existingRow) return normalizeMessage(existingRow);
+    const group = await resolveRepeatGroup(query, bound, data);
+    if (!group) return createAuthenticatedMessageWithQuery(query, { bound, data });
+    if (db.dialect === 'postgres') {
+      await query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+        `dispatch:repeat:${group.recipient}:${group.senderPrincipalId}:${group.subjectKey ?? `corr:${group.correlationId}`}`,
+      ]);
+    }
+    const open = await listOpenRepeats(query, group);
+    const suppressor = newestInsideCooldown(open, cooldownHours, data.priority ?? 'normal');
+    if (suppressor) {
+      log.info(
+        {
+          suppressedKey: data.idempotency_key,
+          existingId: suppressor.id,
+          recipient: group.recipient,
+          sender: group.senderPrincipalId,
+          subjectKey: group.subjectKey,
+          cooldownHours,
+        },
+        'dispatch.repeat_suppressed'
+      );
+      return suppressor;
+    }
+    // Only rows of the same or a lower priority are folded in: an open blocker is
+    // never retired by a newer normal or heartbeat row; it stays open on its own.
+    const sendRank = PRIORITY_RANK[data.priority ?? 'normal'] ?? PRIORITY_RANK.normal;
+    const foldable = open.filter(
+      row => (PRIORITY_RANK[row.priority] ?? PRIORITY_RANK.normal) >= sendRank
+    );
+    const body = bodyWithFoldedIn(data.body, foldable);
+    const newer = await createAuthenticatedMessageWithQuery(query, {
+      bound,
+      data: { ...data, body },
+    });
+    for (const older of foldable) {
+      const superseded = await supersedeRepeatByNewer(
+        { older_id: older.id, newer_id: newer.id, actor: group.senderPrincipalId },
+        query
+      );
+      if (!superseded) throw new Error('dispatch_repeat_supersede_lost_race');
+    }
+    if (foldable.length > 0) {
+      log.info(
+        {
+          newerId: newer.id,
+          foldedIds: foldable.map(row => row.id),
+          sender: group.senderPrincipalId,
+        },
+        'dispatch.repeat_collapsed'
+      );
+    }
+    return newer;
+  };
+  return withRetriedMailboxTransaction(() => db.withTransaction(run, MAILBOX_TRANSACTION_OPTIONS));
+}
+
+const defaultDispatchQuery: DispatchQueryExecutor = (sql, params) =>
+  getDatabase().query(sql, params);
+
+/**
+ * Retire an OLDER open mailbox repeat in favour of a NEWER row of the same group
+ * (WO-HARNESS-XO-MAILBOX-LIFECYCLE-01). The older row becomes status done with
+ * completed_at set, route_disposition superseded and result_body
+ * {"reason":"repeat","superseded_by":<newer id>}; it stays readable and is
+ * NEVER cancelled (cancellation means cancellation only). The newer row is not
+ * touched. Only an older row still queued, never acknowledged or addressed, not
+ * already disposed, from a system:* sender, and matching the newer row's
+ * recipient, sender and subject (subject_key, else correlation_id) is changed;
+ * anything else returns null. The actor must start with system:.
+ */
+export async function supersedeRepeatByNewer(
+  data: { older_id: string; newer_id: string; actor: string },
+  query?: DispatchQueryExecutor
+): Promise<DispatchMessage | null> {
+  if (!data.actor.startsWith('system:') || data.older_id === data.newer_id) return null;
+  const execute: DispatchQueryExecutor = query ?? defaultDispatchQuery;
+  const now = nowIso();
+  const update = await execute(
+    `UPDATE agent_dispatch_messages
+     SET status = 'done',
+         route_disposition = 'superseded',
+         route_disposed_at = $3,
+         completed_at = $3,
+         result_body = $4,
+         lease_owner = NULL,
+         lease_expires_at = NULL
+     WHERE id = $1
+       AND status = 'queued'
+       AND acknowledged_at IS NULL
+       AND addressed_at IS NULL
+       AND route_disposition IS NULL
+       AND sender_principal_id LIKE 'system:%'
+       AND EXISTS (
+         SELECT 1 FROM agent_dispatch_messages newer
+         WHERE newer.id = $2
+           AND newer.recipient = agent_dispatch_messages.recipient
+           AND newer.sender_principal_id = agent_dispatch_messages.sender_principal_id
+           AND (
+             (newer.subject_key IS NOT NULL
+               AND newer.subject_key = agent_dispatch_messages.subject_key)
+             OR (newer.subject_key IS NULL AND agent_dispatch_messages.subject_key IS NULL
+               AND newer.correlation_id = agent_dispatch_messages.correlation_id)
+           )
+       )`,
+    [
+      data.older_id,
+      data.newer_id,
+      now,
+      JSON.stringify({ reason: 'repeat', superseded_by: data.newer_id }),
+    ]
+  );
+  if (update.rowCount !== 1) return null;
+  const message = await readMessageInTransaction(execute, data.older_id);
+  log.info(
+    { olderId: data.older_id, newerId: data.newer_id, actor: data.actor },
+    'dispatch.repeat_superseded'
+  );
+  return message;
 }
 
 /**
@@ -958,9 +1323,8 @@ export async function listMessagesBySeqCursor(filters: {
     params
   );
   // `cursor_seq` is selected explicitly rather than read off the row's `seq`:
-  // Postgres returns a BIGINT identity as a STRING through the driver while
-  // SQLite returns a number, and `seq` is not part of the DispatchMessage
-  // contract. Coercing here keeps that dialect difference out of every caller.
+  // it is COALESCE(seq, rowid), never null. The row's own `seq` (null when never
+  // assigned) is coerced to a number by normalizeMessage, like every reader.
   return result.rows.map(row => ({
     ...normalizeMessage(row),
     cursor_seq: Number(row.cursor_seq),
@@ -974,6 +1338,20 @@ export async function listMessages(filters: {
   allowBoardAlias?: boolean;
   subject_key?: string;
   route_disposition?: DispatchRouteDisposition;
+  /**
+   * Lexical lower bound on created_at (WO-HARNESS-DISPATCH-ROUTING-CUTOFF-01).
+   * Pass a DATE prefix such as '2026-11-01': it orders correctly against both
+   * ISO ('2026-11-01T...') and SQLite datetime ('2026-11-01 ...') text, so the
+   * oldest-first queued page is not filled with fenced history rows.
+   */
+  created_at_gte?: string;
+  /**
+   * Keep only rows whose raw body text contains this literal substring
+   * (WO-HARNESS-MERGE-MANAGER-RECOVERY-01). The review-conflict lookup passes the exact
+   * head SHA so rows for older heads of the same pull request cannot fill the page.
+   * A necessary-condition filter: callers still parse and check the body.
+   */
+  body_contains?: string;
 }): Promise<DispatchMessage[]> {
   const clauses: string[] = [];
   const params: unknown[] = [];
@@ -1008,6 +1386,14 @@ export async function listMessages(filters: {
   if (filters.route_disposition !== undefined) {
     params.push(filters.route_disposition);
     clauses.push(`route_disposition = $${params.length}`);
+  }
+  if (filters.created_at_gte !== undefined) {
+    params.push(filters.created_at_gte);
+    clauses.push(`created_at >= $${params.length}`);
+  }
+  if (filters.body_contains !== undefined) {
+    params.push(`%${escapeLikeLiteral(filters.body_contains)}%`);
+    clauses.push(`body LIKE $${params.length} ESCAPE '\\'`);
   }
   if (filters.status === 'queued') {
     params.push(nowIso());
@@ -1246,7 +1632,7 @@ export async function claimMessage(data: {
   delivery_principal?: string | null;
   leaseDurationMs?: number;
   workerStaleAfterMs?: number;
-}): Promise<DispatchMessage | null> {
+}): Promise<ClaimedDispatchMessage | null> {
   const db = getDatabase();
   await evaluateWorkerStaleness(data.workerStaleAfterMs ?? DEFAULT_WORKER_STALE_AFTER_MS);
   const now = nowIso();
@@ -1360,6 +1746,18 @@ export async function claimMessage(data: {
       ]
     );
     if (claimUpdate.rowCount !== 1) return null;
+    // CLAIM BOUNDARY: read after the claim UPDATE, in the same transaction, so
+    // the write lock is already held and no insert can land between the claim
+    // and this read (see ClaimedDispatchMessage).
+    const boundaryRow = (
+      await txQuery<{ boundary: unknown }>(
+        'SELECT MAX(seq) AS boundary FROM agent_dispatch_messages'
+      )
+    ).rows[0];
+    const boundary =
+      boundaryRow?.boundary === null || boundaryRow?.boundary === undefined
+        ? Number.NaN
+        : Number(boundaryRow.boundary);
     const claimed = await txQuery<DispatchMessageRow>(
       `SELECT * FROM agent_dispatch_messages
        WHERE id = $1 AND status = 'claimed' AND lease_owner = $2 AND fencing_token = $3`,
@@ -1385,7 +1783,10 @@ export async function claimMessage(data: {
         ]
       );
     }
-    return claimedRow ? normalizeMessage(claimedRow) : null;
+    if (!claimedRow) return null;
+    const message: ClaimedDispatchMessage = normalizeMessage(claimedRow);
+    if (Number.isFinite(boundary)) message.claimBoundarySeq = boundary;
+    return message;
   });
 }
 
@@ -1427,7 +1828,15 @@ async function validateMailboxActor(
   ) {
     return { ok: false, reason: 'wrong_mode' };
   }
-  if (message.status !== 'queued') return { ok: false, reason: 'not_queued' };
+  if (message.status !== 'queued') {
+    // WO-HARNESS-XO-MAILBOX-LIFECYCLE-01: addressing is terminal (status done),
+    // so an addressed row must still pass for its own principal. Otherwise the
+    // receipt UPDATE's own final re-read, and every retried acknowledge or
+    // address (completeCommandMessage relies on that), would turn ok into
+    // not_queued. Any other non-queued status is still refused.
+    if (message.status === 'done' && message.addressed_at !== null) return null;
+    return { ok: false, reason: 'not_queued' };
+  }
   return null;
 }
 
@@ -1437,6 +1846,11 @@ export async function disposeMessageByMachine(
     actor: string;
     disposition: 'expired' | 'auto_surfaced';
     requireNoReceipt?: boolean;
+    /**
+     * Evidence note stored as result_body (WO-HARNESS-XO-MAILBOX-LIFECYCLE-01,
+     * the K3 disk-alert class). Omitted: result_body is left as it is.
+     */
+    note?: string;
   },
   transactionQuery?: DispatchQueryExecutor
 ): Promise<DispatchMailboxResult> {
@@ -1456,13 +1870,15 @@ export async function disposeMessageByMachine(
     const update = await query(
       data.requireNoReceipt
         ? `UPDATE agent_dispatch_messages
-           SET route_disposition = $2, route_disposed_at = $3
+           SET route_disposition = $2, route_disposed_at = $3,
+               result_body = COALESCE($4, result_body)
            WHERE id = $1 AND route_disposition IS NULL
              AND acknowledged_at IS NULL AND addressed_at IS NULL AND status = 'queued'`
         : `UPDATE agent_dispatch_messages
-           SET route_disposition = $2, route_disposed_at = $3
+           SET route_disposition = $2, route_disposed_at = $3,
+               result_body = COALESCE($4, result_body)
            WHERE id = $1 AND route_disposition IS NULL`,
-      [data.id, data.disposition, now]
+      [data.id, data.disposition, now, data.note ?? null]
     );
     const finalMessage = await readMessageInTransaction(query, data.id);
     if (!finalMessage) return { ok: false, reason: 'not_found' };
@@ -1483,8 +1899,20 @@ export async function disposeMessageByMachine(
   };
 
   if (transactionQuery) return execute(transactionQuery);
-  return withRetriedMailboxTransaction(() => getDatabase().withTransaction(execute));
+  return withRetriedMailboxTransaction(() =>
+    getDatabase().withTransaction(execute, MAILBOX_TRANSACTION_OPTIONS)
+  );
 }
+
+/**
+ * Mailbox receipts read the row, validate it, then UPDATE it. Under a deferred
+ * SQLite BEGIN that UPDATE is a lock upgrade, and SQLite fails an upgrade at
+ * once (no busy_timeout wait) when another process holds or has just taken the
+ * write lock. The retry below then had only about 30ms of budget, which CI load
+ * exceeded (bdc-harness runs 41772183976, 41780148151). Taking the write lock
+ * at BEGIN lets busy_timeout do the waiting.
+ */
+const MAILBOX_TRANSACTION_OPTIONS = { immediate: true } as const;
 
 function isRetriableMailboxTransactionError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
@@ -1514,7 +1942,7 @@ function equalHexDigest(left: string, right: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-async function validateXoLeaseBind(
+export async function validateXoLeaseBind(
   query: DispatchQueryExecutor,
   principalId: string,
   bind?: XoLeaseBind
@@ -1546,7 +1974,7 @@ async function validateXoLeaseBind(
   return null;
 }
 
-function xoLeaseBindPredicate(
+export function xoLeaseBindPredicate(
   principalId: string,
   bind?: XoLeaseBind
 ): { sql: string; params: unknown[] } {
@@ -1622,13 +2050,82 @@ export async function mailboxDepthByPrincipal(): Promise<MailboxDepthResult> {
   return { cutover_at: cutoverAt, ...principals };
 }
 
+export interface RecipientReceiptCounts {
+  /** No acknowledgement, no address, no route disposition (same as MailboxDepth.unread). */
+  unread: number;
+  /** Acknowledged, not addressed, no route disposition. */
+  acked: number;
+  /** addressed_at set. */
+  addressed: number;
+}
+
+export interface DispatchStatusCounts {
+  queue: Record<DispatchMessageStatus, number>;
+  recipients: Record<string, RecipientReceiptCounts>;
+}
+
+/**
+ * Whole-table counts for /api/dispatch/status (WO-HARNESS-XO-MAILBOX-LIFECYCLE-01,
+ * bdc-xo#2170 item 2): the status GROUP BY and, per resolved recipient, the
+ * receipt split derived from the timestamp columns. Separate from
+ * mailboxDepthByPrincipal, whose exact shape is pinned by its own contract.
+ */
+export async function dispatchStatusCounts(): Promise<DispatchStatusCounts> {
+  const db = getDatabase();
+  const statuses = await db.query<{ status: DispatchMessageStatus; n: number | string }>(
+    'SELECT status, COUNT(*) AS n FROM agent_dispatch_messages GROUP BY status'
+  );
+  const queue: Record<DispatchMessageStatus, number> = {
+    queued: 0,
+    claimed: 0,
+    done: 0,
+    failed: 0,
+    cancelled: 0,
+  };
+  for (const row of statuses.rows) queue[row.status] = Number(row.n);
+  const receipts = await db.query<{
+    recipient: string;
+    unread: number | string;
+    acked: number | string;
+    addressed: number | string;
+  }>(
+    `SELECT LOWER(TRIM(COALESCE(resolved_recipient, recipient))) AS recipient,
+       SUM(CASE WHEN acknowledged_at IS NULL AND addressed_at IS NULL AND route_disposition IS NULL THEN 1 ELSE 0 END) AS unread,
+       SUM(CASE WHEN acknowledged_at IS NOT NULL AND addressed_at IS NULL AND route_disposition IS NULL THEN 1 ELSE 0 END) AS acked,
+       SUM(CASE WHEN addressed_at IS NOT NULL THEN 1 ELSE 0 END) AS addressed
+     FROM agent_dispatch_messages
+     GROUP BY LOWER(TRIM(COALESCE(resolved_recipient, recipient)))`
+  );
+  const recipients: Record<string, RecipientReceiptCounts> = {};
+  for (const row of receipts.rows) {
+    recipients[row.recipient] = {
+      unread: Number(row.unread),
+      acked: Number(row.acked),
+      addressed: Number(row.addressed),
+    };
+  }
+  return { queue, recipients };
+}
+
 export async function acknowledgeMessage(data: {
   id: string;
+  /** The mailbox principal the row must be addressed to (validated below). */
   principal_id: string;
+  /**
+   * The authenticated principal actually performing the ack, when it differs
+   * from the mailbox (a credential acking for a mailbox in its receive_as).
+   * Recorded in acknowledged_by for audit. The caller is responsible for
+   * having verified receive_as; the mailbox check still runs on principal_id.
+   */
+  acting_principal_id?: string;
   bind?: XoLeaseBind;
 }): Promise<DispatchMailboxResult> {
   const db = getDatabase();
   const principalId = canonicalizePrincipal(data.principal_id);
+  const ackActor =
+    data.acting_principal_id !== undefined
+      ? canonicalizePrincipal(data.acting_principal_id)
+      : principalId;
   const now = nowIso();
   return withRetriedMailboxTransaction(() =>
     db.withTransaction(async txQuery => {
@@ -1639,16 +2136,18 @@ export async function acknowledgeMessage(data: {
       const invalid = await validateMailboxActor(txQuery, message, principalId);
       if (invalid) return invalid;
       if (message.acknowledged_by !== null) {
-        return message.acknowledged_by === principalId
+        return message.acknowledged_by === ackActor
           ? { ok: true, message }
           : { ok: false, reason: 'actor_mismatch' };
       }
 
       const leasePredicate = xoLeaseBindPredicate(principalId, data.bind);
+      // acknowledged_by is bound after the lease params ($4-$8 when present).
+      const ackActorParam = 4 + leasePredicate.params.length;
       const update = await txQuery(
         `UPDATE agent_dispatch_messages
        SET acknowledged_at = $2,
-           acknowledged_by = $3
+           acknowledged_by = $${ackActorParam}
        WHERE id = $1
          AND status = 'queued'
          AND acknowledged_at IS NULL
@@ -1661,7 +2160,7 @@ export async function acknowledgeMessage(data: {
              AND CAST(recipient_principal.active AS TEXT) IN ('1', 'true')
              AND recipient_principal.delivery_mode IN ('drain_on_start', 'notify_only')
          )${leasePredicate.sql}`,
-        [data.id, now, principalId, ...leasePredicate.params]
+        [data.id, now, principalId, ...leasePredicate.params, ackActor]
       );
       if (update.rowCount === 0 && principalId === 'xo') {
         const staleBind = await validateXoLeaseBind(txQuery, principalId, data.bind);
@@ -1671,12 +2170,12 @@ export async function acknowledgeMessage(data: {
       if (!finalMessage) return { ok: false, reason: 'not_found' };
       const finalInvalid = await validateMailboxActor(txQuery, finalMessage, principalId);
       if (finalInvalid) return finalInvalid;
-      if (finalMessage.acknowledged_by === principalId) return { ok: true, message: finalMessage };
+      if (finalMessage.acknowledged_by === ackActor) return { ok: true, message: finalMessage };
       if (update.rowCount === 0 && finalMessage.acknowledged_by === null) {
         return { ok: false, reason: 'actor_mismatch' };
       }
       return { ok: false, reason: 'actor_mismatch' };
-    })
+    }, MAILBOX_TRANSACTION_OPTIONS)
   );
 }
 
@@ -1705,10 +2204,15 @@ export async function addressMessage(data: {
       }
 
       const leasePredicate = xoLeaseBindPredicate(principalId, data.bind);
+      // WO-HARNESS-XO-MAILBOX-LIFECYCLE-01: addressing is terminal. The same
+      // UPDATE moves the row to status done with completed_at = addressed_at,
+      // so an addressed row leaves every status-queued reader.
       const update = await txQuery(
         `UPDATE agent_dispatch_messages
        SET addressed_at = $2,
-           addressed_by = $3
+           addressed_by = $3,
+           status = 'done',
+           completed_at = $2
        WHERE id = $1
          AND status = 'queued'
          AND acknowledged_by = $3
@@ -1740,7 +2244,7 @@ export async function addressMessage(data: {
         return { ok: false, reason: 'actor_mismatch' };
       }
       return { ok: false, reason: 'actor_mismatch' };
-    })
+    }, MAILBOX_TRANSACTION_OPTIONS)
   );
 }
 
@@ -2071,6 +2575,50 @@ export async function supersedeMessage(data: {
   });
 }
 
+/**
+ * Retire a QUEUED row because a claimed row already covers its work
+ * (WO-HARNESS-OVERSEER-RECHECK-DEDUPE-PER-HEAD-01: the review worker supersedes
+ * redundant queued reviews of the head it just claimed). Only a row whose own
+ * `seq` is set and <= `boundary_seq` (the claim's `claimBoundarySeq`) is
+ * touched: a NULL-seq row is never provably older than the claim. Unlike
+ * `supersedeMessage` no replacement row is created -- the replacement is the
+ * row that was claimed, named in `reason`. The row is marked
+ * status='cancelled' + route_disposition='superseded' (never a bare cancel)
+ * and `reason` is stored as `result_body` = {"reason": <reason>,
+ * "superseded_by": <claimed id>}. Only a row still 'queued' is touched, so a
+ * row another worker claimed in the meantime is left alone; returns null then.
+ */
+export async function supersedeQueuedMessageByClaim(data: {
+  id: string;
+  claimed_id: string;
+  boundary_seq: number;
+  reason: string;
+}): Promise<DispatchMessage | null> {
+  if (data.id === data.claimed_id || !Number.isFinite(data.boundary_seq)) return null;
+  const db = getDatabase();
+  const resultBody = JSON.stringify({ reason: data.reason, superseded_by: data.claimed_id });
+  const sql = `UPDATE agent_dispatch_messages
+     SET status = 'cancelled',
+         route_disposition = 'superseded',
+         completed_at = $2,
+         result_body = $3,
+         lease_owner = NULL,
+         lease_expires_at = NULL
+     WHERE id = $1
+       AND status = 'queued'
+       AND seq IS NOT NULL
+       AND seq <= $4`;
+  const params = [data.id, nowIso(), resultBody, data.boundary_seq];
+  if (db.dialect === 'postgres') {
+    const result = await db.query<DispatchMessageRow>(`${sql} RETURNING *`, params);
+    const row = result.rows[0];
+    return row ? normalizeMessage(row) : null;
+  }
+  const result = await db.query(sql, params);
+  if (result.rowCount !== 1) return null;
+  return getMessage(data.id);
+}
+
 export type DispatchEscalationLeg = 'telegram' | 'sms';
 
 export async function claimDispatchEscalation(data: {
@@ -2109,6 +2657,28 @@ export async function releaseDispatchEscalationClaim(data: {
 
 export async function ensureXoEscalationHandoffs(activatedAt: string): Promise<number> {
   if (!Number.isFinite(Date.parse(activatedAt))) return 0;
+  // WO-HARNESS-XO-MAILBOX-LIFECYCLE-01: a source whose subject already has an
+  // open blocker system:dispatch row in the xo mailbox younger than the cooldown
+  // (handoffs are always blocker, and only a same-or-higher priority row
+  // suppresses) would only be suppressed by the collapse wrapper and, writing no handoff row, be
+  // reselected on every pass. Excluding it here keeps those sources from
+  // starving the LIMIT; newest first so fresh blockers are handed off first.
+  const cooldownHours = dispatchRepeatCooldownHours();
+  const params: unknown[] = [activatedAt];
+  let cooldownClause = '';
+  if (cooldownHours > 0) {
+    params.push(new Date(Date.now() - cooldownHours * HOUR_MS).toISOString());
+    cooldownClause = `
+       AND NOT EXISTS (SELECT 1 FROM agent_dispatch_messages recent
+         WHERE recent.sender_principal_id = 'system:dispatch' AND recent.recipient = 'xo'
+           AND recent.status = 'queued' AND recent.acknowledged_at IS NULL
+           AND recent.addressed_at IS NULL AND recent.route_disposition IS NULL
+           AND recent.priority = 'blocker'
+           AND recent.created_at > $2
+           AND ((source.subject_key IS NOT NULL AND recent.subject_key = source.subject_key)
+             OR (source.subject_key IS NULL AND recent.subject_key IS NULL
+               AND recent.correlation_id = source.correlation_id)))`;
+  }
   const rows = await getDatabase().query<DispatchMessageRow>(
     `SELECT source.* FROM agent_dispatch_messages source
      WHERE source.created_at >= $1 AND source.priority = 'blocker'
@@ -2119,27 +2689,31 @@ export async function ensureXoEscalationHandoffs(activatedAt: string): Promise<n
        AND (source.route_disposition IS NULL OR source.route_disposition <> 'superseded')
        AND NOT EXISTS (SELECT 1 FROM agent_dispatch_messages handoff
          WHERE handoff.idempotency_key = 'xo-handoff:' || source.id
-           AND handoff.sender_principal_id = 'system:dispatch') LIMIT 100`,
-    [activatedAt]
+           AND handoff.sender_principal_id = 'system:dispatch')${cooldownClause}
+     ORDER BY source.created_at DESC LIMIT 100`,
+    params
   );
   let created = 0;
   for (const row of rows.rows) {
     const source = normalizeMessage(row);
+    const idempotencyKey = `xo-handoff:${source.id}`;
     try {
-      await createAuthenticatedMessage(
+      const handoff = await createAuthenticatedMessage(
         { kind: 'system', sender: 'dispatch' },
         {
           correlation_id: source.correlation_id,
-          idempotency_key: `xo-handoff:${source.id}`,
+          idempotency_key: idempotencyKey,
           task_type: 'agent_message',
           recipient: 'xo',
           priority: 'blocker',
           subject_key: source.subject_key,
           repeat_reason: source.subject_key ? 'system XO escalation handoff' : null,
           body: JSON.stringify({ source_id: source.id, kind: 'xo_escalation_handoff' }),
+          collapse_repeats: true,
         }
       );
-      created++;
+      // A suppressed send returns the existing open row and does not count.
+      if (handoff.idempotency_key === idempotencyKey) created++;
     } catch {
       log.warn(
         { sourceId: source.id, failureClass: 'handoff_create_rejected' },
@@ -2164,19 +2738,39 @@ export async function listEligibleXoEscalations(activatedAt: string): Promise<Di
   return result.rows.map(normalizeMessage);
 }
 
+function isChiefSuccessfulReply(source: DispatchMessage): boolean {
+  return (
+    source.sender_principal_id === 'grokbot' &&
+    source.sender === 'grokbot' &&
+    source.task_type === 'agent_message' &&
+    source.status === 'done' &&
+    source.task_outcome === 'succeeded' &&
+    source.result_body !== null &&
+    source.result_body.trim() !== ''
+  );
+}
+
 /** Deterministic crash-gap owner; `outcome-notice:<id>` prevents duplicate notices. */
 async function attemptDispatchOutcomeNotice(
   source: DispatchMessage,
-  activatedAt: string | undefined
+  activatedAt: string | undefined,
+  scope: 'all' | 'chief-success' = 'all'
 ): Promise<boolean> {
+  const chiefReply = isChiefSuccessfulReply(source);
   if (
     !activatedAt ||
     !Number.isFinite(Date.parse(activatedAt)) ||
     source.created_at < new Date(activatedAt).toISOString() ||
     source.sender === 'dispatch' ||
     source.sender_principal_id == null ||
+    // WO-HARNESS-XO-MAILBOX-LIFECYCLE-01: an addressed row (terminal done) and
+    // a superseded or otherwise disposed row are mailbox closures, not work
+    // outcomes; a blocker notice for each would recreate the flood.
+    source.addressed_at !== null ||
+    source.route_disposition !== null ||
     !(['done', 'failed'] as DispatchMessageStatus[]).includes(source.status) ||
-    source.task_outcome === 'succeeded'
+    (scope === 'chief-success' && !chiefReply) ||
+    (source.task_outcome === 'succeeded' && !chiefReply)
   )
     return false;
   try {
@@ -2187,13 +2781,21 @@ async function attemptDispatchOutcomeNotice(
         idempotency_key: `outcome-notice:${source.id}`,
         task_type: 'agent_message',
         recipient: source.sender,
-        priority: 'blocker',
+        priority: chiefReply ? 'normal' : 'blocker',
         subject_key: source.subject_key,
         repeat_reason: source.subject_key ? 'system outcome notice' : null,
         body: JSON.stringify({
           source_id: source.id,
           status: source.status,
           task_outcome: source.task_outcome,
+          ...(chiefReply
+            ? {
+                kind: 'companion_worker_reply',
+                result_body: source.result_body,
+                worker_recipient: source.recipient,
+                untrusted: true,
+              }
+            : {}),
         }),
       }
     );
@@ -2207,14 +2809,29 @@ async function attemptDispatchOutcomeNotice(
   }
 }
 
-export async function reconcileDispatchOutcomeNotices(activatedAt: string): Promise<number> {
+export async function reconcileDispatchOutcomeNotices(
+  activatedAt: string,
+  scope: 'all' | 'chief-success' = 'all'
+): Promise<number> {
+  if (scope !== 'all' && scope !== 'chief-success')
+    throw new Error('dispatch_notice_scope_invalid');
   if (!Number.isFinite(Date.parse(activatedAt))) return 0;
+  const chiefSuccess = `(source.sender_principal_id = 'grokbot'
+    AND source.sender = 'grokbot' AND source.task_type = 'agent_message'
+    AND source.status = 'done' AND source.task_outcome = 'succeeded'
+    AND TRIM(COALESCE(source.result_body, '')) <> '')`;
+  const outcomePredicate =
+    scope === 'chief-success'
+      ? chiefSuccess
+      : `((source.task_outcome IS NULL OR source.task_outcome IN ('failed', 'blocked')) OR ${chiefSuccess})`;
   const candidates = await getDatabase().query<DispatchMessageRow>(
     `SELECT source.* FROM agent_dispatch_messages source WHERE source.created_at >= $1
      AND source.sender <> 'dispatch'
      AND source.sender_principal_id IS NOT NULL
      AND source.status IN ('done', 'failed')
-     AND (source.task_outcome IS NULL OR source.task_outcome IN ('failed', 'blocked'))
+     AND source.addressed_at IS NULL
+     AND source.route_disposition IS NULL
+     AND ${outcomePredicate}
      AND NOT EXISTS (SELECT 1 FROM agent_dispatch_messages notice
        WHERE notice.idempotency_key = 'outcome-notice:' || source.id
          AND notice.sender_principal_id = 'system:dispatch') LIMIT 100`,
@@ -2222,7 +2839,7 @@ export async function reconcileDispatchOutcomeNotices(activatedAt: string): Prom
   );
   let created = 0;
   for (const row of candidates.rows) {
-    if (await attemptDispatchOutcomeNotice(normalizeMessage(row), activatedAt)) created++;
+    if (await attemptDispatchOutcomeNotice(normalizeMessage(row), activatedAt, scope)) created++;
   }
   return created;
 }

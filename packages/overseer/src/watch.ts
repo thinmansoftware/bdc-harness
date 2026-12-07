@@ -2,6 +2,7 @@ import type { WorkflowRunStatus } from '@archon/workflows/schemas/workflow-run';
 import { TERMINAL_WORKFLOW_STATUSES } from '@archon/workflows/schemas/workflow-run';
 import { createLogger } from '@archon/paths';
 import { classifyError } from './classify';
+import { recordSweepProgress } from './merge-sweep-liveness';
 import { decide } from './decide';
 import { isPrMergeReady, isPrGreen, judgePullRequest } from './judge-pr';
 import {
@@ -146,13 +147,47 @@ export function recoverHeadBranchFromEvents(events: OverseerWorkflowEvent[]): st
 
 async function assessRun(
   run: OverseerRunRecord,
-  deps: OverseerRunStoreDeps & GitHubClientDeps
+  deps: OverseerRunStoreDeps & GitHubClientDeps,
+  recovery?: WatchRecovery
 ): Promise<WatchedRunRecord> {
-  if (!run.headBranch) {
-    const recovered = recoverHeadBranchFromEvents(await deps.listRunEvents(run.id));
-    if (recovered) run = { ...run, headBranch: recovered };
+  // A non-empty unique_branch= from the run's own events is the branch that
+  // was actually pushed. It wins even when metadata already has head_branch.
+  // When no event reports a branch, keep the metadata-derived head.
+  const events = await deps.listRunEvents(run.id);
+  const recovered = recoverHeadBranchFromEvents(events);
+  if (recovered) run = { ...run, headBranch: recovered };
+  const isActive = run.status === 'running' || run.status === 'interrupted';
+  const recoveryEvent = recovery ? await recovery.selectEvent(run, events) : undefined;
+  const prEvidence =
+    isActive && !recoveryEvent
+      ? {
+          exists: false,
+          state: 'missing' as const,
+          mergeable: null,
+          checks: { total: 0, passed: 0, failed: 0, pending: 0 },
+        }
+      : await judgePullRequest(run, deps);
+  const base = {
+    runId: run.id,
+    woId: run.woId,
+    repo: run.repo,
+    owner: run.owner,
+    status: run.status,
+    headBranch: run.headBranch,
+    workingPath: run.workingPath,
+    metadata: run.metadata,
+    prEvidence,
+  };
+  if (isActive || (recoveryEvent && prEvidence.state !== 'merged' && !isPrMergeReady(prEvidence))) {
+    return {
+      ...base,
+      action: recoveryEvent ? 'escalate' : 'ignore',
+      reason: recoveryEvent
+        ? 'persisted recovery evidence'
+        : 'active run without recovery evidence',
+      recoveryEvent,
+    };
   }
-  const prEvidence = await judgePullRequest(run, deps);
 
   if (prEvidence.state === 'merged') {
     return {
@@ -242,7 +277,6 @@ async function assessRun(
   // with green PRs -- the original tail-node false-fail case -- and still tags them
   // errorClass: 'tail_node_false_fail'.)
 
-  const events = await deps.listRunEvents(run.id);
   const lastEvent = selectFailureEvent(events);
   const errorClass = classifyError({
     message: eventMessage(lastEvent),
@@ -286,7 +320,16 @@ export interface WatchHeartbeatLogger {
   warn?(obj: Record<string, unknown>, msg: string): void;
 }
 
+export interface WatchRecovery {
+  selectEvent(
+    run: OverseerRunRecord,
+    events: OverseerWorkflowEvent[]
+  ): Promise<OverseerWorkflowEvent | undefined>;
+  handle(record: WatchedRunRecord): Promise<boolean>;
+}
+
 export interface WatchOnceOptions {
+  recovery?: WatchRecovery;
   /** Injected logger for the heartbeat line; defaults to the module logger. */
   logger?: WatchHeartbeatLogger;
   /** Oldest-first per-tick cap; defaults to OVERSEER_WATCH_MAX_RUNS_PER_TICK (25). */
@@ -320,11 +363,16 @@ export async function watchOnce(
   options: WatchOnceOptions = {}
 ): Promise<WatchedRunRecord[]> {
   const heartbeatLogger: WatchHeartbeatLogger = options.logger ?? log;
+  recordSweepProgress();
   const runs = await deps.listRunsForWatch();
   // listRunsForWatch is oldest-first. Filter non-terminal rows, then continue the
   // current fair pass so permanently unmerged old rows cannot hide later work.
   const maxRunsPerTick = options.maxRunsPerTick ?? resolveWatchMaxRunsPerTick();
-  const allTerminalRuns = runs.filter(run => isTerminalStatus(run.status));
+  const allTerminalRuns = runs.filter(
+    run =>
+      isTerminalStatus(run.status) ||
+      (options.recovery && ['running', 'interrupted'].includes(run.status))
+  );
   let unevaluatedRuns = allTerminalRuns.filter(run => !evaluatedRunIdsThisPass.has(run.id));
   if (unevaluatedRuns.length === 0 && allTerminalRuns.length > 0) {
     evaluatedRunIdsThisPass.clear();
@@ -341,7 +389,7 @@ export async function watchOnce(
     // every future tick -- exactly the failure class #1348 already fixed one level
     // downstream in handleRecord. One bad run's lookup must never take down the watcher.
     try {
-      outcomes.push(await assessRun(run, deps));
+      outcomes.push(await assessRun(run, deps, options.recovery));
     } catch (error) {
       log.error(
         { err: error as Error, runId: run.id, woId: run.woId },
@@ -434,6 +482,9 @@ export async function watchOnce(
       runsEvaluated: terminalRuns.length,
       runsTotal: runs.length,
       prsEvaluated: discovery.evaluated,
+      // Every listed PR is classified structurally each pass at zero GitHub cost;
+      // only approved ones consume evidence budget (`prsEvaluated`).
+      prsClassified: discovery.structurallyClassified,
       prCandidates: discovery.candidates.length,
       prDiscoveryUnavailable: discovery.unavailable,
       // Null when discovery ran. Otherwise the reason token; the matching warn
@@ -457,6 +508,7 @@ export async function watchOnce(
     },
     'merge-coordinator.heartbeat_evaluated'
   );
+  recordSweepProgress();
   return outcomes;
 }
 
@@ -475,10 +527,12 @@ export async function watchLoop(
      */
     discovery?: WatchOnceOptions['discovery'];
     discoveryEnabled?: boolean;
+    recovery?: WatchRecovery;
   } = {}
 ): Promise<void> {
   const intervalMs = options.intervalMs ?? DEFAULT_WATCH_INTERVAL_MS;
   const watchOptions: WatchOnceOptions = {
+    recovery: options.recovery,
     ...(options.discovery === undefined ? {} : { discovery: options.discovery }),
     ...(options.discoveryEnabled === undefined
       ? {}
@@ -490,7 +544,9 @@ export async function watchLoop(
     for (const record of records) {
       if (options.signal?.aborted) return;
       await onRecord(record);
+      recordSweepProgress();
     }
+    recordSweepProgress();
     if (options.once) return;
     await new Promise<void>(resolve => {
       const signal = options.signal;

@@ -15,8 +15,12 @@ import {
 } from '@archon/core/db/dispatch';
 import { getCurrentXoLease, type XoLease } from '@archon/core/db/board-authority';
 import { createLogger } from '@archon/paths';
-import { resolveServiceGitHubAuth } from '@archon/core/github/service-identity';
+import {
+  getServiceGitHubToken,
+  resolveServiceGitHubAuth,
+} from '@archon/core/github/service-identity';
 import { serviceGitHubFetchWithPermissionFallback } from '@archon/core/github/request';
+import { GitHubCoreQuotaReservedError } from '@archon/core/github/metering';
 import { judgeDutyOfficerItem, type DutyOfficerJudgeVerdict } from './duty-officer-judge';
 import {
   mintAppInstallationToken,
@@ -85,7 +89,7 @@ export interface DutyOfficerClockDeps {
   ) => Promise<unknown>;
   getCurrentXoLease: () => Promise<XoLease | null>;
   listStaleIssues: () => Promise<DutyOfficerStaleIssue[]>;
-  postIssueComment: (issue: DutyOfficerStaleIssue, body: string) => Promise<void>;
+  postIssueComment: (issue: DutyOfficerStaleIssue, body: string) => Promise<boolean>;
   judge: (message: DispatchMessage) => Promise<DutyOfficerJudgeVerdict>;
   securityDetector: (signal: AbortSignal) => Promise<SecurityDetectorResult | null>;
   // Worker heartbeat alarm deps (independent of DUTY_OFFICER_GH_NUDGE). Optional
@@ -97,11 +101,37 @@ export interface DutyOfficerClockDeps {
   now?: () => Date;
 }
 
-export function githubToken(): string | null {
+function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason)));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    operation.then(resolve, reject).finally(() => {
+      signal.removeEventListener('abort', onAbort);
+    });
+    if (signal.aborted) onAbort();
+  });
+}
+
+export async function githubToken(parent?: AbortSignal): Promise<string | null> {
+  const timeoutSignal = AbortSignal.timeout(githubTimeoutMs());
+  const signal = parent ? AbortSignal.any([timeoutSignal, parent]) : timeoutSignal;
   try {
+    if (signal.aborted) return null;
     const identity = resolveServiceGitHubAuth('duty_officer');
-    return identity.kind === 'pat' ? identity.token : null;
-  } catch {
+    if (identity.kind === 'none') return null;
+    if (identity.kind === 'pat') {
+      if (identity.token.trim() === '') return null;
+      if (signal.aborted) return null;
+      return identity.token;
+    }
+    return await abortable(getServiceGitHubToken(identity, { signal }), signal);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes('github_app_token_mint_failed')) {
+      log.warn({ error: message }, 'duty_officer_github_token_mint_failed');
+    }
     return null;
   }
 }
@@ -192,6 +222,8 @@ async function githubJson<T>(
   const response = await serviceGitHubFetchWithPermissionFallback({
     service: 'duty_officer',
     url: `https://api.github.com${path}`,
+    conditionalGet: true,
+    reserveCore: true,
     init: {
       method: options?.method,
       headers,
@@ -247,18 +279,19 @@ export function githubIssueInAllowList(issue: DutyOfficerStaleIssue): boolean {
 export async function postGithubIssueComment(
   issue: DutyOfficerStaleIssue,
   body: string
-): Promise<void> {
-  if (!githubNudgeEnabled()) return;
+): Promise<boolean> {
+  if (!githubNudgeEnabled()) return false;
   if (!githubIssueInAllowList(issue)) {
     log.warn({ issue }, 'duty_officer_github_repo_refused');
-    return;
+    return false;
   }
   const comments = await githubJson<{ body?: string }[]>(
     `/repos/${encodeURIComponent(issue.owner)}/${encodeURIComponent(issue.repo)}/issues/${issue.number}/comments?per_page=30`
   );
   if (comments.some(comment => (comment.body ?? '').includes(DUTY_OFFICER_NUDGE_MARKER))) {
-    return;
+    return true;
   }
+  if (!githubNudgeEnabled() || !githubIssueInAllowList(issue)) return false;
   await githubJson(
     `/repos/${encodeURIComponent(issue.owner)}/${encodeURIComponent(issue.repo)}/issues/${issue.number}/comments`,
     {
@@ -267,6 +300,7 @@ export async function postGithubIssueComment(
       body: JSON.stringify({ body }),
     }
   );
+  return true;
 }
 
 export function createRealDutyOfficerClockDeps(): DutyOfficerClockDeps {
@@ -357,11 +391,11 @@ async function finishItem(
 async function cueGithubIfPresent(
   deps: DutyOfficerClockDeps,
   message: DispatchMessage
-): Promise<void> {
+): Promise<boolean> {
   const issue = parseGithubSubject(message.subject_key);
-  if (!issue) return;
-  if (!githubNudgeEnabled()) return;
-  await deps.postIssueComment(issue, nudgeBody());
+  if (!issue || !githubNudgeEnabled() || !githubIssueInAllowList(issue)) return false;
+  const confirmed: unknown = await deps.postIssueComment(issue, nudgeBody());
+  return confirmed === true;
 }
 
 function escalationSubjectKey(subjectKey: string | null): string | undefined {
@@ -370,6 +404,30 @@ function escalationSubjectKey(subjectKey: string | null): string | undefined {
   if (/^wo:WO-[A-Z0-9]+(?:-[A-Z0-9]+)*$/.test(subjectKey)) return subjectKey;
   if (/^digest:\d{4}-\d{2}-\d{2}$/.test(subjectKey)) return subjectKey;
   return undefined;
+}
+
+function quotaDigestVerdict(message: DispatchMessage): DutyOfficerJudgeVerdict | undefined {
+  const subject = message.subject_key ?? '';
+  if (
+    !isTaskmasterMailbox(message) ||
+    message.sender_principal_id !== 'system:taskmaster' ||
+    message.task_type !== 'agent_message' ||
+    !/^digest:\d{4}-\d{2}-\d{2}$/.test(subject) ||
+    message.idempotency_key !== `tm:${subject}`
+  ) {
+    return undefined;
+  }
+  // Taskmaster calculates the low flag. The daily digest's raw counts are informational.
+  const alerts = (
+    message.body.match(/(?<!\S)GITHUB-QUOTA-LOW [^\s/]+\/[^\s/]+ \([^\r\n)]*\)\./g) ?? []
+  ).join(' ');
+  return {
+    status: 'ok',
+    action: alerts ? 'escalate_xo' : 'nudge',
+    reason: alerts ? 'github_quota_low' : 'taskmaster_digest',
+    body: alerts,
+    failures: [],
+  };
 }
 
 function mechanicalVerdict(claimed: DispatchMessage): DutyOfficerJudgeVerdict {
@@ -436,6 +494,11 @@ async function escalateToXo(
     ...(subjectKey
       ? { subject_key: subjectKey, repeat_reason: `duty_officer_clock:${claimed.id}` }
       : {}),
+    // WO-HARNESS-XO-MAILBOX-LIFECYCLE-01: an open, unread escalation for the
+    // same subject younger than DISPATCH_REPEAT_COOLDOWN_HOURS suppresses this
+    // one (the DAL returns the existing row and logs the skip); an older one is
+    // superseded by it. Escalations and handoffs share sender system:dispatch.
+    collapse_repeats: true,
   });
 }
 
@@ -480,7 +543,7 @@ async function handleClaimed(deps: DutyOfficerClockDeps, claimed: DispatchMessag
     });
     return;
   }
-  let verdict = await deps.judge(claimed);
+  let verdict = quotaDigestVerdict(claimed) ?? (await deps.judge(claimed));
   if (verdict.status === 'unconfigured') {
     verdict = mechanicalVerdict(claimed);
   }
@@ -508,15 +571,23 @@ async function handleClaimed(deps: DutyOfficerClockDeps, claimed: DispatchMessag
     verdict = mechanicalVerdict(claimed);
   }
   if (verdict.action === 'escalate_xo') {
-    await escalateToXo(deps, claimed, verdict);
-    await finishItem(deps, claimed, 'done', 'succeeded', {
-      disposition: 'escalated_to_xo',
-      transport: verdict.transport ?? null,
-    });
+    try {
+      await escalateToXo(deps, claimed, verdict);
+      await finishItem(deps, claimed, 'done', 'succeeded', {
+        disposition: 'escalated_to_xo',
+        transport: verdict.transport ?? null,
+      });
+    } catch (error) {
+      log.error({ err: error, messageId: claimed.id }, 'duty_officer_escalation_delivery_failed');
+      await holdItem(deps, claimed);
+    }
     return;
   }
   if (verdict.action === 'nudge') {
-    await cueGithubIfPresent(deps, claimed);
+    if (!(await cueGithubIfPresent(deps, claimed))) {
+      await holdItem(deps, claimed);
+      return;
+    }
     await finishItem(deps, claimed, 'done', 'succeeded', {
       disposition: 'cued',
       transport: verdict.transport ?? null,
@@ -634,7 +705,11 @@ export async function tickDutyOfficerClock(
         await deps.postIssueComment(issue, nudgeBody());
       }
     } catch (error) {
-      log.error({ err: error }, 'duty_officer_github_nudge_failed');
+      if (error instanceof GitHubCoreQuotaReservedError) {
+        log.info('duty_officer_github_nudge_deferred_for_core_quota');
+      } else {
+        log.error({ err: error }, 'duty_officer_github_nudge_failed');
+      }
     }
   } catch (error) {
     log.error({ err: error }, 'duty_officer_clock_tick_failed');

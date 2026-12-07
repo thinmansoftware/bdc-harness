@@ -196,25 +196,54 @@ describe('bundled-defaults', () => {
     });
 
     describe('feature-development implement wall timeout placement', () => {
-      const AFFECTED = [
-        'bdc-feature-development',
-        'bdc-feature-development-codex',
-        'bdc-feature-development-codex-only',
-        'bdc-feature-development-fable',
-        'bdc-feature-development-fusion-cx-qwen',
-        'bdc-feature-development-grok',
-        'bdc-feature-development-zero-open',
-        'bdc-feature-development-zero',
+      const LANES: { name: string; implementIdle: number | undefined }[] = [
+        { name: 'bdc-feature-development', implementIdle: 600000 },
+        { name: 'bdc-feature-development-astra', implementIdle: 600000 },
+        { name: 'bdc-feature-development-codex', implementIdle: 600000 },
+        { name: 'bdc-feature-development-codex-only', implementIdle: 600000 },
+        { name: 'bdc-feature-development-cursor', implementIdle: 570000 },
+        { name: 'bdc-feature-development-fable', implementIdle: 600000 },
+        { name: 'bdc-feature-development-grok', implementIdle: 570000 },
+        { name: 'bdc-feature-development-fusion-cx-kimi', implementIdle: undefined },
+        { name: 'bdc-feature-development-fusion-cx-qwen', implementIdle: undefined },
+        { name: 'bdc-feature-development-kimi-k3', implementIdle: undefined },
+        { name: 'bdc-feature-development-zero', implementIdle: undefined },
+        { name: 'bdc-feature-development-zero-claude', implementIdle: undefined },
+        { name: 'bdc-feature-development-zero-open', implementIdle: undefined },
       ];
+      const REMOTE_CI_MARKER = 'Do not wait on remote CI';
 
-      for (const name of AFFECTED) {
-        it(`${name} applies the 30-minute wall timeout to implement, not plan-review`, () => {
-          const content = BUNDLED_WORKFLOWS[name];
+      for (const lane of LANES) {
+        it(`${lane.name} applies the 60-minute wall timeout to implement, not plan-review`, () => {
+          const content = BUNDLED_WORKFLOWS[lane.name];
+          const workflow = parseBundledWorkflow(lane.name);
           const planReview = extractWorkflowNode(content, 'plan-review');
           const implement = extractWorkflowNode(content, 'implement');
+          const implementNode = getWorkflowNode(workflow, 'implement');
 
-          expect(planReview).not.toContain('wall_timeout_ms: 1800000');
-          expect(implement).toContain('wall_timeout_ms: 1800000');
+          expect(content).not.toContain('wall_timeout_ms: 1800000');
+          expect(implement).toContain('wall_timeout_ms: 3600000');
+          expect(implementNode.wall_timeout_ms).toBe(3600000);
+          expect(planReview).not.toContain('wall_timeout_ms: 3600000');
+
+          if (lane.implementIdle === undefined) {
+            expect(implementNode.idle_timeout).toBeUndefined();
+            expect(implement).not.toContain('idle_timeout:');
+          } else {
+            expect(implement).toContain(`idle_timeout: ${String(lane.implementIdle)}`);
+            expect(implementNode.idle_timeout).toBe(lane.implementIdle);
+          }
+
+          if (lane.name === 'bdc-feature-development') {
+            expect(implement).toMatch(
+              /leave\s+PR-body publication and check observation to the mechanical nodes/
+            );
+            expect(implement).toContain('trigger/rerun CI from implement.');
+            expect(implement).not.toContain(REMOTE_CI_MARKER);
+          } else {
+            expect(implement.split(REMOTE_CI_MARKER).length - 1).toBe(1);
+            expect(content.split(REMOTE_CI_MARKER).length - 1).toBe(1);
+          }
         });
       }
     });
@@ -232,7 +261,7 @@ describe('bundled-defaults', () => {
         'bdc-feature-development-zero-open',
         'bdc-feature-development-zero',
       ];
-      const OUT_OF_SCOPE_NODES = ['opus-repair', 'diff-review', 'diff-review-final', 'diff-repair'];
+      const OUT_OF_SCOPE_NODES = ['opus-repair', 'diff-review', 'diff-review-final'];
 
       for (const name of REASONING_BOUND) {
         it(`${name} applies the 10-minute idle timeout to plan-review and implement`, () => {
@@ -252,8 +281,14 @@ describe('bundled-defaults', () => {
         });
       }
 
+      // WO-HARNESS-REPAIR-PATH-HOTFIX-01 item 1c: the grok lane pins the implement
+      // loop to a 570s idle ceiling (grok goes silent >3min during installs/tests;
+      // finding F4). Its plan-review still keeps the default, and every other
+      // open-model lane keeps the default on both nodes.
+      const IMPLEMENT_IDLE_PINNED = new Set(['bdc-feature-development-grok']);
+
       for (const name of OPEN_MODEL) {
-        it(`${name} keeps the default loop idle timeout on plan-review and implement`, () => {
+        it(`${name} keeps the default loop idle timeout on plan-review`, () => {
           withDefaultLoopIterationIdleEnv(() => {
             const content = BUNDLED_WORKFLOWS[name];
             const workflow = parseBundledWorkflow(name);
@@ -263,20 +298,46 @@ describe('bundled-defaults', () => {
             const implementNode = getWorkflowNode(workflow, 'implement');
 
             expect(planReview).not.toContain('idle_timeout: 600000');
-            expect(implement).not.toContain('idle_timeout: 600000');
             expect(planReviewNode.idle_timeout).toBeUndefined();
-            expect(implementNode.idle_timeout).toBeUndefined();
             expect(resolveLoopIterationIdleTimeoutMs(planReviewNode.idle_timeout)).toBe(
               LOOP_ITERATION_IDLE_TIMEOUT_MS
             );
-            expect(resolveLoopIterationIdleTimeoutMs(implementNode.idle_timeout)).toBe(
-              LOOP_ITERATION_IDLE_TIMEOUT_MS
-            );
+
+            expect(implement).not.toContain('idle_timeout: 600000');
+            if (IMPLEMENT_IDLE_PINNED.has(name)) {
+              expect(implement).toContain('idle_timeout: 570000');
+              expect(implementNode.idle_timeout).toBe(570000);
+              expect(resolveLoopIterationIdleTimeoutMs(implementNode.idle_timeout)).toBe(570000);
+            } else {
+              expect(implement).not.toContain('idle_timeout: 570000');
+              expect(implementNode.idle_timeout).toBeUndefined();
+              expect(resolveLoopIterationIdleTimeoutMs(implementNode.idle_timeout)).toBe(
+                LOOP_ITERATION_IDLE_TIMEOUT_MS
+              );
+            }
           });
         });
       }
 
-      for (const name of [...REASONING_BOUND, ...OPEN_MODEL]) {
+      const rebuilt = 'bdc-feature-development';
+      const legacyLanes = [...REASONING_BOUND, ...OPEN_MODEL].filter(name => name !== rebuilt);
+
+      it('pins all rebuilt AI steps to ten minutes and keeps manifest evidence mechanical', () => {
+        const workflow = parseBundledWorkflow(rebuilt);
+        expect(workflow.idle_handoff).toBe('overseer');
+        expect(workflow.nodes.some(node => node.id === 'diff-repair')).toBe(false);
+        const aiNodes = workflow.nodes.filter(node => 'prompt' in node || 'loop' in node);
+        expect(aiNodes.map(node => node.id)).toContain('repair-round-1');
+        expect(aiNodes.map(node => node.id)).toContain('overseer-idle-look');
+        for (const node of aiNodes) {
+          expect(node.idle_timeout, node.id).toBe(600000);
+        }
+        const manifest = getWorkflowNode(workflow, 'build-manifest');
+        expect('evidence' in manifest).toBe(true);
+        expect(manifest.idle_timeout).toBeUndefined();
+      });
+
+      for (const name of legacyLanes) {
         for (const nodeId of OUT_OF_SCOPE_NODES) {
           it(`${name} does not apply the plan-review/implement idle timeout to ${nodeId}`, () => {
             withDefaultLoopIterationIdleEnv(() => {
@@ -293,6 +354,21 @@ describe('bundled-defaults', () => {
             });
           });
         }
+      }
+
+      for (const name of legacyLanes) {
+        it(`${name} diffRepairIdleCeiling sets the diff-repair idle and wall ceilings`, () => {
+          const content = BUNDLED_WORKFLOWS[name];
+          const nodeSource = extractWorkflowNode(content, 'diff-repair');
+          const workflow = parseBundledWorkflow(name);
+          const node = getWorkflowNode(workflow, 'diff-repair');
+
+          expect(nodeSource).not.toContain('idle_timeout: 600000');
+          expect(nodeSource).toContain('idle_timeout: 570000');
+          expect(nodeSource).toContain('wall_timeout_ms: 1230000');
+          expect(node.idle_timeout).toBe(570000);
+          expect(node.wall_timeout_ms).toBe(1230000);
+        });
       }
     });
 

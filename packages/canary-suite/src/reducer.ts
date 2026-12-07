@@ -1,5 +1,13 @@
+import { BUNDLED_WORKFLOWS } from '@archon/workflows/defaults';
 import type { CanaryPlan, CanaryReduction } from './types';
 import { staticOnlyVerdict } from './layer3-policy';
+
+/** Shipped feature lanes, derived from bundled keys. Not a bare startsWith. */
+const SHIPPED_FEATURE_LANE_NAME = /^bdc-feature-development(-[a-z0-9-]+)?$/;
+
+const shippedFeatureLaneNames = Object.keys(BUNDLED_WORKFLOWS)
+  .filter(name => SHIPPED_FEATURE_LANE_NAME.test(name))
+  .sort();
 
 export function reduceCanaryPlan(plan: CanaryPlan, level: 0 | 1 = 1): CanaryReduction {
   const failed: { reason: string; evidence: string }[] = [];
@@ -30,6 +38,22 @@ export function reduceCanaryPlan(plan: CanaryPlan, level: 0 | 1 = 1): CanaryRedu
         failed.push({ reason: 'conductor_route_mismatch', evidence: `probe:${route.probeId}` });
       }
     }
+  }
+  // Provenance only. Byte-identical global or project YAML still fails, and a
+  // renamed override cannot hide a missing shipped name. Runs at both levels.
+  for (const name of shippedFeatureLaneNames) {
+    const sources = plan.snapshot.workflows
+      .filter(workflow => workflow.name === name)
+      .map(workflow => workflow.source);
+    const onlySource = sources[0];
+    if (sources.length === 1 && onlySource === 'bundled') continue;
+    const evidence =
+      sources.length === 0
+        ? `workflow:${name}:missing`
+        : sources.length === 1
+          ? `workflow:${name}:source:${onlySource}`
+          : `workflow:${name}:sources:${sources.join(',')}`;
+    failed.push({ reason: 'bundled_lane_override', evidence });
   }
   if (!plan.snapshot.revisions.runtimeImageRevision?.trim()) {
     blocked.push({

@@ -5,7 +5,10 @@
  * candidate, and a second sweep over the same completion enqueues nothing.
  */
 import { describe, expect, mock, test } from 'bun:test';
-import type { StandingVerdict } from '@archon/overseer/pr-review-check-ingest';
+import {
+  recheckIdempotencyKey,
+  type StandingVerdict,
+} from '@archon/overseer/pr-review-check-ingest';
 import {
   DEFAULT_STALE_SWEEP_MAX,
   blockingCheckNamesFromVerdict,
@@ -110,6 +113,87 @@ describe('runStaleVerdictSweep', () => {
     expect(second.enqueued).toBe(0);
     expect(second.duplicates).toBe(1);
     expect(new Set(recorded.enqueued.map(row => row.idempotencyKey)).size).toBe(1);
+  });
+
+  test('re-reviews a no-findings evidence_error head once after its checks complete', async () => {
+    const recorded: Recorded = { enqueued: [], githubReads: 0 };
+    const recordedAt = '2026-12-03T17:24:05.000Z';
+    const completedAt = '2026-12-03T17:34:05.000Z';
+    const verdict: StandingVerdict = {
+      headSha: HEAD,
+      disposition: 'changes_requested',
+      summary:
+        'The independent review could not reach a determinate verdict. No approval was issued. Reason code: evidence_error.',
+      recordedAt,
+    };
+    const completion: LatestCheckCompletion = {
+      checkId: 'check_run:6174899682',
+      checkName: 'Test',
+      conclusion: 'success',
+      completedAt,
+      allChecksGreen: true,
+    };
+    const deps = makeDeps([candidate()], recorded, {
+      readStandingVerdict: mock(async () => verdict),
+      readLatestCheckCompletion: mock(async () => {
+        recorded.githubReads += 1;
+        return completion;
+      }),
+    });
+
+    const first = await runStaleVerdictSweep(deps, 3);
+    expect(first.enqueued).toBe(1);
+    expect(first.duplicates).toBe(0);
+    expect(recorded.enqueued).toEqual([
+      {
+        idempotencyKey: recheckIdempotencyKey({
+          owner: 'thinmansoftware',
+          repo: 'bdc-harness',
+          prNumber: 777,
+          headSha: HEAD,
+          checkId: completion.checkId,
+        }),
+        prNumber: 777,
+      },
+    ]);
+
+    const second = await runStaleVerdictSweep(deps, 3);
+    expect(second.enqueued).toBe(0);
+    expect(second.duplicates).toBe(1);
+    expect(new Set(recorded.enqueued.map(row => row.idempotencyKey)).size).toBe(1);
+  });
+
+  test('re-reviews a COMMENT review_incomplete no-findings head once after its checks complete', async () => {
+    const recorded: Recorded = { enqueued: [], githubReads: 0 };
+    const verdict: StandingVerdict = {
+      headSha: HEAD,
+      disposition: 'review_incomplete',
+      summary:
+        'The independent review could not reach a determinate verdict. No approval was issued. Reason code: evidence_error.\nMissing evidence: check_runs.',
+      recordedAt: '2026-12-03T17:24:05.000Z',
+    };
+    const completion: LatestCheckCompletion = {
+      checkId: 'check_run:88001',
+      checkName: 'CI',
+      conclusion: 'success',
+      completedAt: '2026-12-03T17:34:05.000Z',
+      allChecksGreen: true,
+    };
+    const deps = makeDeps([candidate()], recorded, {
+      readStandingVerdict: mock(async () => verdict),
+      readLatestCheckCompletion: mock(async () => {
+        recorded.githubReads += 1;
+        return completion;
+      }),
+    });
+
+    const first = await runStaleVerdictSweep(deps, 3);
+    expect(first.enqueued).toBe(1);
+    expect(recorded.enqueued).toHaveLength(1);
+
+    const second = await runStaleVerdictSweep(deps, 3);
+    expect(second.enqueued).toBe(0);
+    expect(second.duplicates).toBe(1);
   });
 
   test('honours the per-heartbeat bound', async () => {

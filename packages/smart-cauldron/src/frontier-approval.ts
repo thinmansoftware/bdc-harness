@@ -28,6 +28,8 @@ import { dirname, join } from 'path';
 import { runCascade } from './cascade.js';
 import type { CascadeDeps, RunCascadeOptions } from './cascade.js';
 import { writeRecord } from './recorder.js';
+import { checkCauldronForCode } from './cauldron-for-code.js';
+import { fetchWoSpecText } from './wo-signals.js';
 import type { CascadeRunRecord } from './types.js';
 
 const DEFAULT_OUT_DIR = './cascade-runs';
@@ -150,6 +152,23 @@ export interface ResumeFrontierOptions {
   deps?: CascadeDeps;
   /** Admission callback passthrough (endpoint returns after the resumed record is durable). */
   onAdmission?: RunCascadeOptions['onAdmission'];
+  /**
+   * Runs BEFORE the resumed cascade dispatches, with the original and the new
+   * cascade ids (WO-HARNESS-T3-COMMAND-CONSUMER-01: the server transfers the
+   * shared WO claim here). Returning false aborts the resume with
+   * FrontierResumeClaimError -- nothing fires and the record is untouched.
+   */
+  beforeDispatch?: (input: {
+    woId: string;
+    project: string;
+    originalCascadeId: string;
+    resumeCascadeId: string;
+  }) => Promise<boolean>;
+}
+
+/** The resume could not take over the WO claim; nothing was dispatched. */
+export class FrontierResumeClaimError extends Error {
+  override readonly name = 'FrontierResumeClaimError';
 }
 
 /**
@@ -196,6 +215,31 @@ export async function resumeFrontierTier(
   // Stable id for the resumed cascade so the back-reference is deterministic and
   // the resumed fire is itself idempotent under replay (dispatchId).
   const resumeCascadeId = randomUUID();
+  // Cauldron-for-code switch (bdc-xo#7161): decide before the claim moves. One
+  // spec read serves this check and runCascade's own, so both see the same class.
+  let specRead: Promise<string | null> | undefined;
+  const readWoSpecOnce = (woId: string): Promise<string | null> =>
+    (specRead ??= (opts.deps?.readWoSpec ?? fetchWoSpecText)(woId));
+  const forCode = await checkCauldronForCode({
+    woId: packet.woId,
+    woClass: packet.woClass ?? undefined,
+    readSpec: readWoSpecOnce,
+    expectedSpec: packet.expectedSpec,
+  });
+  if (
+    !forCode.refused &&
+    opts.beforeDispatch &&
+    !(await opts.beforeDispatch({
+      woId: packet.woId,
+      project,
+      originalCascadeId: record.cascadeId,
+      resumeCascadeId,
+    }))
+  ) {
+    throw new FrontierResumeClaimError(
+      `[smart-cauldron/frontier-approval] cannot resume ${record.cascadeId}: the WO claim is held by another cascade`
+    );
+  }
   const result = await runCascade({
     woId: packet.woId,
     woClass: packet.woClass ?? undefined,
@@ -208,7 +252,7 @@ export async function resumeFrontierTier(
     project,
     outDir,
     dispatchId: resumeCascadeId,
-    deps: opts.deps,
+    deps: { ...opts.deps, readWoSpec: readWoSpecOnce },
     onAdmission: opts.onAdmission,
   });
 
@@ -216,7 +260,8 @@ export async function resumeFrontierTier(
   // actually fired. A 'blocked' result means nothing fired (WO lock held by a
   // live duplicate) -- leaving the record pending lets a retry succeed once the
   // duplicate clears, instead of stranding it 'approved' with no fire.
-  if (result.status !== 'blocked') {
+  // A 'refused' result (Cauldron-for-code switch off) fired nothing either.
+  if (result.status !== 'blocked' && result.status !== 'refused') {
     await annotateResolution(record, 'approved', outDir, { resumeCascadeId });
   }
 

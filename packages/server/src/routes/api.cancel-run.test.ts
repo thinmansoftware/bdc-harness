@@ -1,5 +1,13 @@
 import { describe, test, expect, mock, beforeEach } from 'bun:test';
 import { OpenAPIHono } from '@hono/zod-openapi';
+import { mkdtemp, rm } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import {
+  acquireWoLock,
+  recordRunOnWoLock,
+  releaseWoLocksForRun,
+} from '@archon/smart-cauldron/wo-lock';
 import type { ConversationLockManager } from '@archon/core';
 import type { WebAdapter } from '../adapters/web';
 import { validationErrorHook } from './openapi-defaults';
@@ -285,7 +293,60 @@ describe('POST /api/workflows/runs/:runId/cancel', () => {
     expect(mockCancelWorkflowRun).toHaveBeenCalledWith('run-uuid-1');
   });
 
-  test('captures reason in run_cancelled event', async () => {
+  // WO-HARNESS-WO-LOCK-RELEASE-ON-CANCEL-01 (cancel-releases-lock): killing or
+  // cancelling a conductor run left the smart-cauldron file lock at
+  // status=running, so the next fire was refused as a duplicate and the API
+  // cancel did not release it.
+  test('cancel releases the WO file lock the cancelled run belongs to', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'cancel-lock-'));
+    const originalOutDir = process.env.SMART_CAULDRON_OUT_DIR;
+    // The cancel handler resolves the conductor's directory from this variable.
+    process.env.SMART_CAULDRON_OUT_DIR = workDir;
+    try {
+      await acquireWoLock('WO-CANCEL-LOCK-01', 'shopops', 'cascade-dead', workDir);
+      await recordRunOnWoLock(
+        'WO-CANCEL-LOCK-01',
+        'shopops',
+        'cascade-dead',
+        'run-uuid-1',
+        workDir
+      );
+      const refused = await acquireWoLock('WO-CANCEL-LOCK-01', 'shopops', 'cascade-next', workDir);
+      expect(refused.acquired).toBe(false);
+
+      mockGetWorkflowRun.mockImplementationOnce(async () => MOCK_RUNNING_RUN);
+      mockGetWorkflowRun.mockImplementationOnce(async () => ({
+        ...MOCK_RUNNING_RUN,
+        status: 'cancelled' as const,
+        completed_at: NOW,
+      }));
+      mockCancelWorkflowRun.mockImplementationOnce(async () => {});
+
+      const { app } = makeApp();
+      const response = await app.request('/api/workflows/runs/run-uuid-1/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'operator cancel' }),
+      });
+      expect(response.status).toBe(200);
+
+      const next = await acquireWoLock('WO-CANCEL-LOCK-01', 'shopops', 'cascade-next', workDir);
+      expect(next.acquired).toBe(true);
+      expect(next.record.cascadeId).toBe('cascade-next');
+      // Idempotent: nothing left to release for that run.
+      expect(await releaseWoLocksForRun('run-uuid-1', workDir)).toEqual([]);
+    } finally {
+      if (originalOutDir === undefined) delete process.env.SMART_CAULDRON_OUT_DIR;
+      else process.env.SMART_CAULDRON_OUT_DIR = originalOutDir;
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test.each([
+    'zombie cleanup',
+    'smart-cauldron stall: provider_silent; cascade cascade-123',
+    '  caller supplied reason  ',
+  ])('captures caller reason verbatim in run_cancelled event: %s', async reason => {
     mockGetWorkflowRun.mockImplementationOnce(async () => MOCK_RUNNING_RUN);
     mockGetWorkflowRun.mockImplementationOnce(async () => ({
       ...MOCK_RUNNING_RUN,
@@ -297,7 +358,7 @@ describe('POST /api/workflows/runs/:runId/cancel', () => {
     await app.request('/api/workflows/runs/run-uuid-1/cancel', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reason: 'zombie cleanup' }),
+      body: JSON.stringify({ reason }),
     });
 
     // Allow fire-and-forget event to flush
@@ -306,7 +367,7 @@ describe('POST /api/workflows/runs/:runId/cancel', () => {
       expect.objectContaining({
         workflow_run_id: 'run-uuid-1',
         event_type: 'run_cancelled',
-        data: expect.objectContaining({ reason: 'zombie cleanup' }),
+        data: expect.objectContaining({ reason, actor: 'api' }),
       })
     );
   });
@@ -327,9 +388,44 @@ describe('POST /api/workflows/runs/:runId/cancel', () => {
       expect.objectContaining({
         event_type: 'run_cancelled',
         workflow_run_id: 'run-uuid-1',
+        data: {
+          reason: 'API cancellation requested; caller did not supply a reason',
+          actor: 'api',
+        },
       })
     );
   });
+
+  test.each([{}, { reason: '' }, { reason: '  ' }, { reason: '\r\n\t' }])(
+    'records an explicit missing-reason explanation for %j',
+    async requestBody => {
+      mockGetWorkflowRun.mockImplementationOnce(async () => MOCK_RUNNING_RUN);
+      mockGetWorkflowRun.mockImplementationOnce(async () => ({
+        ...MOCK_RUNNING_RUN,
+        status: 'cancelled' as const,
+      }));
+      mockCancelWorkflowRun.mockImplementationOnce(async () => {});
+      const { app } = makeApp();
+      const response = await app.request('/api/workflows/runs/run-uuid-1/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody),
+      });
+
+      expect(response.status).toBe(200);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(mockCreateWorkflowEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event_type: 'run_cancelled',
+          workflow_run_id: 'run-uuid-1',
+          data: {
+            reason: 'API cancellation requested; caller did not supply a reason',
+            actor: 'api',
+          },
+        })
+      );
+    }
+  );
 
   test('returns updated run row in response body', async () => {
     const cancelledRun = { ...MOCK_RUNNING_RUN, status: 'cancelled' as const, completed_at: NOW };

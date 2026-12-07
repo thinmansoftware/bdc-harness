@@ -2,7 +2,12 @@
  * Database operations for workflow runs
  */
 import { pool, getDatabase, getDialect, getDatabaseType } from './connection';
-import type { IDatabase } from './adapters/types';
+import {
+  consumeWoRunAdmission,
+  currentWoRunAdmission,
+  persistWoRunAdmission,
+} from './wo-run-admissions';
+import type { IDatabase, QueryResult } from './adapters/types';
 import type {
   WorkflowRun,
   WorkflowRunStatus,
@@ -25,6 +30,11 @@ import type {
   TerminalWorkflowPersistence,
 } from '@archon/workflows/reliability/types';
 import { createLogger } from '@archon/paths';
+import {
+  RELEASE_TERMINAL_RUN_LEASE_SQL,
+  TERMINAL_RUN_LEASES_SQL,
+  type TerminalRunLeaseRecord,
+} from '@archon/workflows/run-teardown';
 
 /**
  * workflow_name of the synthetic terminal parent rows minted for discovery-sourced
@@ -52,16 +62,24 @@ class WorkflowRunGuardError extends Error {}
 /**
  * Normalize a WorkflowRun row from the database.
  * SQLite stores metadata as TEXT (JSON string), PostgreSQL returns parsed objects.
- * This ensures metadata is always a parsed object regardless of database backend.
+ * Preserve legacy NULL/undefined absence; reject unreadable metadata before assignment.
  */
 function normalizeWorkflowRun<T extends WorkflowRun>(row: T): T {
-  if (typeof row.metadata === 'string') {
+  const rawMetadata: unknown = row.metadata;
+  if (rawMetadata === null || rawMetadata === undefined) return row;
+  let metadata: unknown = rawMetadata;
+  if (typeof rawMetadata === 'string') {
     try {
-      row.metadata = JSON.parse(row.metadata) as Record<string, unknown>;
+      metadata = JSON.parse(rawMetadata);
     } catch {
-      row.metadata = {};
+      // JSON.parse errors may contain persisted input fragments.
+      throw new Error('Unreadable workflow run metadata');
     }
   }
+  if (metadata === null || typeof metadata !== 'object' || Array.isArray(metadata)) {
+    throw new Error('Unreadable workflow run metadata');
+  }
+  if (typeof rawMetadata === 'string') row.metadata = metadata as Record<string, unknown>;
   return row;
 }
 
@@ -358,10 +376,13 @@ export async function createWorkflowRun(data: {
   working_path?: string;
   parent_conversation_id?: string;
 }): Promise<WorkflowRun> {
+  const admission = currentWoRunAdmission();
   // Serialize metadata with validation to catch circular references early
   let metadataJson: string;
   try {
-    metadataJson = JSON.stringify(data.metadata ?? {});
+    metadataJson = JSON.stringify(
+      admission ? { ...data.metadata, admitted_wo_id: admission.woId } : (data.metadata ?? {})
+    );
   } catch (serializeError) {
     const err = serializeError as Error;
 
@@ -385,25 +406,29 @@ export async function createWorkflowRun(data: {
       { err, metadataKeys: data.metadata ? Object.keys(data.metadata) : [] },
       'db.workflow_run_metadata_serialize_fallback'
     );
-    metadataJson = '{}';
+    metadataJson = JSON.stringify(admission ? { admitted_wo_id: admission.woId } : {});
   }
 
   try {
-    const result = await pool.query<WorkflowRun>(
-      `INSERT INTO remote_agent_workflow_runs
+    const insert = (query: typeof pool.query): Promise<QueryResult<WorkflowRun>> =>
+      query<WorkflowRun>(
+        `INSERT INTO remote_agent_workflow_runs
        (workflow_name, conversation_id, codebase_id, user_message, metadata, working_path, parent_conversation_id)
        VALUES ($1, $2, $3, $4, $5, $6, $7)
        RETURNING *`,
-      [
-        data.workflow_name,
-        data.conversation_id,
-        data.codebase_id ?? null,
-        data.user_message,
-        metadataJson,
-        data.working_path ?? null,
-        data.parent_conversation_id ?? null,
-      ]
-    );
+        [
+          data.workflow_name,
+          data.conversation_id,
+          data.codebase_id ?? null,
+          data.user_message,
+          metadataJson,
+          data.working_path ?? null,
+          data.parent_conversation_id ?? null,
+        ]
+      );
+    const result = admission
+      ? await persistWoRunAdmission(admission, insert)
+      : await insert(pool.query);
     const row = result.rows[0];
     if (!row) {
       throw new Error(
@@ -416,6 +441,14 @@ export async function createWorkflowRun(data: {
     getLog().error({ err }, 'db.workflow_run_create_failed');
     throw new Error(`Failed to create workflow run: ${err.message}`);
   }
+}
+
+export async function activatePendingWorkflowRun(id: string): Promise<boolean> {
+  const result = await pool.query(
+    "UPDATE remote_agent_workflow_runs SET status = 'running' WHERE id = $1 AND status = 'pending'",
+    [id]
+  );
+  return result.rowCount === 1;
 }
 
 export async function getWorkflowRun(id: string): Promise<WorkflowRun | null> {
@@ -562,6 +595,54 @@ export async function releaseRunLease(data: {
     [data.runId, data.ownerId, data.leaseToken, data.releasedAt]
   );
   return result.rowCount === 1;
+}
+
+interface TerminalRunLeaseRow {
+  run_id: string;
+  status: string;
+  working_path: string | null;
+  started_at: string | Date;
+  completed_at: string | Date | null;
+}
+
+function timestampText(value: string | Date | null): string | null {
+  if (value === null) return null;
+  return value instanceof Date ? value.toISOString() : value;
+}
+
+/** Unreleased leases on terminal runs (WO-HARNESS-REPAIR-HOLDER-TEARDOWN-01, N5). */
+export async function listUnreleasedTerminalRunLeases(): Promise<TerminalRunLeaseRecord[]> {
+  const result = await pool.query<TerminalRunLeaseRow>(TERMINAL_RUN_LEASES_SQL, []);
+  return result.rows.map(row => ({
+    runId: row.run_id,
+    status: row.status,
+    workingPath: row.working_path,
+    startedAt: timestampText(row.started_at) ?? '',
+    completedAt: timestampText(row.completed_at),
+  }));
+}
+
+/** Release a terminal run's lease only while the run is still terminal. */
+export async function releaseTerminalRunLease(data: {
+  runId: string;
+  releasedAt: string;
+}): Promise<boolean> {
+  const result = await pool.query(RELEASE_TERMINAL_RUN_LEASE_SQL, [data.runId, data.releasedAt]);
+  return result.rowCount === 1;
+}
+
+/** Run rows recorded for a working path (repair not_before lookup, N6). */
+export async function listWorkflowRunsByWorkingPath(
+  workingPath: string
+): Promise<{ id: string; status: string; completed_at: string | Date | null }[]> {
+  const result = await pool.query<{
+    id: string;
+    status: string;
+    completed_at: string | Date | null;
+  }>('SELECT id, status, completed_at FROM remote_agent_workflow_runs WHERE working_path = $1', [
+    workingPath,
+  ]);
+  return [...result.rows];
 }
 
 export async function createSupervisorIncident(
@@ -1532,7 +1613,7 @@ export async function getActiveWorkflowRun(conversationId: string): Promise<Work
 /**
  * Find a paused workflow run for a conversation (or its parent).
  * Used by the message handler to detect approval gates awaiting a natural-language response.
- * Non-throwing: returns null on DB error so the caller can fall through to normal routing.
+ * Only a successful zero-row query means absence; failed reads must stop routing.
  */
 export async function getPausedWorkflowRun(conversationId: string): Promise<WorkflowRun | null> {
   try {
@@ -1542,12 +1623,20 @@ export async function getPausedWorkflowRun(conversationId: string): Promise<Work
        ORDER BY started_at DESC LIMIT 1`,
       [conversationId, conversationId]
     );
-    const row = result.rows[0];
-    return row ? normalizeWorkflowRun(row) : null;
+    if (!result || !Array.isArray(result.rows)) {
+      throw new Error('Unreadable paused workflow result');
+    }
+    if (result.rows.length === 0) return null;
+    const row: WorkflowRun | undefined = result.rows[0];
+    if (row === null || typeof row !== 'object' || Array.isArray(row)) {
+      throw new Error('Unreadable paused workflow row');
+    }
+    return normalizeWorkflowRun(row);
   } catch (error) {
-    const err = error as Error;
-    getLog().error({ err, conversationId }, 'db.workflow_run_get_paused_failed');
-    return null;
+    // Native query errors can contain persisted payloads; retain the cause by
+    // rethrowing it, without copying its message or parser input into logs.
+    getLog().error({ conversationId }, 'db.workflow_run_get_paused_failed');
+    throw error;
   }
 }
 
@@ -1731,8 +1820,114 @@ export async function findResumableRunByParentConversation(
   }
 }
 
+export interface OverseerResumeBinding {
+  run: WorkflowRun;
+  eventId: string;
+  eventTipId: string;
+  claimId: string;
+  effectAttemptId: string;
+  fence: number;
+  executionId: string;
+}
+
+/** Exact-run activation for recovery. An active but explicitly released stall is resumable. */
+export async function resumeOverseerWorkflowRun(
+  binding: OverseerResumeBinding
+): Promise<WorkflowRun> {
+  const db = getDatabase();
+  const { run } = binding;
+  const admission = currentWoRunAdmission();
+  const now = db.dialect === 'postgres' ? db.sql.now() : "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
+
+  return db.withTransaction(async query => {
+    if (admission) await consumeWoRunAdmission(db, query, admission);
+    const lock = db.dialect === 'postgres' ? ' FOR UPDATE' : '';
+    const current = (
+      await query<WorkflowRun>(`SELECT * FROM remote_agent_workflow_runs WHERE id = $1${lock}`, [
+        run.id,
+      ])
+    ).rows[0];
+    if (!current) throw new Error('recovery_run_missing');
+    const row = normalizeWorkflowRun(current);
+    if (
+      row.status !== run.status ||
+      row.workflow_name !== run.workflow_name ||
+      row.working_path !== run.working_path ||
+      row.codebase_id !== run.codebase_id ||
+      normalizeNullableTimestamp(row.last_activity_at) !==
+        normalizeNullableTimestamp(run.last_activity_at) ||
+      !['failed', 'interrupted', 'running'].includes(row.status)
+    ) {
+      throw new Error('recovery_resume_target_changed');
+    }
+    const result = await query(
+      `UPDATE remote_agent_workflow_runs
+       SET status = 'running', completed_at = NULL, started_at = ${db.sql.now()},
+           last_activity_at = ${db.sql.now()}
+       WHERE id = $1 AND status = $2
+         AND EXISTS (
+           SELECT 1 FROM board_execution_claims
+           WHERE claim_id = $3 AND execution_fencing_token = $4
+             AND effect_attempt_id = $5 AND environment = 'recovery'
+             AND action_kind = 'overseer_repair_refire'
+             AND status = 'active' AND effect_attempt_state = 'armed'
+             AND expires_at > ${now}
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM remote_agent_run_leases WHERE run_id = $1 AND released_at IS NULL
+         )
+         AND ($2 NOT IN ('running', 'interrupted') OR EXISTS (
+           SELECT 1 FROM remote_agent_run_leases WHERE run_id = $1 AND released_at IS NOT NULL
+         ))
+         AND NOT EXISTS (
+           SELECT 1 FROM remote_agent_workflow_runs WHERE id <> $1 AND working_path = $6
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM remote_agent_supervisor_incidents i
+           JOIN remote_agent_supervisor_repair_leases l ON l.incident_id = i.incident_id
+           WHERE i.run_id = $1 AND l.released_at IS NULL
+         )
+         AND $7 = (SELECT id FROM remote_agent_workflow_events
+                    WHERE workflow_run_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1)
+         AND NOT EXISTS (
+           SELECT 1 FROM remote_agent_workflow_events WHERE workflow_run_id = $1
+             AND event_type = 'run_outcome'
+         )`,
+      [
+        run.id,
+        run.status,
+        binding.claimId,
+        binding.fence,
+        binding.effectAttemptId,
+        run.working_path,
+        binding.eventTipId,
+      ]
+    );
+    if (result.rowCount !== 1) throw new Error('recovery_resume_custody_or_fence_changed');
+    await query(
+      `INSERT INTO remote_agent_workflow_events (id, workflow_run_id, event_type, step_name, data)
+       VALUES ($1, $2, 'overseer_recovery_resumed', NULL, $3)`,
+      [
+        binding.executionId.replace(/^m31v2-execution-/, ''),
+        run.id,
+        JSON.stringify({
+          event_id: binding.eventId,
+          claim_id: binding.claimId,
+          execution_id: binding.executionId,
+        }),
+      ]
+    );
+    const activated = (
+      await query<WorkflowRun>('SELECT * FROM remote_agent_workflow_runs WHERE id = $1', [run.id])
+    ).rows[0];
+    if (!activated) throw new Error('recovery_resume_readback_missing');
+    return normalizeWorkflowRun(activated);
+  });
+}
+
 export async function resumeWorkflowRun(id: string): Promise<WorkflowRun> {
   const dialect = getDatabase().sql;
+  const admission = currentWoRunAdmission();
 
   // Split into UPDATE + SELECT to support both PostgreSQL and SQLite
   // (SQLite does not support RETURNING on UPDATE statements)
@@ -1750,16 +1945,21 @@ export async function resumeWorkflowRun(id: string): Promise<WorkflowRun> {
     // an active row semantically means "when did this active phase start."
     // The original creation time can be recovered from workflow_events
     // history if needed for analytics.
-    updateResult = await pool.query(
-      `UPDATE remote_agent_workflow_runs
-       SET status = 'running',
-           completed_at = NULL,
-           started_at = ${dialect.now()},
-           last_activity_at = ${dialect.now()}
-       WHERE id = $1
-         AND status IN ('failed', 'paused', 'waiting_provider', 'interrupted')`,
-      [id]
-    );
+    const activate = (query: typeof pool.query): Promise<QueryResult<unknown>> =>
+      query(
+        `UPDATE remote_agent_workflow_runs
+         SET status = 'running',
+             completed_at = NULL,
+             started_at = ${dialect.now()},
+             last_activity_at = ${dialect.now()}
+             ${admission ? `, metadata = ${dialect.jsonMerge("COALESCE(metadata, '{}')", 2)}` : ''}
+         WHERE id = $1
+           AND status IN ('failed', 'paused', 'waiting_provider', 'interrupted')`,
+        admission ? [id, JSON.stringify({ admitted_wo_id: admission.woId })] : [id]
+      );
+    updateResult = admission
+      ? await persistWoRunAdmission(admission, activate)
+      : await activate(pool.query);
   } catch (error) {
     const err = error as Error;
     getLog().error({ err, workflowRunId: id }, 'db.workflow_run_resume_failed');
@@ -1886,6 +2086,54 @@ export async function updateWorkflowRun(
   }
 }
 
+/**
+ * WO-HARNESS-T3-COMMAND-CONSUMER-01 (Overseer majors on approve): the approval
+ * as ONE transaction. A conditional update flips the run paused -> failed (the
+ * approval hand-off to resume) and merges `metadataUpdate` ONLY while the run is
+ * still paused at the gate `expectedNodeId`; the approval events
+ * (node_completed / approval_received) are inserted in the SAME transaction, so
+ * there is never a `failed` run without its approval event and never a partial
+ * approval. Returns false (nothing written) when the run moved on; any failure
+ * rolls the whole approval back.
+ */
+export async function approvePausedRunAtGate(
+  id: string,
+  expectedNodeId: string,
+  metadataUpdate: Record<string, unknown>,
+  events: { event_type: string; step_name?: string; data?: Record<string, unknown> }[] = [],
+  db: IDatabase = getDatabase()
+): Promise<boolean> {
+  const dialect = getDialect();
+  const gateExpr =
+    db.dialect === 'postgres'
+      ? "metadata->'approval'->>'nodeId'"
+      : "json_extract(metadata, '$.approval.nodeId')";
+  return db.withTransaction(async query => {
+    const result = await query(
+      `UPDATE remote_agent_workflow_runs
+         SET status = 'failed', metadata = ${dialect.jsonMerge('metadata', 2)}
+       WHERE id = $1 AND status = 'paused' AND ${gateExpr} = $3`,
+      [id, JSON.stringify(metadataUpdate), expectedNodeId]
+    );
+    if (result.rowCount === 0) return false;
+    for (const event of events) {
+      await query(
+        `INSERT INTO remote_agent_workflow_events
+           (id, workflow_run_id, event_type, step_index, step_name, data)
+         VALUES ($1, $2, $3, NULL, $4, $5)`,
+        [
+          dialect.generateUuid(),
+          id,
+          event.event_type,
+          event.step_name ?? null,
+          JSON.stringify(event.data ?? {}),
+        ]
+      );
+    }
+    return true;
+  });
+}
+
 async function persistTerminalWorkflowRun(
   id: string,
   status: 'completed' | 'failed' | 'cancelled',
@@ -1902,10 +2150,16 @@ async function persistTerminalWorkflowRun(
     );
     const currentStatus = runResult.rows[0]?.status;
     if (!currentStatus) throw new Error(`Workflow run not found (id: ${id})`);
+    const failedFromPending = status === 'failed' && currentStatus === 'pending';
     const cancellableStatus =
       status === 'cancelled' &&
       ['pending', 'running', 'waiting_provider', 'paused', 'interrupted'].includes(currentStatus);
-    if (currentStatus !== 'running' && currentStatus !== status && !cancellableStatus) {
+    if (
+      currentStatus !== 'running' &&
+      currentStatus !== status &&
+      !cancellableStatus &&
+      !failedFromPending
+    ) {
       throw new Error(
         `terminal_status_conflict: run ${id} is ${currentStatus}, cannot finalize as ${status}`
       );
@@ -1963,7 +2217,7 @@ async function persistTerminalWorkflowRun(
       throw new Error(`terminal_outcome_conflict: newer outcome already exists for run ${id}`);
     }
 
-    if (currentStatus === 'running' || cancellableStatus) {
+    if (currentStatus === 'running' || cancellableStatus || failedFromPending) {
       const updateResult = await query(
         `UPDATE remote_agent_workflow_runs
          SET status = $1, completed_at = ${dialect.now()},
@@ -2073,7 +2327,7 @@ export async function failWorkflowRun(
     result = await pool.query(
       `UPDATE remote_agent_workflow_runs
        SET status = 'failed', completed_at = ${dialect.now()}, metadata = ${dialect.jsonMerge('metadata', 2)}
-       WHERE id = $1 AND status = 'running'`,
+       WHERE id = $1 AND status IN ('pending','running')`,
       [id, JSON.stringify({ error })]
     );
   } catch (dbError) {
@@ -2083,7 +2337,7 @@ export async function failWorkflowRun(
   }
   if (result.rowCount === 0) {
     getLog().warn({ workflowRunId: id }, 'db.workflow_run_fail_no_match');
-    throw new Error(`Workflow run not found or not in running state (id: ${id})`);
+    throw new Error(`Workflow run not found or not in pending/running state (id: ${id})`);
   }
 }
 

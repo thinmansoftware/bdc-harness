@@ -1,5 +1,28 @@
 import { CANARY_LANES, type CanaryManifest, type CanarySnapshot } from './types';
 
+const SHIPPED_FEATURE_LANE = /^bdc-feature-development(-[a-z0-9-]+)?$/;
+
+/** Shipped feature lanes absent from CANARY_LANES. Kept after the manifest lanes. */
+const EXTRA_SHIPPED_FEATURE_LANES = [
+  'bdc-feature-development-astra',
+  'bdc-feature-development-cursor',
+  'bdc-feature-development-fusion-cx-kimi',
+  'bdc-feature-development-kimi-k3',
+  'bdc-feature-development-zero-claude',
+] as const;
+
+function workflowSnapshot(
+  name: string,
+  source: 'bundled' | 'project'
+): CanarySnapshot['workflows'][number] {
+  return {
+    name,
+    source,
+    revision: `sha256:${name}`,
+    capabilityIssues: [],
+  };
+}
+
 export const manifest: CanaryManifest = {
   schemaVersion: 1,
   environment: {
@@ -22,22 +45,22 @@ export const manifest: CanaryManifest = {
       id: 'generic-code',
       woClass: 'CODE',
       tags: [],
-      expectedTier: 'codex',
-      expectedWorkflow: 'bdc-feature-development-codex',
+      expectedTier: 'cursor',
+      expectedWorkflow: 'bdc-feature-development-cursor',
     },
     {
       id: 'security-code',
       woClass: 'CODE',
       tags: ['security'],
-      expectedTier: 'claude',
-      expectedWorkflow: 'bdc-feature-development',
+      expectedTier: 'cursor',
+      expectedWorkflow: 'bdc-feature-development-cursor',
     },
     {
       id: 'infra',
       woClass: 'INFRA',
       tags: [],
-      expectedTier: 'claude',
-      expectedWorkflow: 'bdc-feature-development',
+      expectedTier: 'cursor',
+      expectedWorkflow: 'bdc-feature-development-cursor',
     },
   ],
 };
@@ -65,17 +88,18 @@ export const baseSnapshot: CanarySnapshot = {
     activeRunIds: [],
     updatedAt: null,
   },
-  workflows: CANARY_LANES.map(name => ({
-    name,
-    source: 'project',
-    revision: `sha256:${name}`,
-    capabilityIssues: [],
-  })),
+  workflows: [
+    ...CANARY_LANES.map(name =>
+      workflowSnapshot(name, SHIPPED_FEATURE_LANE.test(name) ? 'bundled' : 'project')
+    ),
+    ...EXTRA_SHIPPED_FEATURE_LANES.map(name => workflowSnapshot(name, 'bundled')),
+  ],
   providers: [],
   loaderErrors: [],
   ladder: {
     tiers: [
       { name: 'zero', workflowName: 'bdc-feature-development-zero-open', isFrontier: false },
+      { name: 'cursor', workflowName: 'bdc-feature-development-cursor', isFrontier: false },
       { name: 'codex', workflowName: 'bdc-feature-development-codex', isFrontier: false },
       { name: 'claude', workflowName: 'bdc-feature-development', isFrontier: false },
     ],
@@ -83,10 +107,10 @@ export const baseSnapshot: CanarySnapshot = {
   ruleset: {
     defaultEntry: 'codex',
     rules: [
-      { match: { tags: ['security'] }, entry: 'claude' },
-      { match: { woClass: 'INFRA' }, entry: 'claude' },
+      { match: { tags: ['security'] }, entry: 'cursor' },
+      { match: { woClass: 'INFRA' }, entry: 'cursor' },
       { match: { woClass: 'CODE', tags: ['mechanical'] }, entry: 'zero' },
-      { match: { woClass: 'CODE' }, entry: 'codex' },
+      { match: { woClass: 'CODE' }, entry: 'cursor' },
     ],
   },
 };
