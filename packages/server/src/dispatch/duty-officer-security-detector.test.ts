@@ -1089,6 +1089,14 @@ describe('security detector issue lookup paging', () => {
       'labels=security-scan&state=all',
     ]);
     expect(result?.reasons.map(reason => reason.code)).not.toContain('report_missing');
+    // Proves the returned report was classified, not skipped by an earlier error.
+    expect(
+      fake.calls.some(
+        call =>
+          call.method === 'GET' &&
+          new URL(call.href).pathname === '/repos/owner/write/issues/10/comments'
+      )
+    ).toBe(true);
   });
 
   test('alarm_lookup_reads_a_second_page', async () => {
@@ -1155,6 +1163,52 @@ describe('security detector issue lookup paging', () => {
     expect(result?.last_error).toBe('duty_officer_issue_list_overlap');
     expect(issueWrites(fake.calls)).toEqual([]);
     expect(fake.calls.filter(call => call.method !== 'GET')).toEqual([]);
+    expect(result?.wrote ?? []).not.toContain('issue_opened');
+  });
+
+  // Page 1 holds 100 decoys and the alarm is row 101. Decoy 1000 closes between the
+  // page reads, so page 2 comes back empty and the alarm is never seen.
+  function shrinkingLookup(repeatPage1: FakeIssue[]) {
+    const decoys = Array.from({ length: 100 }, (_, i) =>
+      issue(1000 + i, { labels: ['security-detector'], body: 'no marker' })
+    );
+    let page1Reads = 0;
+    return githubFake([], [], (label, page) => {
+      if (label !== 'security-detector') return undefined;
+      if (page === 1) {
+        page1Reads += 1;
+        return page1Reads === 1 ? decoys : repeatPage1;
+      }
+      return [];
+    });
+  }
+
+  test('shrinking_detector_pages_reread_and_patch_the_alarm_not_duplicate', async () => {
+    const shifted = [
+      ...Array.from({ length: 99 }, (_, i) =>
+        issue(1001 + i, { labels: ['security-detector'], body: 'no marker' })
+      ),
+      alarm(500),
+    ];
+    const fake = shrinkingLookup(shifted);
+    const result = await runSecurityDetector(armedDeps(fake.fetchImpl));
+    expect(result?.verdict).toBe('alarm');
+    const writes = issueWrites(fake.calls);
+    expect(writes.filter(call => call.method === 'POST')).toEqual([]);
+    expect(
+      writes.filter(call => call.method === 'PATCH').map(call => new URL(call.href).pathname)
+    ).toEqual(['/repos/owner/write/issues/500']);
+  });
+
+  test('shrinking_detector_pages_with_no_alarm_on_reread_are_observation_error', async () => {
+    const shifted = Array.from({ length: 99 }, (_, i) =>
+      issue(1001 + i, { labels: ['security-detector'], body: 'no marker' })
+    );
+    const fake = shrinkingLookup(shifted);
+    const result = await runSecurityDetector(armedDeps(fake.fetchImpl));
+    expect(result?.verdict).toBe('observation_error');
+    expect(result?.last_error).toBe('duty_officer_issue_list_shifted');
+    expect(issueWrites(fake.calls)).toEqual([]);
     expect(result?.wrote ?? []).not.toContain('issue_opened');
   });
 });

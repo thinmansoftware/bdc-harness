@@ -418,18 +418,28 @@ export async function runSecurityDetector(
     }
     // Detector lookup first, report lookup second: a truncated report lookup still
     // leaves the open alarm as the marker home (WO-HARNESS-SECURITY-DETECTOR-ALARM-LOOKUP-01).
-    const detectorIssues = await listIssuesPaged(
-      deps,
-      repo,
-      token,
-      'labels=security-detector&state=open'
-    );
-    detector = detectorIssues.find(
-      issue =>
-        issue.state !== 'closed' &&
-        issueLabels(issue).includes('security-detector') &&
-        issue.body?.includes(DETECTOR_MARKER)
-    );
+    const findAlarm = (rows: Issue[]): Issue | undefined =>
+      rows.find(
+        issue =>
+          issue.state !== 'closed' &&
+          issueLabels(issue).includes('security-detector') &&
+          issue.body?.includes(DETECTOR_MARKER)
+      );
+    const detectorQuery = 'labels=security-detector&state=open';
+    const detectorIssues = await listIssuesPaged(deps, repo, token, detectorQuery);
+    detector = findAlarm(detectorIssues);
+    // A list that shrinks between page reads can move the alarm back onto a page
+    // already read, with no repeated number to show it. So a multipage lookup that
+    // found no alarm is read once more before a new alarm may be opened: an alarm
+    // found on the repeat is used, and two differing lists are an observation error.
+    if (!detector && detectorIssues.length >= ISSUE_PAGE_SIZE) {
+      const repeat = await listIssuesPaged(deps, repo, token, detectorQuery);
+      detector = findAlarm(repeat);
+      const numbers = (rows: Issue[]): string => rows.map(issue => issue.number).join(',');
+      if (!detector && numbers(repeat) !== numbers(detectorIssues)) {
+        throw new Error('duty_officer_issue_list_shifted');
+      }
+    }
     const reportIssues = await listIssuesPaged(deps, repo, token, 'labels=security-scan&state=all');
     reports = reportIssues
       .filter(issue => REPORT_TITLE.test(issue.title) && !issue.body?.includes(DETECTOR_MARKER))
