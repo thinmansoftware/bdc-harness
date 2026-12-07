@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
+import { createHash } from 'crypto';
 import { mkdtempSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -20,6 +21,7 @@ import {
   unknownSeatReading,
 } from '@archon/workflows/reliability/seat-usage';
 import { readCascadeWorkflowEvidence } from '../taskmaster/expectations';
+import { writeRecord } from '../../../smart-cauldron/src/recorder';
 import { createTaskmasterState, tick, type TaskmasterDeps } from '../taskmaster/loop';
 
 const WO = 'WO-TEST-CUSTODY-01';
@@ -33,6 +35,8 @@ const EXPECTED_SPEC = {
   specRevision: 'a'.repeat(40),
   specHash: `sha256:${'b'.repeat(64)}`,
 };
+const sha256Of = (text: string): string =>
+  `sha256:${createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex')}`;
 const OPEN_CLAIM = {
   number: 1,
   state: 'OPEN' as const,
@@ -90,11 +94,27 @@ interface Harness {
   acquireCount: number;
   releaseCount: number;
   cascadeCalls: number;
+  /** Labels the tick passed to runCascade on its last call. */
+  cascadeLabels?: readonly string[];
+  /** Issue labels the listed thread carries (bdc-xo#7161 label source). */
+  labels: string[];
   fireCount: number;
   kept: Promise<CascadeRunRecord> | null;
   plantRefused: boolean;
   fireMode: 'throw' | 'gated';
   insertFiredRun: boolean;
+  /** Spec text the cascade's spec reader returns (null = unreadable). */
+  specText: string | null;
+  /**
+   * Spec text eligibility pinned (its hash becomes expectedSpec.specHash).
+   * Undefined = the same text the reader returns; null = the fixed hash.
+   */
+  pinnedSpecText?: string | null;
+  /**
+   * Retry a record rename that Windows refuses with EPERM while the tick's own
+   * evidence read holds the file open. Test-only; off for the existing cases.
+   */
+  retryRecordWrites: boolean;
   resolveFireGate: () => void;
   deps: TaskmasterDeps;
   runTick: () => Promise<void>;
@@ -213,7 +233,7 @@ function externalStubs(current: Harness, fireGate: Promise<void>): CascadeDeps {
     terminalStatus: 'completed',
   });
   return {
-    readWoSpec: async () => null,
+    readWoSpec: async () => current.specText,
     findWoClaim: async () => null,
     listOpenWoPullRequests: async () => [],
     fetchNodeTimeouts: async () => ({}),
@@ -251,11 +271,14 @@ function buildHarness(B: number): Harness {
     acquireCount: 0,
     releaseCount: 0,
     cascadeCalls: 0,
+    labels: ['wo', 'prio:P1'],
     fireCount: 0,
     kept: null,
     plantRefused: false,
     fireMode: 'throw',
     insertFiredRun: false,
+    specText: null,
+    retryRecordWrites: false,
     resolveFireGate: () => openFireGate(),
     deps: {} as TaskmasterDeps,
     runTick: async () => undefined,
@@ -263,6 +286,7 @@ function buildHarness(B: number): Harness {
   const stubs = externalStubs(current, fireGate);
   const wrap = async (options: RunCascadeOptions): Promise<CascadeRunRecord> => {
     current.cascadeCalls += 1;
+    current.cascadeLabels = options.labels;
     const loopAcquire = options.deps?.acquireWoLock;
     const loopRelease = options.deps?.releaseWoLock;
     if (!loopAcquire || !loopRelease) throw new Error('loop lock callbacks missing');
@@ -292,12 +316,23 @@ function buildHarness(B: number): Harness {
         },
       });
     }
+    const retryingWrite: NonNullable<CascadeDeps['writeRecord']> = async (record, dir) => {
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          return await writeRecord(record, dir);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EPERM' || attempt >= 40) throw error;
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+      }
+    };
     const delegated = runCascade({
       ...options,
       outDir,
       deps: {
         ...options.deps,
         ...stubs,
+        ...(current.retryRecordWrites ? { writeRecord: retryingWrite } : {}),
         findWoClaim: async () => null,
         acquireWoLock: async (woId, project, cascadeId, lockDir) => {
           current.acquireCount += 1;
@@ -334,7 +369,7 @@ function buildHarness(B: number): Harness {
         recipient: 'xo',
         title: WO,
         ownerLogin: null,
-        labels: ['wo', 'prio:P1'],
+        labels: current.labels,
         isUnclaimed: true,
         isBlocked: false,
         isHeld: false,
@@ -360,7 +395,11 @@ function buildHarness(B: number): Harness {
         targetRepo: REPO,
         specVerifiedAt: new Date(B + 1000).toISOString(),
         noOpenOrMergedPr: true,
-        expectedSpec: EXPECTED_SPEC,
+        expectedSpec: (() => {
+          const pinned =
+            current.pinnedSpecText === undefined ? current.specText : current.pinnedSpecText;
+          return pinned === null ? EXPECTED_SPEC : { ...EXPECTED_SPEC, specHash: sha256Of(pinned) };
+        })(),
       },
     }),
     checkExpectations: async () => undefined,
@@ -376,6 +415,7 @@ function buildHarness(B: number): Harness {
       status: 'queued',
     })) as TaskmasterDeps['createTask'],
     runCascade: wrap,
+    readWoSpec: async () => current.specText,
   };
   current.runTick = async () => {
     await tick(current.state, current.deps);
@@ -404,11 +444,15 @@ describe('taskmaster fire custody through the real tick', () => {
       'CAULDRON_FIRE_REPO_WIP_CAP',
       'TASKMASTER_FIRE_MAX_PER_DAY',
       'TASKMASTER_FIRE_VERB_ENABLED',
+      'CAULDRON_FOR_CODE',
     ];
     savedEnv = new Map(envKeys.map(key => [key, process.env[key]]));
     for (const key of envKeys) delete process.env[key];
     process.env.TASKMASTER_FIRE_VERB_ENABLED = '1';
     process.env.TASKMASTER_FIRE_MAX_PER_DAY = '5';
+    // Existing cases run with the Cauldron-for-code switch explicitly on, so
+    // their behavior is unchanged; the bdc-xo#7161 cases below turn it off.
+    process.env.CAULDRON_FOR_CODE = 'on';
     setSeatUsageReaderForTests(async seats => {
       const readings: Partial<
         Record<(typeof seats)[number], ReturnType<typeof unknownSeatReading>>
@@ -805,6 +849,179 @@ describe('taskmaster fire custody through the real tick', () => {
     expect(harness.fireCount).toBe(0);
     expect(harness.cascadeCalls).toBe(1);
     expect(harness.fetchCalls.length).toBeGreaterThan(0);
+  });
+
+  // bdc-xo#7161: the Cauldron-for-code switch. Off (unset or anything but `on`)
+  // refuses a code WO before the daily-cap reservation, the cascade, the lock or
+  // any fire; the custody row expires naming the switch and is not retried.
+  function captureConsoleLog(): { lines: string[]; restore: () => void } {
+    const lines: string[] = [];
+    const spy = spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      lines.push(args.map(String).join(' '));
+    });
+    return { lines, restore: () => spy.mockRestore() };
+  }
+
+  async function tickAndSettle(): Promise<string[]> {
+    const captured = captureConsoleLog();
+    try {
+      await harness.runTick();
+      harness.resolveFireGate();
+      await harness.kept?.catch(() => undefined);
+    } finally {
+      captured.restore();
+    }
+    return captured.lines;
+  }
+
+  async function expectSwitchRefusal(lines: string[], classSources: string[]): Promise<void> {
+    expect(lines.filter(line => line.includes('[smart-cauldron] Firing'))).toEqual([]);
+    expect(harness.fireCount).toBe(0);
+    expect(await runs()).toEqual([]);
+    const journal = await journalByKey(harness.K);
+    expect(journal?.outcome).toBe('expired');
+    const proposal = proposalOf(journal!);
+    expect(proposal.noFireReason).toBe('refused');
+    expect(proposal.refusalReason).toEqual({
+      reason: 'cauldron-for-code-off',
+      switchName: 'CAULDRON_FOR_CODE',
+      classSources,
+    });
+    expect(proposal.fireHoldReason).toBeUndefined();
+    // Refused before the reservation: no daily-cap row was ever taken.
+    expect(await admissions()).toEqual([]);
+    expect(await claims()).toEqual([]);
+    expect(harness.acquireCount).toBe(0);
+    expect(harness.cascadeCalls).toBe(0);
+    await expectNoCascadeFile(harness.K);
+  }
+
+  test('switch off: a code WO in pending-fire custody fires nothing, makes no run row, and expires naming the switch', async () => {
+    delete process.env.CAULDRON_FOR_CODE;
+    harness.specText = '# WO-TEST-CUSTODY-01\n\nWO Class: CODE\n';
+    await seedCodebase();
+    await seedConversation();
+    harness.fireMode = 'gated';
+    harness.insertFiredRun = true;
+    harness.retryRecordWrites = true;
+    const lines = await tickAndSettle();
+    await expectSwitchRefusal(lines, ['spec:code']);
+    // The next tick does not retry the expired row.
+    const again = await tickAndSettle();
+    expect(again.filter(line => line.includes('[smart-cauldron] Firing'))).toEqual([]);
+    expect(harness.cascadeCalls).toBe(0);
+    expect(harness.fireCount).toBe(0);
+    expect(await runs()).toEqual([]);
+    expect((await journalByKey(harness.K))?.outcome).toBe('expired');
+  });
+
+  test('switch off: an unknown class (spec unreadable) is refused as code', async () => {
+    process.env.CAULDRON_FOR_CODE = 'off';
+    harness.specText = null;
+    await seedCodebase();
+    await seedConversation();
+    harness.fireMode = 'gated';
+    harness.insertFiredRun = true;
+    harness.retryRecordWrites = true;
+    const lines = await tickAndSettle();
+    // The pinned spec cannot be read back, so its class cannot be verified.
+    await expectSwitchRefusal(lines, ['spec:pinned-revision-unverified']);
+  });
+
+  test('switch off: a code label overrides a non-code spec (labels are forwarded)', async () => {
+    delete process.env.CAULDRON_FOR_CODE;
+    harness.specText = '# WO-TEST-CUSTODY-01\n\nWO Class: DOCUMENTATION-ONLY\n';
+    harness.labels = ['wo', 'prio:P1', 'class:code'];
+    await seedCodebase();
+    await seedConversation();
+    harness.fireMode = 'gated';
+    harness.insertFiredRun = true;
+    harness.retryRecordWrites = true;
+    const lines = await tickAndSettle();
+    await expectSwitchRefusal(lines, ['label:code', 'spec:documentation-only']);
+  });
+
+  test('switch off: a spec read that differs from the pinned spec is refused', async () => {
+    delete process.env.CAULDRON_FOR_CODE;
+    // Eligibility pinned a CODE spec; main now says DOCUMENTATION-ONLY.
+    harness.pinnedSpecText = '# WO-TEST-CUSTODY-01\n\nWO Class: CODE\n';
+    harness.specText = '# WO-TEST-CUSTODY-01\n\nWO Class: DOCUMENTATION-ONLY\n';
+    await seedCodebase();
+    await seedConversation();
+    harness.fireMode = 'gated';
+    harness.insertFiredRun = true;
+    harness.retryRecordWrites = true;
+    const lines = await tickAndSettle();
+    await expectSwitchRefusal(lines, ['spec:pinned-revision-unverified']);
+  });
+
+  test('switch off: a row another writer already moved is left alone and not counted', async () => {
+    delete process.env.CAULDRON_FOR_CODE;
+    harness.specText = '# WO-TEST-CUSTODY-01\n\nWO Class: CODE\n';
+    await seedCodebase();
+    await seedConversation();
+    harness.fireMode = 'gated';
+    harness.insertFiredRun = true;
+    harness.retryRecordWrites = true;
+    // Another writer moves the pending row between the tick's read and its write.
+    const original = harness.deps.readWoSpec!;
+    harness.deps.readWoSpec = async woId => {
+      await getDatabase().query(
+        "UPDATE tm_journal SET outcome = 'deferred' WHERE action_type = 'fire_cauldron' AND outcome = 'pending'"
+      );
+      return original(woId);
+    };
+    const result = await tick(harness.state, harness.deps);
+    expect(result.expired).toBe(0);
+    const journal = await journalByKey(harness.K);
+    expect(journal?.outcome).toBe('deferred');
+    expect(proposalOf(journal!).refusalReason).toBeUndefined();
+    expect(harness.cascadeCalls).toBe(0);
+    expect(harness.fireCount).toBe(0);
+  });
+
+  test('switch off: a non-code WO still fires', async () => {
+    delete process.env.CAULDRON_FOR_CODE;
+    harness.specText = '# WO-TEST-CUSTODY-01\n\nWO Class: DOCUMENTATION-ONLY\n';
+    await seedCodebase();
+    await seedConversation();
+    harness.fireMode = 'gated';
+    harness.insertFiredRun = true;
+    harness.retryRecordWrites = true;
+    const lines = await tickAndSettle();
+    expect(lines.filter(line => line.includes('[smart-cauldron] Firing'))).toHaveLength(1);
+    expect(harness.fireCount).toBe(1);
+    expect((await runs()).map(row => row.id)).toEqual(['run-custody-1']);
+    expect((await journalByKey(harness.K))?.outcome).toBe('pending');
+  });
+
+  test('switch on: issue labels do not reach cascade routing (bdc-xo#7161 R3-1)', async () => {
+    process.env.CAULDRON_FOR_CODE = 'on';
+    harness.specText = '# WO-TEST-CUSTODY-01\n\nWO Class: CODE\n';
+    harness.labels = ['wo', 'prio:P1', 'area:auth'];
+    await seedCodebase();
+    await seedConversation();
+    harness.fireMode = 'gated';
+    harness.insertFiredRun = true;
+    harness.retryRecordWrites = true;
+    await tickAndSettle();
+    expect(harness.cascadeCalls).toBe(1);
+    expect(harness.cascadeLabels).toBeUndefined();
+  });
+
+  test('switch on: a code WO fires exactly as before', async () => {
+    process.env.CAULDRON_FOR_CODE = 'on';
+    harness.specText = '# WO-TEST-CUSTODY-01\n\nWO Class: CODE\n';
+    await seedCodebase();
+    await seedConversation();
+    harness.fireMode = 'gated';
+    harness.insertFiredRun = true;
+    harness.retryRecordWrites = true;
+    const lines = await tickAndSettle();
+    expect(lines.filter(line => line.includes('[smart-cauldron] Firing'))).toHaveLength(1);
+    expect(harness.fireCount).toBe(1);
+    expect((await runs()).map(row => row.id)).toEqual(['run-custody-1']);
+    expect((await journalByKey(harness.K))?.outcome).toBe('pending');
   });
 
   test('reserveAutomaticFire rejects a journal id the tick did not create', async () => {

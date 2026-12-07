@@ -346,6 +346,9 @@ COPY scripts/overseer/re-enqueue-review.ts ./scripts/overseer/
 # (docs/operations/dispatch-mailbox-lifecycle.md; WO-HARNESS-XO-MAILBOX-LIFECYCLE-01).
 # Its imports, packages/core/src/db/, are already in the image above.
 COPY scripts/dispatch/mailbox-lifecycle.ts ./scripts/dispatch/
+# Operator command: expire named stale Taskmaster fire-custody rows, dry run by default
+# (docs/operations/taskmaster-reset.md; bdc-xo 7161). Imports only packages/core/src/db/.
+COPY scripts/taskmaster/expire-stale-fire-custody.ts ./scripts/taskmaster/
 
 # Evidence-only repair helper run by the bdc-feature-development lanes as
 # /app/scripts/evidence-repair.ts (bdc-harness PR 1609). Its one non-builtin import,

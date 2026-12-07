@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { Octokit } from '@octokit/rest';
 import { createAppAuth } from '@octokit/auth-app';
 import { createLogger } from '@archon/paths';
+import { createGitHubConditionalFetch } from '@archon/core/github/conditional-get';
 import { resolveServiceGitHubAuth, type GitHubService } from '@archon/core/github/service-identity';
 import {
   assertPersistedGitHubPoolAvailable,
@@ -43,7 +44,8 @@ import type {
 } from './required-contexts.ts';
 import { createDurableAttemptCounterStore } from './required-contexts-store';
 import { classifyRateLimitError } from '../github-rate-limit';
-import { mergeHoldReason } from '../merge-holds';
+import { MERGE_HOLD_LABEL, mergeHoldReason } from '../merge-holds';
+import type { MergeHoldTimelineReader } from '../merge-candidate-discovery';
 import {
   attachWorkflowAttempts,
   blockingFindingsAreCheckScoped,
@@ -84,6 +86,12 @@ interface FindPullRequestLogger {
 export interface FindPullRequestOptions {
   logger?: FindPullRequestLogger;
   now?: () => number;
+}
+
+interface PullRequestTimelineEvent {
+  event?: string | null;
+  created_at?: string | null;
+  label?: { name?: string | null } | null;
 }
 
 function isGitHubRateLimitError(error: unknown): boolean {
@@ -312,7 +320,7 @@ export interface RealGitHubOctokitLike {
       issue_number: number;
       per_page: number;
       page: number;
-    }): Promise<{ data: { event?: string | null; created_at?: string | null }[] }>;
+    }): Promise<{ data: PullRequestTimelineEvent[] }>;
     createComment(input: {
       owner: string;
       repo: string;
@@ -735,6 +743,41 @@ async function collectBundleRecordReview(
   };
 }
 
+const PASSTHROUGH_EVIDENCE_MESSAGES = new Set([
+  'pr_review_diff_evidence_unavailable',
+  'pr_review_head_moved',
+]);
+
+function evidenceErrorStatus(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const candidate = error as { status?: unknown; response?: { status?: unknown } };
+  if (typeof candidate.status === 'number') return candidate.status;
+  if (typeof candidate.response?.status === 'number') return candidate.response.status;
+  return undefined;
+}
+
+/**
+ * Replace an escaping API error with a fixed evidence label. Rate limits and
+ * the two safe tokens the caller already throws are rethrown unchanged. The
+ * label is the whole message; a numeric status is copied so a 304 can defer.
+ */
+function rethrowLabeledEvidence(error: unknown, label: string): never {
+  if (classifyRateLimitError(error)) throw error;
+  if (error instanceof Error && PASSTHROUGH_EVIDENCE_MESSAGES.has(error.message)) throw error;
+  const status = evidenceErrorStatus(error);
+  const labeled = new Error(label) as Error & { status?: number };
+  if (typeof status === 'number') labeled.status = status;
+  throw labeled;
+}
+
+async function withEvidenceLabel<T>(work: Promise<T>, label: string): Promise<T> {
+  try {
+    return await work;
+  } catch (error) {
+    rethrowLabeledEvidence(error, label);
+  }
+}
+
 /**
  * @param attemptStore Where the required-contexts deferral counts are kept.
  *   Defaults to the DURABLE store, because this is the long-running reviewer
@@ -754,12 +797,15 @@ export function createRealFetchExactHeadPullRequestEvidence(
   headSha: string;
 }) => Promise<ExactHeadPullRequestEvidence> {
   return async input => {
-    const pr = await octokit.pulls.get({
-      owner: input.owner,
-      repo: input.repo,
-      pull_number: input.prNumber,
-      head_sha: input.headSha,
-    });
+    const pr = await withEvidenceLabel(
+      octokit.pulls.get({
+        owner: input.owner,
+        repo: input.repo,
+        pull_number: input.prNumber,
+        head_sha: input.headSha,
+      }),
+      'pull_request'
+    );
     if (pr.data.head.sha !== input.headSha) {
       throw new Error('pr_review_head_moved');
     }
@@ -768,15 +814,21 @@ export function createRealFetchExactHeadPullRequestEvidence(
       throw new Error('pr_review_diff_api_unavailable');
     }
     const [comparison, checkRuns] = await Promise.all([
-      octokit.repos.compareCommits({
-        owner: input.owner,
-        repo: input.repo,
-        base: baseSha,
-        head: input.headSha,
-      }),
+      withEvidenceLabel(
+        octokit.repos.compareCommits({
+          owner: input.owner,
+          repo: input.repo,
+          base: baseSha,
+          head: input.headSha,
+        }),
+        'diff'
+      ),
       // Every attempt, every page (filter=all): the twin-job reducer needs the
       // non-skipped sibling of a skipped run, which filter=latest can omit.
-      listEveryCheckRun(octokit, { owner: input.owner, repo: input.repo, ref: input.headSha }),
+      withEvidenceLabel(
+        listEveryCheckRun(octokit, { owner: input.owner, repo: input.repo, ref: input.headSha }),
+        'check_runs'
+      ),
     ]);
     const files = comparison.data.files ?? [];
     let diff = files
@@ -786,13 +838,16 @@ export function createRealFetchExactHeadPullRequestEvidence(
       try {
         // The file listing omits large text patches as well as binary patches.
         // Compare immutable SHAs, never a moving PR ref or an unauthenticated URL.
-        const whole = await octokit.repos.compareCommits({
-          owner: input.owner,
-          repo: input.repo,
-          base: baseSha,
-          head: input.headSha,
-          headers: { accept: 'application/vnd.github.diff' },
-        });
+        const whole = await withEvidenceLabel(
+          octokit.repos.compareCommits({
+            owner: input.owner,
+            repo: input.repo,
+            base: baseSha,
+            head: input.headSha,
+            headers: { accept: 'application/vnd.github.diff' },
+          }),
+          'diff'
+        );
         const body: unknown = whole.data;
         if (typeof body !== 'string' || !body.startsWith('diff --git ')) {
           throw new Error('invalid_diff_response');
@@ -840,6 +895,10 @@ export function createRealFetchExactHeadPullRequestEvidence(
       } catch (error) {
         // Preserve the existing safe rate-limit projection and Retry-After.
         if (classifyRateLimitError(error)) throw error;
+        // A labeled 304 is an unmatched cache read, not missing diff evidence.
+        // Keep its status so the evaluator defers (TRANSPORT_ERROR) instead of
+        // collapsing the read into a terminal outcome.
+        if (evidenceErrorStatus(error) === 304) throw error;
         // Fixed safe error only: neither provider messages nor private diff leak.
         throw new Error('pr_review_diff_evidence_unavailable');
       }
@@ -922,26 +981,30 @@ export function createRealFetchExactHeadPullRequestEvidence(
     // by the review worker, so an unknown state re-resolves as soon as the
     // lookup succeeds; it is never silently downgraded to an approval path.
     const baseRef = pr.data.base?.ref;
-    const resolution = await resolveRequiredContexts({
-      owner: input.owner,
-      repo: input.repo,
-      baseRef,
-      headSha: input.headSha,
-      // Every fetcher is bound to its own client. Octokit's REST methods read
-      // `this` for the request machinery, so passing the bare method reference
-      // would call it detached and throw at request time.
-      fetchWithAppClient: bindRepoMethod(octokit, 'getAllStatusCheckContexts'),
-      // The App installation lacks the branch-protection permission (2026-09-07
-      // incident); the PAT in the same container can read it. Absent when no
-      // separate PAT client was supplied.
-      fetchWithPatClient: bindRepoMethod(patOctokit, 'getAllStatusCheckContexts'),
-      fetchBranchRules:
-        bindRepoMethod(octokit, 'getBranchRules') ?? bindRepoMethod(patOctokit, 'getBranchRules'),
-      fetchBranch: bindRepoMethod(octokit, 'getBranch') ?? bindRepoMethod(patOctokit, 'getBranch'),
-      // Durable by default. The bound only means anything if the count survives
-      // this process (#777 review [major]).
-      attemptStore,
-    });
+    const resolution = await withEvidenceLabel(
+      resolveRequiredContexts({
+        owner: input.owner,
+        repo: input.repo,
+        baseRef,
+        headSha: input.headSha,
+        // Every fetcher is bound to its own client. Octokit's REST methods read
+        // `this` for the request machinery, so passing the bare method reference
+        // would call it detached and throw at request time.
+        fetchWithAppClient: bindRepoMethod(octokit, 'getAllStatusCheckContexts'),
+        // The App installation lacks the branch-protection permission (2026-09-07
+        // incident); the PAT in the same container can read it. Absent when no
+        // separate PAT client was supplied.
+        fetchWithPatClient: bindRepoMethod(patOctokit, 'getAllStatusCheckContexts'),
+        fetchBranchRules:
+          bindRepoMethod(octokit, 'getBranchRules') ?? bindRepoMethod(patOctokit, 'getBranchRules'),
+        fetchBranch:
+          bindRepoMethod(octokit, 'getBranch') ?? bindRepoMethod(patOctokit, 'getBranch'),
+        // Durable by default. The bound only means anything if the count survives
+        // this process (#777 review [major]).
+        attemptStore,
+      }),
+      'required_contexts'
+    );
     // EXHAUSTED does NOT relax `requiredContexts`: the set is still unknown, so
     // it stays `null` and checksAreTerminal still fails closed. The separate
     // flag is what tells the reviewer to stop deferring and block visibly.
@@ -1245,9 +1308,10 @@ function buildOctokit(
   options: RealOctokitAuthOptions,
   clientOptions: SharedClientOptions
 ): Octokit {
-  return new Octokit(
-    clientOptions.fetch ? { ...options, request: { fetch: clientOptions.fetch } } : options
-  );
+  return new Octokit({
+    ...options,
+    request: { fetch: createGitHubConditionalFetch(clientOptions.fetch ?? fetch) },
+  });
 }
 
 export function createRealOctokitClient(
@@ -1644,6 +1708,13 @@ export function createRealFindPullRequest(
         repo: input.repo,
         pull_number: prNumber,
       });
+      const isHeld = (): boolean =>
+        input.skipHeldMergeEvidence === true &&
+        mergeHoldReason({
+          draft: pr.data.draft,
+          title: pr.data.title,
+          labels: pullRequestLabelNames(pr.data.labels),
+        }) !== null;
 
       // GitHub computes mergeable ASYNCHRONOUSLY: null means "still computing,
       // check back shortly" (per GitHub's own docs), NOT "unmergeable" -- that's
@@ -1653,7 +1724,7 @@ export function createRealFindPullRequest(
       // sat merge-ready-looking forever with no automatic recheck. Poll a few
       // times with short backoff before handing evidence to the judge, so the
       // judge sees GitHub's real answer instead of a transient "don't know yet".
-      for (let attempt = 0; pr.data.mergeable === null && attempt < 3; attempt += 1) {
+      for (let attempt = 0; pr.data.mergeable === null && attempt < 3 && !isHeld(); attempt += 1) {
         await new Promise(resolve => setTimeout(resolve, 2000));
         pr = await octokit.pulls.get({
           owner: input.owner,
@@ -1663,13 +1734,11 @@ export function createRealFindPullRequest(
       }
 
       const headSha = pr.data.head.sha;
-      const latestCheckRuns = latestAttemptPerCheck(
-        await listEveryCheckRun(octokit, {
-          owner: input.owner,
-          repo: input.repo,
-          ref: headSha,
-        })
-      );
+      const held = isHeld();
+      const ref = { owner: input.owner, repo: input.repo, ref: headSha };
+      const latestCheckRuns = held
+        ? []
+        : latestAttemptPerCheck(await listEveryCheckRun(octokit, ref));
       const checks = summarizeChecks(latestCheckRuns);
       const checkRuns = latestCheckRuns.map(run => ({
         id: run.id,
@@ -1680,13 +1749,9 @@ export function createRealFindPullRequest(
         completed_at: run.completed_at,
         app: run.app,
       }));
-      const commitStatuses = await listEveryCommitStatus(octokit, {
-        owner: input.owner,
-        repo: input.repo,
-        ref: headSha,
-      });
+      const commitStatuses = held ? undefined : await listEveryCommitStatus(octokit, ref);
       let changedFilePaths: string[] | undefined;
-      if (input.includeChangedFiles) {
+      if (input.includeChangedFiles && !held) {
         if (!octokit.pulls.listFiles) throw new Error('overseer_real_adapter_missing_list_files');
         changedFilePaths = [];
         for (let page = 1; page <= 3; page += 1) {
@@ -1808,6 +1873,28 @@ const DRAFT_EVIDENCE_PAGE_SIZE = 100;
  * Before the first event the PR was in the OPPOSITE state of that event; with no events it was never a
  * draft. Tie rule: an approval whose submitted_at EQUALS an event's time counts as given while a draft.
  */
+async function readCompletePullRequestTimeline(
+  octokit: RealGitHubOctokitLike,
+  input: { owner: string; repo: string; prNumber: number }
+): Promise<PullRequestTimelineEvent[] | null> {
+  const issues = octokit.issues;
+  if (!issues?.listEventsForTimeline) return null;
+  const events: PullRequestTimelineEvent[] = [];
+  for (let page = 1; page <= DRAFT_EVIDENCE_MAX_PAGES; page += 1) {
+    const batch = await issues.listEventsForTimeline({
+      owner: input.owner,
+      repo: input.repo,
+      issue_number: input.prNumber,
+      per_page: DRAFT_EVIDENCE_PAGE_SIZE,
+      page,
+    });
+    const data = batch.data ?? [];
+    events.push(...data);
+    if (data.length < DRAFT_EVIDENCE_PAGE_SIZE) return events;
+  }
+  return null;
+}
+
 export async function approvalGivenWhileDraft(
   octokit: RealGitHubOctokitLike,
   input: {
@@ -1819,40 +1906,21 @@ export async function approvalGivenWhileDraft(
   }
 ): Promise<'approval_given_while_draft' | 'pr_approval_state_unknown' | null> {
   // Called through their objects (never detached) so a real client method keeps its receiver.
-  const issues = octokit.issues;
-  if (!issues?.listEventsForTimeline || !octokit.pulls.listReviews) {
+  if (!octokit.pulls.listReviews) return 'pr_approval_state_unknown';
+  const transitions: { atMs: number; toDraft: boolean }[] = [];
+  let timeline: PullRequestTimelineEvent[] | null;
+  try {
+    timeline = await readCompletePullRequestTimeline(octokit, input);
+  } catch {
     return 'pr_approval_state_unknown';
   }
-
-  const transitions: { atMs: number; toDraft: boolean }[] = [];
-  let eventsComplete = false;
-  for (let page = 1; page <= DRAFT_EVIDENCE_MAX_PAGES; page += 1) {
-    let data: { event?: string | null; created_at?: string | null }[];
-    try {
-      const batch = await issues.listEventsForTimeline?.({
-        owner: input.owner,
-        repo: input.repo,
-        issue_number: input.prNumber,
-        per_page: DRAFT_EVIDENCE_PAGE_SIZE,
-        page,
-      });
-      if (!batch) return 'pr_approval_state_unknown';
-      data = batch.data ?? [];
-    } catch {
-      return 'pr_approval_state_unknown';
-    }
-    for (const event of data) {
-      if (event.event !== 'convert_to_draft' && event.event !== 'ready_for_review') continue;
-      const atMs = Date.parse(event.created_at ?? '');
-      if (!Number.isFinite(atMs)) return 'pr_approval_state_unknown';
-      transitions.push({ atMs, toDraft: event.event === 'convert_to_draft' });
-    }
-    if (data.length < DRAFT_EVIDENCE_PAGE_SIZE) {
-      eventsComplete = true;
-      break;
-    }
+  if (timeline === null) return 'pr_approval_state_unknown';
+  for (const event of timeline) {
+    if (event.event !== 'convert_to_draft' && event.event !== 'ready_for_review') continue;
+    const atMs = Date.parse(event.created_at ?? '');
+    if (!Number.isFinite(atMs)) return 'pr_approval_state_unknown';
+    transitions.push({ atMs, toDraft: event.event === 'convert_to_draft' });
   }
-  if (!eventsComplete) return 'pr_approval_state_unknown';
 
   const gateLogin = (input.reviewGateLogin ?? resolveReviewGateLogin()).toLowerCase();
   let latestApprovalMs: number | null = null;
@@ -2666,13 +2734,18 @@ export function createRealListOpenPullRequests(
 
     const matchesBase = (baseRef: string): boolean =>
       bases.length === 0 || bases.includes(baseRef.trim().toLowerCase());
+    const needsReviewDecision = (pr: OpenPullRequestPage[number]): boolean =>
+      matchesBase(pr.base?.ref ?? '') &&
+      !mergeHoldReason({
+        draft: pr.draft,
+        title: pr.title,
+        labels: pullRequestLabelNames(pr.labels),
+      });
 
     // Batch GitHub's authoritative decision for every PR we will actually
     // evaluate. PRs on unwatched bases are excluded upstream on base grounds,
     // so spending query budget on them buys nothing.
-    const evaluatedNumbers = listedPulls
-      .filter(pr => matchesBase(pr.base?.ref ?? ''))
-      .map(pr => pr.number);
+    const evaluatedNumbers = listedPulls.filter(needsReviewDecision).map(pr => pr.number);
     const lookup = await fetchReviewDecisions(octokit, {
       owner: input.owner,
       repo: input.repo,
@@ -2714,11 +2787,8 @@ export function createRealListOpenPullRequests(
     const discovered: DiscoveredPullRequest[] = [];
     for (const pr of listedPulls) {
       const baseRef = pr.base?.ref ?? '';
-      // Filter bases here rather than via the API's `base` param so that a PR
-      // targeting an unwatched base is still COUNTED as evaluated upstream and
-      // reports `base_branch_not_watched`, instead of silently not existing --
-      // silent absence is the exact failure #758 is about.
-      if (!matchesBase(baseRef)) {
+      // Keep held and unwatched PRs in the listing for named exclusions.
+      if (!needsReviewDecision(pr)) {
         discovered.push({
           owner: input.owner,
           repo: input.repo,
@@ -3060,7 +3130,7 @@ function sanitizeLookupError(text: string): string {
  */
 export function createRealGitHubClientDeps(
   octokit: RealGitHubOctokitLike = createRealOctokitClient()
-): GitHubClientDeps {
+): GitHubClientDeps & MergeHoldTimelineReader {
   const commentAuthorLogin = resolveReviewGateLogin();
   // Call-time PAT client, copied from createRealFetchExactHeadPullRequestEvidence.
   // Used only as the second identity for the required-contexts lookup.
@@ -3263,6 +3333,23 @@ export function createRealGitHubClientDeps(
     },
     approvePullRequest: createRealApprovePullRequest(octokit),
     listOpenPullRequests: createRealListOpenPullRequests(octokit),
+    async readMergeHoldRemoval(input): Promise<string | null> {
+      const timeline = await readCompletePullRequestTimeline(octokit, input);
+      let latest: { at: number; removed: boolean } | null = null;
+      for (const event of timeline ?? []) {
+        if (
+          event.label?.name !== MERGE_HOLD_LABEL ||
+          (event.event !== 'labeled' && event.event !== 'unlabeled')
+        )
+          continue;
+        const at = Date.parse(event.created_at ?? '');
+        if (!Number.isFinite(at)) return null;
+        if (latest === null || at >= latest.at) {
+          latest = { at, removed: event.event === 'unlabeled' };
+        }
+      }
+      return latest?.removed ? new Date(latest.at).toISOString() : null;
+    },
     // Sibling check of the merge gate (WO-HARNESS-SIBLING-WO-PR-HOLD-AFTER-MERGE-01): two reads per
     // merge candidate (the PR itself and the 30 most recently updated closed PRs of its repository).
     readSiblingMergeContext: async (input): Promise<SiblingMergeContextData> => {

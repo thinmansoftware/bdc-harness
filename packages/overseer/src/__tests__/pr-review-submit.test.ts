@@ -8,11 +8,13 @@
  * and receipt creation. Hermetic -- fake deps only.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { verdictAuthorizesRecheck } from '../pr-review-check-ingest.ts';
 import {
   buildReviewBody,
   runAndSubmitReview,
   type ReviewWorkItem,
   type SubmitDeps,
+  type SubmitOutcome,
 } from '../pr-review-submit.ts';
 
 const REVIEWER = 'thinman-overseer[bot]';
@@ -32,6 +34,24 @@ const WORK: ReviewWorkItem = {
 interface Recorded {
   submitted: Parameters<SubmitDeps['submitReview']>[0][];
   receipts: Parameters<SubmitDeps['recordReceipt']>[0][];
+}
+
+/**
+ * The summary a standing-verdict reader recovers from a persisted outcome.
+ * Mirrors extractReviewSummary: posted text wins, otherwise the legacy reason.
+ */
+function standingFrom(outcome: SubmitOutcome): {
+  headSha: string;
+  disposition: string;
+  summary: string | null;
+} {
+  const summary =
+    typeof outcome.summary === 'string' && outcome.summary.trim().length > 0
+      ? outcome.summary
+      : typeof outcome.reason === 'string' && outcome.reason.trim().length > 0
+        ? outcome.reason
+        : null;
+  return { headSha: HEAD, disposition: outcome.disposition, summary };
 }
 
 function makeDeps(overrides: Partial<SubmitDeps> = {}): { deps: SubmitDeps; rec: Recorded } {
@@ -140,6 +160,48 @@ describe('request-changes path (XO decision 1)', () => {
     expect(outcome.disposition).toBe('changes_requested');
     expect(rec.submitted[0]?.event).toBe('REQUEST_CHANGES');
     expect(rec.submitted[0]?.body).toContain('Stop condition 3 fails');
+  });
+
+  test('a posted evidence_error COMMENT authorizes recheck; a failed one does not', async () => {
+    const summary =
+      'The independent review could not reach a determinate verdict. No approval was issued. Reason code: evidence_error.\nMissing evidence: check_runs.';
+    const verdict = {
+      approved: false,
+      summary,
+      reviewedHeadSha: HEAD,
+      reasonCode: 'evidence_error:check_runs',
+    };
+
+    const posted = makeDeps({ runReviewer: async () => verdict });
+    const postedOutcome = await runAndSubmitReview(WORK, posted.deps);
+    expect(posted.rec.submitted[0]?.event).toBe('COMMENT');
+    expect(postedOutcome.disposition).toBe('review_incomplete');
+    expect(postedOutcome.summary).toBe(summary);
+    expect(verdictAuthorizesRecheck(standingFrom(postedOutcome))).toBe(true);
+
+    const rejected = makeDeps({
+      runReviewer: async () => verdict,
+      submitReview: async () => ({ submitted: false, message: 'github_review_unprocessable' }),
+    });
+    const rejectedOutcome = await runAndSubmitReview(WORK, rejected.deps);
+    expect(rejectedOutcome.disposition).toBe('submission_failed');
+    expect(rejectedOutcome.summary).toBeUndefined();
+    expect(rejectedOutcome.reason).toBe(
+      'indeterminate:evidence_error:check_runs:comment_failed:github_review_unprocessable'
+    );
+    expect(verdictAuthorizesRecheck(standingFrom(rejectedOutcome))).toBe(false);
+
+    const thrown = makeDeps({
+      runReviewer: async () => verdict,
+      submitReview: async () => {
+        throw new Error('network_reset');
+      },
+    });
+    const thrownOutcome = await runAndSubmitReview(WORK, thrown.deps);
+    expect(thrownOutcome.disposition).toBe('submission_failed');
+    expect(thrownOutcome.summary).toBeUndefined();
+    expect(thrownOutcome.reason).toContain('comment_failed:network_reset');
+    expect(verdictAuthorizesRecheck(standingFrom(thrownOutcome))).toBe(false);
   });
 
   test('a rejection with no evidence is refused before any network call', async () => {

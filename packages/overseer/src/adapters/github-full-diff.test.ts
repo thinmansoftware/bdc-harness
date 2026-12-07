@@ -144,6 +144,48 @@ test('non-rate-limit permission failure stays sanitized evidence failure', async
   );
 });
 
+test('whole-diff fallback 304 keeps its status and defers', async () => {
+  const error = Object.assign(new Error('Not Modified'), { status: 304 });
+  const f = fixture(error);
+  const thrown = await f.fetch(request).then(
+    () => {
+      throw new Error('whole diff 304 must reject');
+    },
+    (caught: unknown) => caught
+  );
+  expect(thrown).toBeInstanceOf(Error);
+  const failure = thrown as Error & { status?: number };
+  expect(failure.status).toBe(304);
+  expect(failure.message).toBe('diff');
+  expect(failure.message).not.toContain('Not Modified');
+  expect(f.calls[1]).toEqual({
+    owner: request.owner,
+    repo: request.repo,
+    base,
+    head,
+    headers: { accept: 'application/vnd.github.diff' },
+  });
+  let calls = 0;
+  const result = await evaluatePullRequest(
+    { owner: request.owner, repo: request.repo, pr_number: 1, head_sha: head },
+    {
+      reviewer: { provider: 'fixture', model: 'fixture' },
+      fetchEvidence: async () => {
+        throw failure;
+      },
+      fetchAcceptanceCriteria: async () => null,
+      invokeModel: async () => {
+        calls++;
+        throw new Error('judge must not start');
+      },
+    }
+  );
+  expect(calls).toBe(0);
+  expect(result.verdict).toBe('TRANSPORT_ERROR');
+  expect(result.error).toBe('github_not_modified');
+  expect(result.retry_after_ms).toBeGreaterThan(0);
+});
+
 for (const status of [429, 403]) {
   test(`whole-diff ${status} preserves Retry-After without starting judge or leaking error`, async () => {
     const error = Object.assign(new Error('PRIVATE_HTTP_CANARY'), {

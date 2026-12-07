@@ -370,3 +370,55 @@ describe('frontier-approval resume dead-end guard (Test 2 failure mode: zero fir
     expect(retry.claimed).toBe(true);
   });
 });
+
+describe('frontier-approval resume honors the Cauldron-for-code switch (bdc-xo#7161)', () => {
+  let savedSwitch: string | undefined;
+  beforeEach(() => {
+    savedSwitch = process.env.CAULDRON_FOR_CODE;
+  });
+  afterEach(() => {
+    if (savedSwitch === undefined) delete process.env.CAULDRON_FOR_CODE;
+    else process.env.CAULDRON_FOR_CODE = savedSwitch;
+  });
+
+  test('switch off + code WO: refused before the claim moves; not marked approved', async () => {
+    const outDir = await makeOutDir();
+    process.env.CAULDRON_FOR_CODE = 'on';
+    const paused = await producePausedRecord(outDir, 'WO-FRONTIER-SWITCH-01');
+    delete process.env.CAULDRON_FOR_CODE;
+
+    let fires = 0;
+    let claimMoves = 0;
+    const resumed = await resumeFrontierTier(paused, {
+      outDir,
+      beforeDispatch: async () => {
+        claimMoves += 1;
+        return true;
+      },
+      deps: {
+        readWoSpec: async () => 'WO Class: CODE\n',
+        fire: async () => {
+          fires += 1;
+          return makeFireOk('must-not-fire');
+        },
+        poll: async () => makePassPoll(),
+        judge: () => makePassVerdict(),
+        findWoClaim: async () => null,
+        listOpenWoPullRequests: async () => [],
+      },
+    });
+
+    expect(resumed.status).toBe('refused');
+    expect(resumed.attempts).toEqual([]);
+    expect(resumed.refusalReason).toEqual({
+      reason: 'cauldron-for-code-off',
+      switchName: 'CAULDRON_FOR_CODE',
+      classSources: ['caller:code', 'spec:code'],
+    });
+    expect(fires).toBe(0);
+    expect(claimMoves).toBe(0);
+    const after = await readCascadeRecordById(paused.cascadeId, outDir);
+    expect(after?.status).toBe('pending-frontier-approval');
+    expect(after?.frontierApproval?.resolution ?? null).toBeNull();
+  });
+});

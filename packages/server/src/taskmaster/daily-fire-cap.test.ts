@@ -1176,7 +1176,9 @@ test.each([[undefined], ['0'], ['NaN'], ['2']])(
         };
       };
       // Same WO as new work, but its journal no longer holds that scope.
-      const unknown = seedJournal('old-unknown', 901, oldDay, 'sent');
+      // Seeded pending: authorize refuses a journal row that already left pending
+      // (custody guard, bdc-xo 7161). It moves to sent after authorization below.
+      const unknown = seedJournal('old-unknown', 901, oldDay, 'pending');
       // An unresolved pending fire still holds its own WO, even across ticks.
       const reserved = seedJournal('old-reserved', 902, earlierTick, 'pending');
       const legacy = seedJournal('old-legacy', 903, earlierTick, 'sent');
@@ -1186,6 +1188,9 @@ test.each([[undefined], ['0'], ['NaN'], ['2']])(
       const budget = deps.fireBudget!;
       expect((await budget.reserveAutomaticFire(unknown)).allowed).toBe(true);
       expect((await budget.authorizeAutomaticFire(unknown)).allowed).toBe(true);
+      const unknownRow = world.journal.find(row => row.id === unknown.journalId);
+      if (!unknownRow) throw new Error('fixture: unknown journal row missing');
+      unknownRow.outcome = 'sent';
       expect((await budget.reserveAutomaticFire(reserved)).allowed).toBe(true);
       const original = await taskmasterDb.listAutomaticFireAdmissions(db);
       expect(original.map(row => [row.action_key, row.state]).sort()).toEqual([

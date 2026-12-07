@@ -49,6 +49,11 @@
  */
 import { createLogger } from '@archon/paths';
 import {
+  findMergeHoldRecoveryBoundary,
+  recordMergeHoldRelease,
+  type MergeHoldReleaseSubject,
+} from '@archon/core/db/overseer';
+import {
   hasRepoPolicyEntry,
   LEGACY_ALLOWED_BASES_ENV,
   MERGE_MANAGER_REPO_POLICY_ENV,
@@ -62,6 +67,7 @@ import {
   type RequiredContextsResolution,
 } from './adapters/required-contexts';
 import { partitionBlockingRequiredContexts } from './required-context-gate';
+import { mergeHoldReason, OWNER_REWORKING_LABEL, RUN_BLOCKED_LABEL } from './merge-holds';
 import type {
   DiscoveredPullRequest,
   MergeCandidateDiscoveryDeps,
@@ -70,6 +76,10 @@ import type {
 } from './types.ts';
 
 const log = createLogger('overseer/merge-candidate-discovery');
+
+export interface MergeHoldTimelineReader {
+  readMergeHoldRemoval?(input: MergeHoldReleaseSubject): Promise<string | null>;
+}
 
 /** Base branches evaluated when none are configured. Mirrors MERGE_MANAGER_ALLOWED_BASES. */
 export const DEFAULT_WATCHED_BASE_BRANCHES = ['dev', 'staging'] as const;
@@ -93,14 +103,7 @@ export const DEFAULT_DISCOVERY_MAX_PRS_PER_TICK = 100;
  * anything", never "this PR is not mergeable".
  */
 /** Label the lane patch-pr-body node puts on a PR opened from a non-PROCEED run. */
-export const RUN_BLOCKED_LABEL = 'run:blocked';
-
-/**
- * Label the work's owner sets while reworking the design
- * (WO-HARNESS-MERGE-OWNER-REWORKING-GUARD-01). Set and cleared only by the owner.
- * Not merge-hold: HOLD stays John's.
- */
-export const OWNER_REWORKING_LABEL = 'owner:reworking';
+export { RUN_BLOCKED_LABEL, OWNER_REWORKING_LABEL } from './merge-holds';
 
 export type MergeCandidateExclusionReason =
   | 'draft'
@@ -118,7 +121,9 @@ export type MergeCandidateExclusionReason =
   | 'evidence_mismatch'
   | 'already_a_run_candidate'
   | 'run_blocked'
-  | 'owner_reworking_label';
+  | 'owner_reworking_label'
+  | 'merge_hold_label'
+  | 'fallback_pr_title';
 
 export interface MergeCandidateExclusion {
   readonly owner: string;
@@ -456,8 +461,15 @@ export function classifyDiscoveredPullRequest(
   }
   const resolvedBases = watchedBases ?? resolveWatchedBaseBranchesForRepo(ownerRepo, policy);
   if (!resolvedBases.includes(pr.baseRef.trim().toLowerCase())) return 'base_branch_not_watched';
-  if (pr.labels?.includes(RUN_BLOCKED_LABEL)) return 'run_blocked';
-  if (pr.labels?.includes(OWNER_REWORKING_LABEL)) return 'owner_reworking_label';
+  const hold = mergeHoldReason(pr);
+  if (hold === 'run_blocked_label') return 'run_blocked';
+  if (
+    hold === 'owner_reworking_label' ||
+    hold === 'merge_hold_label' ||
+    hold === 'fallback_pr_title'
+  ) {
+    return hold;
+  }
   if (pr.reviewDecision !== 'APPROVED') return 'review_not_approved';
   return null;
 }
@@ -627,6 +639,10 @@ function detailFor(reason: MergeCandidateExclusionReason, pr: DiscoveredPullRequ
       return `pull request carries the ${RUN_BLOCKED_LABEL} label: its run ended BLOCKED and is not lane-verified`;
     case 'owner_reworking_label':
       return `pull request carries the ${OWNER_REWORKING_LABEL} label: its owner is reworking the design and has not cleared it`;
+    case 'merge_hold_label':
+      return 'pull request carries the merge-hold label';
+    case 'fallback_pr_title':
+      return 'pull request title carries the FALLBACK hold';
     default:
       return reason;
   }
@@ -910,7 +926,7 @@ function unavailable(
  * outage must never look like "there is nothing to merge".
  */
 export async function discoverMergeCandidates(
-  deps: MergeCandidateDiscoveryDeps,
+  deps: MergeCandidateDiscoveryDeps & MergeHoldTimelineReader,
   options: DiscoverMergeCandidatesOptions = {}
 ): Promise<MergeCandidateDiscoveryResult> {
   const logger = options.logger ?? log;
@@ -1136,6 +1152,31 @@ export async function discoverMergeCandidates(
         continue;
       }
 
+      if (deps.readMergeHoldRemoval && evidence.labels && !mergeHoldReason(evidence)) {
+        const subject = {
+          owner: pr.owner,
+          repo: pr.repo,
+          prNumber: pr.prNumber,
+          headSha: pr.headSha,
+        };
+        try {
+          const boundary = await findMergeHoldRecoveryBoundary(subject);
+          if (boundary !== null) {
+            const removedAt = await deps.readMergeHoldRemoval(subject);
+            const from = boundary instanceof Date ? boundary.getTime() : Date.parse(boundary);
+            if (removedAt !== null && Date.parse(removedAt) + 999 >= from) {
+              await recordMergeHoldRelease({ ...subject, removedAt, source: 'discovery' });
+            }
+          }
+        } catch (error) {
+          // A missing timeline or DB read leaves the ordinary due path intact.
+          warnVia(
+            logger,
+            { ...subject, err: errorMessage(error) },
+            'merge-coordinator.hold_release_discovery_failed'
+          );
+        }
+      }
       candidates.push(buildDiscoveredCandidateRecord(pr, evidence));
     }
   }

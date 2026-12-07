@@ -27,7 +27,12 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { loadLadder, loadRefusedTiers, loadPremiumTiers, loadMaxClimbsByEntry } from './ladder.js';
 import { loadRuleset, pickEntryTier } from './conductor.js';
-import { resolveWoSignals } from './wo-signals.js';
+import { resolveWoSignals, fetchWoSpecText } from './wo-signals.js';
+import {
+  CAULDRON_FOR_CODE_ENV,
+  CAULDRON_FOR_CODE_OFF_REASON,
+  checkCauldronForCode,
+} from './cauldron-for-code.js';
 import {
   admitClaudeTier,
   CLAUDE_SEAT_CUTOFF_FALLBACK_PERCENT,
@@ -961,6 +966,59 @@ export async function runCascade(opts: RunCascadeOptions): Promise<CascadeRunRec
     const admission = await createRecordImpl(record, outDir);
     onAdmission?.(admission.record, admission.created);
     return admission.record;
+  }
+
+  // Cauldron-for-code switch (bdc-xo#7161). Every live caller passes through
+  // here, so this one check covers Taskmaster custody, the fire consumer,
+  // overseer recovery, the API routes and the CLI. Off (the default) refuses a
+  // code WO before the lock, the admission guard, preflight or any fire: no run
+  // row, no record file, no provider spend. When on, nothing below changes.
+  {
+    const forCode = await checkCauldronForCode({
+      woId,
+      woClass,
+      labels: opts.labels,
+      readSpec: opts.deps?.readWoSpec ?? fetchWoSpecText,
+      expectedSpec: opts.expectedSpec,
+    });
+    if (forCode.refused) {
+      console.log(
+        `[smart-cauldron] REFUSING woId=${woId}: ${CAULDRON_FOR_CODE_ENV} is off and the WO ` +
+          `classifies as code (${forCode.classSources.join(', ') || 'class unknown'}); nothing fired`
+      );
+      const refused: CascadeRunRecord = {
+        cascadeId,
+        woId,
+        project: project ?? null,
+        request: {
+          woClass: woClass ?? null,
+          tags: [...(tags ?? [])].sort(),
+          entryOverride: entryOverride ?? null,
+          ...(codexOnly ? { codexOnly: true as const } : {}),
+          ...(dispatchBinding ? { dispatchBinding } : {}),
+          dryRun: false,
+        },
+        createdAt,
+        status: 'refused',
+        winningTier: null,
+        attempts: [],
+        totalCostUsd: null,
+        telemetry: {
+          entryTier: entryTierName,
+          climbed: false,
+          climbCount: 0,
+          wonCheap: false,
+        },
+        entrySelection,
+        refusalReason: {
+          reason: CAULDRON_FOR_CODE_OFF_REASON,
+          switchName: CAULDRON_FOR_CODE_ENV,
+          classSources: [...forCode.classSources],
+        },
+      };
+      onAdmission?.(refused, false);
+      return refused;
+    }
   }
 
   if (!project) {

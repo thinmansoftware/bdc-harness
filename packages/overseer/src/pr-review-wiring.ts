@@ -22,7 +22,11 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as dispatch from '@archon/core/db/dispatch';
 import { PR_REVIEW_LOG_RECIPIENT } from '@archon/core/db/dispatch-routing';
-import { claimOverseerVerdict, finalizeOverseerVerdict } from '@archon/core/db/overseer';
+import {
+  claimOverseerVerdict,
+  finalizeOverseerVerdict,
+  recordMergeHoldRelease,
+} from '@archon/core/db/overseer';
 import { createLogger } from '@archon/paths';
 import {
   createRealFetchExactHeadPullRequestEvidence,
@@ -46,6 +50,7 @@ import {
   checksAreTerminal,
   defaultReviewLadder,
   evaluatePullRequest,
+  evidenceErrorLabel,
   invokeConfiguredReviewModel,
   reviewErrorCode,
 } from './pr-review-evaluator';
@@ -923,6 +928,7 @@ export function createRealIngestDeps(config: ReviewRouteConfig): IngestDeps {
   return {
     webhookSecret: config.webhookSecret,
     reviewerIdentity: config.reviewerIdentity,
+    recordHoldRelease: input => recordMergeHoldRelease({ ...input, source: 'webhook' }),
 
     // JUDGE LADDER BREAKER (#847). Records live in judge-ladder-health.ts
     // (process memory). The hourly notice rides Dispatch as an agent_message
@@ -1228,9 +1234,11 @@ export function buildIndeterminateSummary(
   const code = reviewErrorCode(error);
   // Only our exact numeric oversize payload is safe to publish, never arbitrary detail.
   const size = /^prompt_too_large:bytes=(\d{1,16}):cap=(\d{1,16})$/.exec(error ?? '');
-  const summary = code
+  const label = code === 'evidence_error' ? evidenceErrorLabel(error) : null;
+  let summary = code
     ? `${INDETERMINATE_REVIEW_SUMMARY} Reason code: ${code}.${size ? ` Prompt: ${size[1]} UTF-8 bytes; cap: ${size[2]}.` : ''}`
     : INDETERMINATE_REVIEW_SUMMARY;
+  if (label) summary = `${summary}\nMissing evidence: ${label}.`;
   const safe = Array.isArray(diagnostics) ? diagnostics.filter(isTrustedTermination) : [];
   return safe.length
     ? `${summary}\n\nReviewer diagnostic (sanitized):\n${safe.map(entry => JSON.stringify(entry)).join('\n')}\nEnd reviewer diagnostic.`
@@ -1335,6 +1343,22 @@ export function createRealSubmitDeps(
           recordRungOutage: recordJudgeRungOutage,
         }
       );
+      // A cached 304 is a transport deferral even when an execution context is
+      // present. Returning before the fingerprint recheck keeps a not-modified
+      // read from collapsing into an incomplete sandbox summary.
+      if (result.verdict === 'TRANSPORT_ERROR' && result.error === 'github_not_modified') {
+        const reasonCode = reviewErrorCode(result.error);
+        return {
+          approved: false,
+          summary: '',
+          reviewedHeadSha: result.reviewed_head_sha,
+          transportError: true,
+          ...(reasonCode ? { reasonCode } : {}),
+          ...(typeof result.retry_after_ms === 'number'
+            ? { retryAfterMs: result.retry_after_ms }
+            : {}),
+        };
+      }
       if (work.executionContext) {
         const checkoutPath = work.executionContext.checkoutPath;
         const expectedHead = work.executionContext.headSha;
@@ -1435,8 +1459,16 @@ export function createRealSubmitDeps(
       // #847: the INDETERMINATE reason code travels to the submit receipt as
       // well as the PR body, so the event store says WHY (usage_limit_until,
       // provider_credits_exhausted, auth_expired) without a container probe.
+      const evidenceLabel =
+        result.verdict === 'INDETERMINATE' ? evidenceErrorLabel(result.error) : null;
+      // evidence_error keeps the full `evidence_error:<label>` so submit can
+      // post the COMMENT reason. Every other code stays the pre-colon token.
       const indeterminateCode =
-        result.verdict === 'INDETERMINATE' ? reviewErrorCode(result.error) : null;
+        result.verdict === 'INDETERMINATE'
+          ? evidenceLabel
+            ? `evidence_error:${evidenceLabel}`
+            : reviewErrorCode(result.error)
+          : null;
       return {
         approved: result.verdict === 'APPROVE',
         summary,

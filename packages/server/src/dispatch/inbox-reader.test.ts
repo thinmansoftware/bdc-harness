@@ -11,6 +11,7 @@ import {
 } from './inbox-reader-rules';
 import {
   buildReportFromSurfaceLines,
+  createDutyOfficerSubjectPoller,
   readDutyOfficerSubjectDefault,
   resolveInboxReaderConfig,
   runInboxReader,
@@ -21,6 +22,28 @@ import {
 import { F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12 } from './inbox-reader.fixtures';
 
 const roots: string[] = [];
+
+test('repeated issue polling defers the subject without reusing disposal proof', async () => {
+  let now = Date.parse('2026-12-03T00:00:00Z');
+  const calls: number[] = [];
+  const poll = createDutyOfficerSubjectPoller(
+    async issue => {
+      calls.push(issue.number);
+      // The issue reopened while it was deferred.
+      return { ok: true, state: calls.length === 1 ? 'closed' : 'open', comments: [] };
+    },
+    () => now
+  );
+  const subject = { owner: 'thinmansoftware', repo: 'bdc-xo', number: 12 };
+  expect(await poll(subject)).toMatchObject({ ok: true, state: 'closed' });
+  now += 5 * 60_000;
+  expect(await poll(subject)).toEqual({ ok: false });
+  expect(await poll({ ...subject, number: 13 })).toMatchObject({ ok: true });
+  expect(calls).toEqual([12, 13]);
+  now += 15 * 60_000;
+  expect(await poll(subject)).toMatchObject({ ok: true, state: 'open' });
+  expect(calls).toEqual([12, 13, 12]);
+});
 afterEach(async () => {
   while (roots.length) await rm(roots.pop() as string, { recursive: true, force: true });
 });
