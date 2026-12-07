@@ -5,7 +5,7 @@ The harness reports each subscription seat's measured usage. It refuses to start
 - **Always on.** The gate has no off switch (John Ranson, 2026-09-24). Every run that binds a claude, codex or cursor seat is checked. Per-token providers (codex-opr, opr, opr-zero, glm, grok, pi) are not seats and are never checked.
 - **Default cutoff 90.** With no operator override and no `FUELGLASS_SEAT_CUTOFF_PERCENT`, the cutoff is 90 percent of the seat's gate window. The gate windows are claude `five_hour` and `seven_day`, codex `primary` and `secondary` (the 7-day window is `primary` today), and cursor `monthly`. Codex `limit_reached: true` also refuses.
 - **Allowed range 1 to 95.** A cutoff above 95 would switch the gate off in effect, so the operator route and the env var both refuse it.
-- **UNKNOWN proceeds and alerts.** If a bound seat cannot be measured, the run proceeds (a broken probe must not stop all work). The harness logs `workflow.seat_usage_unknown` and sends an operator alert through Dispatch, at most once per seat per hour.
+- **UNKNOWN proceeds and alerts.** If a bound seat cannot be measured, the run proceeds (a broken probe must not stop all work). The harness logs `workflow.seat_usage_unknown` and sends an operator alert through Dispatch, at most once per seat per hour. A seat with no reading source at all (no pushed reading ever stored and no direct credential) is alerted at most once per seat per UTC day instead (bdc-xo#7202).
 
 - **The lane's own seat decides (WO-HARNESS-SEAT-GATE-HONORS-FIRED-LANE-TIER-01).** The lane seat is the seat of the workflow-level provider the run was fired on. If the lane seat is at or above the cutoff the run is refused with `role=lane`. A seat bound only by individual nodes (for example a `codex-native-strict` reviewer node in a claude lane) does not refuse the run when every node on that seat declares an eligible failover target (`failover_provider`, checked with `selectQuotaExhaustionRoute`) whose seat is not measured at or above the cutoff. The run then proceeds and logs `workflow.seat_usage_node_degraded`. Otherwise it is refused with `role=node`, so a run is never dispatched into a certain mid-run quota failure.
 
@@ -103,7 +103,7 @@ The stored reading adds `received_at`. Rejected bodies are HTTP 400. They are no
 | `timestamp_unparseable` | `resets_at` or `observed_at` is not a parseable time |
 | `observed_at_in_future` | `observed_at` is more than 5 minutes ahead. Exactly 5 minutes ahead is accepted |
 
-A pushed reading is fresh when `now - observed_at` is less than or equal to `FUELGLASS_PUSHED_READING_MAX_AGE_MINUTES`. A fresh cursor reading is measured on the `monthly` window with `reading_source` `pushed` and wins over the direct probe. A reading that is present but stale is UNKNOWN. Its note begins with `reading_stale` and names `observed_at` and the age in minutes. The existing once-per-hour operator Dispatch notice still fires. If no reading has been pushed, the direct probe runs unchanged.
+A pushed reading is fresh when `now - observed_at` is less than or equal to `FUELGLASS_PUSHED_READING_MAX_AGE_MINUTES`. A fresh cursor reading is measured on the `monthly` window with `reading_source` `pushed` and wins over the direct probe. A reading that is present but stale is UNKNOWN. Its note begins with `reading_stale` and names `observed_at` and the age in minutes. The existing once-per-hour operator Dispatch notice still fires. If no reading has been pushed, the direct probe runs unchanged. If no reading has ever been pushed and `FUELGLASS_CURSOR_SESSION_TOKEN` is absent, the seat is still UNKNOWN, and its note begins with `no reading source configured for cursor`; that note is alerted once per UTC day (see below). A failed read of the readings table does not count as "never pushed" and keeps the hourly notice.
 
 `GET /api/fuelglass/readings/cursor` returns:
 
@@ -135,6 +135,16 @@ When a bound seat reads UNKNOWN at the gate, the run continues and one Dispatch 
 | body, rest | that the gate could not measure the seat, the probe note, the hour, and the first affected run |
 
 Deduplication: an in-memory marker allows one alert per seat per UTC hour. The idempotency key is derived from the seat and the hour, so a restart in the same hour returns the existing message instead of creating a second one. If the enqueue fails, `fuelglass.seat_unknown_alert_failed` is logged and the next unmeasured run retries.
+
+No reading source (bdc-xo#7202): when the reading note begins with `no reading source configured for <seat>` (today only cursor, when no pushed reading has ever been stored and the server holds no Cursor credential, which is the intended server setup), the gate decision is the same (UNKNOWN, the run proceeds) but the notice is filed at most once per seat per UTC day:
+
+| Field | Value |
+| --- | --- |
+| idempotency_key / correlation_id | `fuelglass-seat-unknown:<seat>:<UTC day, e.g. 2026-12-07>:never` |
+| body, first line | `Fuelglass seat gate: no reading source configured for <seat>` |
+| body, rest | that no reading was ever pushed and no direct credential exists, the note, the day, and the first affected run |
+
+A reading that was pushed and then went stale is a broken pusher, not a missing source, so it keeps the hourly notice above. To measure cursor again, run the desktop Fuelglass push (`POST /api/fuelglass/readings`); no server change is needed.
 
 Read the alerts from the operator inbox:
 

@@ -15,14 +15,17 @@ export type TickHealth = 'healthy' | 'degraded' | 'not_running';
 export interface DeadmanState {
   intervalMs: number;
   startedAtMs: number | null;
+  /** Last tick that ran to completion (liveness), whether or not it had failures. */
   lastTickAtMs: number | null;
+  /** bdc-xo#7195: last completed tick with zero failures (success, a separate signal). */
+  lastSuccessAtMs: number | null;
 }
 
 /** Missed-interval count at which the tick is considered stale. */
 export const DEADMAN_MISSED_INTERVALS = 3;
 
 export function createDeadmanState(intervalMs: number): DeadmanState {
-  return { intervalMs, startedAtMs: null, lastTickAtMs: null };
+  return { intervalMs, startedAtMs: null, lastTickAtMs: null, lastSuccessAtMs: null };
 }
 
 /** Record scheduler activity without claiming that the tick succeeded. */
@@ -30,10 +33,15 @@ export function recordTickAttempt(state: DeadmanState, nowMs: number): void {
   if (state.startedAtMs === null) state.startedAtMs = nowMs;
 }
 
-/** Record a tick heartbeat. Recovery re-arms automatically. */
-export function recordTickHeartbeat(state: DeadmanState, nowMs: number): void {
+/**
+ * Record a tick heartbeat for a tick that ran to completion. Recovery re-arms
+ * automatically. `successful` (zero failures) also advances lastSuccessAtMs;
+ * a completed tick with failures is still alive (bdc-xo#7195).
+ */
+export function recordTickHeartbeat(state: DeadmanState, nowMs: number, successful = true): void {
   if (state.startedAtMs === null) state.startedAtMs = nowMs;
   state.lastTickAtMs = nowMs;
+  if (successful) state.lastSuccessAtMs = nowMs;
 }
 
 /**

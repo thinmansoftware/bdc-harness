@@ -374,15 +374,50 @@ export interface RemediationOutcome {
 /** Bounds the evidence body so a runaway reviewer cannot post an essay. */
 const MAX_EVIDENCE_BODY = 60_000;
 
+/** A check name from the PR's plan, reduced so it cannot break the line. */
+function checkName(argv: readonly string[]): string {
+  const base = (argv[0] ?? '').split('/').pop() ?? '';
+  const safe = base.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 40);
+  return safe.length > 0 ? safe : 'check';
+}
+
+/**
+ * The review depth, from the supervisor-captured check results only
+ * (bdc-xo#7210). The model's free text cannot set or remove it. A count is
+ * the number of check-plan commands that exited 0.
+ */
+export function buildReviewDepthLine(work: ReviewWorkItem, verdict: ReviewerVerdict): string {
+  const ciOnly = (reason: string): string =>
+    `Review depth: CI-only (local tests not run: ${reason})`;
+  if (!work.executionContext) return ciOnly('no sandbox execution for this review');
+  const proof = verdict.executionProof;
+  if (!proof) return ciOnly('no execution proof');
+  const failed = proof.checks.find(check => check.exitCode !== 0);
+  if (failed) {
+    const name = checkName(failed.argv);
+    return ciOnly(
+      failed.exitCode === 127
+        ? `${name} not found, exit 127`
+        : `${name} exited ${String(failed.exitCode)}`
+    );
+  }
+  if (proof.checks.length === 0) return ciOnly('repository declares no review check plan');
+  return `Review depth: local tests run (${String(proof.checks.length)} passed)`;
+}
+
 /**
  * Builds the review body. Always states the exact head so the review is
- * self-evidencing about what was examined.
+ * self-evidencing about what was examined, and the review depth.
  */
 export function buildReviewBody(work: ReviewWorkItem, verdict: ReviewerVerdict): string {
-  const header = `Independent review by the Overseer App at head \`${work.headSha}\`.`;
+  const header =
+    `Independent review by the Overseer App at head \`${work.headSha}\`.\n` +
+    buildReviewDepthLine(work, verdict);
   const coverage = verdict.coverage ? `\n\n${verdict.coverage.notice}` : '';
-  const summary = verdict.summary.trim();
-  // Reserve coverage ahead of model findings so the body limit cannot erase it.
+  // Only the code-built line above may state the depth (bdc-xo#7210).
+  const summary = verdict.summary.trim().replace(/^([ \t>]*)Review depth:/gim, '$1Reviewer note:');
+  // Reserve the header, depth and coverage ahead of model findings so the body
+  // limit cannot erase them.
   const body = summary.length > 0 ? `${header}${coverage}\n\n${summary}` : header + coverage;
   return body.length > MAX_EVIDENCE_BODY ? body.slice(0, MAX_EVIDENCE_BODY) : body;
 }
