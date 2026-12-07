@@ -1211,4 +1211,18 @@ describe('security detector issue lookup paging', () => {
     expect(issueWrites(fake.calls)).toEqual([]);
     expect(result?.wrote ?? []).not.toContain('issue_opened');
   });
+
+  // Round 2 F3: both reads can miss the alarm identically (a decoy closes, reopens
+  // and closes again), so identical alarm-free multipage lists must not open one.
+  test('identical_multipage_reads_with_no_alarm_are_observation_error', async () => {
+    const decoys = Array.from({ length: 100 }, (_, i) =>
+      issue(1000 + i, { labels: ['security-detector'], body: 'no marker' })
+    );
+    const fake = shrinkingLookup(decoys);
+    const result = await runSecurityDetector(armedDeps(fake.fetchImpl));
+    expect(result?.verdict).toBe('observation_error');
+    expect(result?.last_error).toBe('duty_officer_issue_list_shifted');
+    expect(issueWrites(fake.calls)).toEqual([]);
+    expect(result?.wrote ?? []).not.toContain('issue_opened');
+  });
 });

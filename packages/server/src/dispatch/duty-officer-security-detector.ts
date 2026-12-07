@@ -429,16 +429,14 @@ export async function runSecurityDetector(
     const detectorIssues = await listIssuesPaged(deps, repo, token, detectorQuery);
     detector = findAlarm(detectorIssues);
     // A list that shrinks between page reads can move the alarm back onto a page
-    // already read, with no repeated number to show it. So a multipage lookup that
-    // found no alarm is read once more before a new alarm may be opened: an alarm
-    // found on the repeat is used, and two differing lists are an observation error.
+    // already read, with no repeated number to show it, and two reads can miss it
+    // the same way. So a multipage lookup that found no alarm is read once more: an
+    // alarm found on the repeat is used, and otherwise no new alarm is opened from
+    // a multipage list at all -- it is an observation error.
     if (!detector && detectorIssues.length >= ISSUE_PAGE_SIZE) {
       const repeat = await listIssuesPaged(deps, repo, token, detectorQuery);
       detector = findAlarm(repeat);
-      const numbers = (rows: Issue[]): string => rows.map(issue => issue.number).join(',');
-      if (!detector && numbers(repeat) !== numbers(detectorIssues)) {
-        throw new Error('duty_officer_issue_list_shifted');
-      }
+      if (!detector) throw new Error('duty_officer_issue_list_shifted');
     }
     const reportIssues = await listIssuesPaged(deps, repo, token, 'labels=security-scan&state=all');
     reports = reportIssues
