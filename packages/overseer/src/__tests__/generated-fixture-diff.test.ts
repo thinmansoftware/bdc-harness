@@ -686,6 +686,91 @@ describe('generated fixture diff filter', () => {
     expect(block(hidden.diff, PRODUCT)).toBe(block(value.diff, PRODUCT));
     expect(hidden.diff).toContain(PRODUCT_TOKEN);
   });
+
+  test('GF-02 round 2 refuses a receipt marker nested in another Markdown fence', async () => {
+    const value = scene('small\n');
+    const payload = value.reviewBody
+      .split('```generated-fixture-receipt-v1\n')[1]
+      ?.split('\n```')[0];
+    if (!payload) throw new Error('missing payload');
+    const nested = `Note.\n\`\`\`\`\n\`\`\`generated-fixture-receipt-v1\n${payload}\n\`\`\`\n\`\`\`\`\n`;
+    expect(generatedFixtureReceiptDigest(nested)).toBeNull();
+    const result = await run(value, { reviewBody: nested, pins: [pinFor(value.reviewBody)] });
+    expect(result.admitted).toEqual([]);
+    expect(result.diff).toBe(value.diff);
+    const tilde = `~~~\n\`\`\`generated-fixture-receipt-v1\n${payload}\n\`\`\`\n~~~\n`;
+    expect(generatedFixtureReceiptDigest(tilde)).toBeNull();
+    const tildeResult = await run(value, { reviewBody: tilde, pins: [pinFor(value.reviewBody)] });
+    expect(tildeResult.diff).toBe(value.diff);
+  });
+
+  test('GF-03 round 2 refuses out-of-order metadata and a duplicate file marker', async () => {
+    const value = scene('small\n');
+    const golden = block(value.diff, GOLDEN);
+    const lines = golden.split('\n');
+    const indexAt = lines.findIndex(line => line.startsWith('index '));
+    const index = lines[indexAt] ?? '';
+    lines.splice(indexAt, 1);
+    const minusAt = lines.findIndex(line => line.startsWith('--- '));
+    lines.splice(minusAt + 1, 0, index);
+    const disordered = value.diff.replace(golden, lines.join('\n'));
+    const moved = await run(value, { diff: disordered });
+    expect(moved.admitted).toEqual([]);
+    expect(moved.diff).toBe(disordered);
+    expect(moved.diff).toContain('\n+small\n');
+    const duplicated = value.diff.replace(
+      golden,
+      golden.replace('--- /dev/null\n', '--- /dev/null\n--- /dev/null\n')
+    );
+    const dup = await run(value, { diff: duplicated });
+    expect(dup.admitted).toEqual([]);
+    expect(dup.diff).toContain('\n+small\n');
+  });
+
+  test('GF-03 round 2 an unrelated unchanged symlink does not block a proved fixture', async () => {
+    const value = scene('small\n');
+    const files = new Map(value.files);
+    files.set(`${HEAD}:docs/unchanged-link`, 'symlink');
+    files.set(`${MERGE}:docs/unchanged-link`, 'symlink');
+    const result = await run(value, { files });
+    expect(result.admitted).toEqual([
+      { path: GOLDEN, bytes: value.fixture.length, sha256: sha256(value.fixture) },
+    ]);
+    expect(result.diff).not.toContain('\n+small\n');
+    expect(block(result.diff, SCRIPT)).toBe(block(value.diff, SCRIPT));
+  });
+
+  test('GF-04 round 2 keeps mixed-case authored extensions and non-fixture data inline', async () => {
+    const value = scene('small\n');
+    const cases = [
+      { path: 'src/lib/importParser.TS', text: 'KEEP_MIXED_CASE_TS\n' },
+      { path: 'src/lib/parser.Js', text: 'KEEP_MIXED_CASE_JS\n' },
+      { path: 'docs/generated.json', text: 'KEEP_OUTSIDE_JSON\n' },
+      { path: 'src/test/fixtures/ceParserGolden.JSON', text: 'KEEP_UPPER_JSON\n' },
+    ];
+    const files = new Map(value.files);
+    let diff = value.diff;
+    for (const item of cases) {
+      const bytes = Buffer.from(item.text);
+      files.set(`${HEAD}:${item.path}`, bytes);
+      diff += addedDiff(item.path, item.text);
+    }
+    const command = 'node scripts/ce/gen-parser-goldens.ts --case';
+    for (const item of cases) {
+      const bytes = Buffer.from(item.text);
+      const reviewBody = fenced(receipt([fileProof(item.path, command, bytes)]));
+      const result = await run(value, {
+        diff,
+        files,
+        body: section([{ path: item.path, command }]),
+        reviewBody,
+        pins: [pinFor(reviewBody, REVIEW_ID, [item.path])],
+      });
+      expect(result.admitted).toEqual([]);
+      expect(block(result.diff, item.path)).toBe(block(diff, item.path));
+      expect(result.diff).toContain(item.text.trim());
+    }
+  });
 });
 
 test('adapter keeps the full diff unless the caller supplies the one matching pin', async () => {
