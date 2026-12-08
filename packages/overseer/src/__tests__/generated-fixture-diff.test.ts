@@ -173,7 +173,7 @@ function proofRead(files: ReadonlyMap<string, Node>): ProofRead {
           return {
             path: key.slice(commit.length + 1),
             mode: node.mode,
-            type: 'blob',
+            type: node.mode === '040000' ? 'tree' : 'blob',
             sha: node.sha,
           };
         });
@@ -770,6 +770,85 @@ describe('generated fixture diff filter', () => {
       expect(block(result.diff, item.path)).toBe(block(diff, item.path));
       expect(result.diff).toContain(item.text.trim());
     }
+  });
+
+  test('GF-07 a listed parent that is not one real tree refuses the fixture', async () => {
+    const value = scene('small\n');
+    const treeNode = { bytes: Buffer.from('tree\n'), mode: '040000' };
+    const cases: { name: string; entries: [string, Node][] }[] = [
+      { name: 'symlink src', entries: [[`${HEAD}:src`, 'symlink']] },
+      {
+        name: 'blob fixtures dir',
+        entries: [[`${HEAD}:src/test/fixtures`, Buffer.from('not a tree\n')]],
+      },
+      {
+        name: 'submodule-mode src/test',
+        entries: [[`${HEAD}:src/test`, { bytes: Buffer.from('gitlink\n'), mode: '160000' }]],
+      },
+    ];
+    for (const item of cases) {
+      const files = new Map(value.files);
+      for (const [key, node] of item.entries) files.set(key, node);
+      const result = await run(value, { files });
+      expect({ name: item.name, admitted: result.admitted }).toEqual({
+        name: item.name,
+        admitted: [],
+      });
+      expect(result.diff).toBe(value.diff);
+    }
+    const duplicateRead = proofRead(value.files);
+    const duplicated: ProofRead = async (route, params) => {
+      const listed = await duplicateRead(route, params);
+      if (route !== 'GET /repos/{owner}/{repo}/git/trees/{tree_sha}') return listed;
+      const tree = (listed as { tree: { path: string }[] }).tree;
+      if (!tree.some(entry => entry.path === GOLDEN)) return listed;
+      const parent = { path: 'src/test', mode: '040000', type: 'tree', sha: 'f'.repeat(40) };
+      return { truncated: false, tree: [...tree, parent, { ...parent }] };
+    };
+    const dup = await applyGeneratedFixtureDiff({
+      diff: value.diff,
+      body: value.body,
+      owner: OWNER,
+      repo: REPO,
+      prNumber: PR,
+      headSha: HEAD,
+      baseSha: BASE,
+      reviews: [reviewFor(value.reviewBody)],
+      pins: [pinFor(value.reviewBody)],
+      read: duplicated,
+    });
+    expect(dup.admitted).toEqual([]);
+    expect(dup.diff).toBe(value.diff);
+    const proper = new Map(value.files);
+    for (const prefix of ['src', 'src/test', 'src/test/fixtures']) {
+      proper.set(`${HEAD}:${prefix}`, treeNode);
+    }
+    const green = await run(value, { files: proper });
+    expect(green.admitted).toEqual([
+      { path: GOLDEN, bytes: value.fixture.length, sha256: sha256(value.fixture) },
+    ]);
+    expect(green.diff).not.toContain('\n+small\n');
+  });
+
+  test('GF-08 a receipt inside a raw HTML comment block is ignored', async () => {
+    const value = scene('small\n');
+    const digest = generatedFixtureReceiptDigest(value.reviewBody);
+    expect(digest).not.toBeNull();
+    const hidden = `Note.\n<!--\n${value.reviewBody}-->\n`;
+    expect(generatedFixtureReceiptDigest(hidden)).toBeNull();
+    const hiddenResult = await run(value, { reviewBody: hidden, pins: [pinFor(value.reviewBody)] });
+    expect(hiddenResult.admitted).toEqual([]);
+    expect(hiddenResult.diff).toBe(value.diff);
+    const indented = `   <!-- open\n${value.reviewBody}   end -->\n`;
+    expect(generatedFixtureReceiptDigest(indented)).toBeNull();
+    const unclosed = `<!--\n${value.reviewBody}`;
+    expect(generatedFixtureReceiptDigest(unclosed)).toBeNull();
+    const second = `${value.reviewBody}<!--\n${value.reviewBody}-->\n`;
+    expect(generatedFixtureReceiptDigest(second)).toBe(digest);
+    const oneLine = `<!-- reviewer note -->\n${value.reviewBody}`;
+    expect(generatedFixtureReceiptDigest(oneLine)).toBe(digest);
+    const fencedMarker = `\`\`\`\`\n<!--\n\`\`\`\`\n${value.reviewBody}`;
+    expect(generatedFixtureReceiptDigest(fencedMarker)).toBe(digest);
   });
 });
 
