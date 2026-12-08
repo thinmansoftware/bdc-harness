@@ -27,6 +27,8 @@ const HEAD = 'a'.repeat(40);
 const BASE = 'b'.repeat(40);
 const MERGE = 'c'.repeat(40);
 const REVIEW_ID = 4242;
+const REVIEWER_ID = 5150;
+const REVIEW_STATE = 'COMMENTED' as const;
 const SCRIPT = 'scripts/ce/gen-parser-goldens.ts';
 const TEST_FILE = 'src/lib/ceParserProEquality.test.ts';
 const PRODUCT = 'src/lib/importParser.ts';
@@ -50,14 +52,15 @@ function sha256(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-function addedDiff(path: string, text: string): string {
+function addedDiff(path: string, text: string, indexNew?: string): string {
   const normalized = text.endsWith('\n') ? text : `${text}\n`;
+  const shown = indexNew ?? gitSha(Buffer.from(normalized)).slice(0, 8);
   const content = normalized.slice(0, -1).split('\n');
   const hunk = `${content.map(line => `+${line}`).join('\n')}\n`;
   const header = [
     `diff --git a/${path} b/${path}`,
     'new file mode 100644',
-    'index 00000000..11111111',
+    `index ${'0'.repeat(shown.length)}..${shown}`,
     '--- /dev/null',
     `+++ b/${path}`,
     `@@ -0,0 +1,${String(content.length)} @@`,
@@ -80,14 +83,23 @@ function fenced(receipt: unknown): string {
 }
 
 function receipt(files: readonly Record<string, unknown>[]): Record<string, unknown> {
+  const sorted = [...files].sort((left, right) =>
+    String(left.path) < String(right.path) ? -1 : String(left.path) > String(right.path) ? 1 : 0
+  );
   return {
-    schema: 'generated-fixture-receipt-v1',
-    owner: OWNER,
-    repo: REPO,
-    pr: PR,
-    head: HEAD,
     base: BASE,
-    files,
+    files: sorted.map(file => ({
+      blob: file.blob,
+      bytes: file.bytes,
+      command: file.command,
+      path: file.path,
+      sha256: file.sha256,
+    })),
+    head: HEAD,
+    owner: OWNER,
+    pr: PR,
+    repo: REPO,
+    schema: 'generated-fixture-receipt-v1',
   };
 }
 
@@ -95,7 +107,11 @@ function fileProof(path: string, command: string, bytes: Buffer): Record<string,
   return { path, command, blob: gitSha(bytes), bytes: bytes.length, sha256: sha256(bytes) };
 }
 
-function pinFor(body: string, reviewId = REVIEW_ID): GeneratedFixtureReceiptPin {
+function pinFor(
+  body: string,
+  reviewId = REVIEW_ID,
+  paths: readonly string[] = [GOLDEN]
+): GeneratedFixtureReceiptPin {
   const digest = generatedFixtureReceiptDigest(body);
   if (!digest) throw new Error('receipt did not digest');
   return {
@@ -105,6 +121,9 @@ function pinFor(body: string, reviewId = REVIEW_ID): GeneratedFixtureReceiptPin 
     headSha: HEAD,
     baseSha: BASE,
     reviewId,
+    reviewerId: REVIEWER_ID,
+    state: REVIEW_STATE,
+    paths,
     receiptSha256: digest,
   };
 }
@@ -116,18 +135,49 @@ function reviewFor(
   return {
     id: REVIEW_ID,
     body,
-    state: 'COMMENTED',
+    state: REVIEW_STATE,
     commitId: HEAD,
     userLogin: 'independent-reviewer',
+    userId: REVIEWER_ID,
     appId: null,
     ...overrides,
   };
 }
 
-function proofRead(files: ReadonlyMap<string, Buffer | 'symlink'>): ProofRead {
+type Node = Buffer | 'symlink' | { bytes: Buffer; mode: string };
+
+function nodeOf(spec: Node): { bytes: Buffer | null; mode: string; sha: string } {
+  if (spec === 'symlink') return { bytes: null, mode: '120000', sha: 'd'.repeat(40) };
+  if (spec instanceof Buffer) return { bytes: spec, mode: '100644', sha: gitSha(spec) };
+  return { bytes: spec.bytes, mode: spec.mode, sha: gitSha(spec.bytes) };
+}
+
+function proofRead(files: ReadonlyMap<string, Node>): ProofRead {
+  const treeFor = (commit: string): string =>
+    createHash('sha1').update(`tree:${commit}`).digest('hex');
   return async (route, params) => {
     if (route === 'GET /repos/{owner}/{repo}/compare/{basehead}') {
       return { merge_base_commit: { sha: MERGE } };
+    }
+    if (route === 'GET /repos/{owner}/{repo}/git/commits/{commit_sha}') {
+      const commit = String(params.commit_sha);
+      return { tree: { sha: treeFor(commit) }, parents: [{ sha: 'e'.repeat(40) }] };
+    }
+    if (route === 'GET /repos/{owner}/{repo}/git/trees/{tree_sha}') {
+      const commit = [HEAD, MERGE, BASE].find(candidate => treeFor(candidate) === params.tree_sha);
+      if (!commit) throw new Error('missing tree');
+      const tree = [...files.entries()]
+        .filter(([key]) => key.startsWith(`${commit}:`))
+        .map(([key, spec]) => {
+          const node = nodeOf(spec);
+          return {
+            path: key.slice(commit.length + 1),
+            mode: node.mode,
+            type: 'blob',
+            sha: node.sha,
+          };
+        });
+      return { truncated: false, tree };
     }
     if (route === 'GET /repos/{owner}/{repo}/contents/{path}') {
       const spec = files.get(`${String(params.ref)}:${String(params.path)}`);
@@ -136,14 +186,16 @@ function proofRead(files: ReadonlyMap<string, Buffer | 'symlink'>): ProofRead {
         missing.status = 404;
         throw missing;
       }
-      if (spec === 'symlink') return { type: 'symlink', sha: 'd'.repeat(40) };
-      return { type: 'file', sha: gitSha(spec), size: spec.length };
+      const node = nodeOf(spec);
+      if (node.mode === '120000') return { type: 'symlink', sha: node.sha };
+      return { type: 'file', sha: node.sha, size: node.bytes?.length ?? 0 };
     }
     if (route === 'GET /repos/{owner}/{repo}/git/blobs/{file_sha}') {
       const sha = String(params.file_sha);
       for (const spec of files.values()) {
-        if (spec instanceof Buffer && gitSha(spec) === sha) {
-          return { encoding: 'base64', sha, content: spec.toString('base64') };
+        const node = nodeOf(spec);
+        if (node.bytes && node.sha === sha) {
+          return { encoding: 'base64', sha, content: node.bytes.toString('base64') };
         }
       }
       throw new Error('missing blob');
@@ -179,7 +231,7 @@ interface Scene {
   diff: string;
   body: string;
   reviewBody: string;
-  files: Map<string, Buffer | 'symlink'>;
+  files: Map<string, Node>;
   fixture: Buffer;
 }
 
@@ -189,7 +241,7 @@ function scene(fixtureText: string): Scene {
   const testFile = Buffer.from(`${TEST_TOKEN}\n`);
   const product = Buffer.from(`${PRODUCT_TOKEN}\n`);
   const corpus = Buffer.from(`${CORPUS_TOKEN}\n`);
-  const files = new Map<string, Buffer | 'symlink'>([
+  const files = new Map<string, Node>([
     [`${HEAD}:${GOLDEN}`, fixture],
     [`${HEAD}:${SCRIPT}`, script],
     [`${HEAD}:${TEST_FILE}`, testFile],
@@ -219,7 +271,7 @@ async function run(
     reviewBody?: string;
     reviews?: readonly GeneratedFixtureReview[];
     pins?: readonly GeneratedFixtureReceiptPin[];
-    files?: Map<string, Buffer | 'symlink'>;
+    files?: Map<string, Node>;
     diff?: string;
   } = {}
 ) {
@@ -502,6 +554,138 @@ describe('generated fixture diff filter', () => {
     const unpinned = await run(value, { pins: GENERATED_FIXTURE_RECEIPT_PINS });
     expect(unpinned.diff).toBe(value.diff);
   });
+
+  test('GF-01 refuses a missing reviewer account, a different account, and a different submitted state', async () => {
+    const value = scene('small\n');
+    const missing = await run(value, {
+      reviews: [reviewFor(value.reviewBody, { userId: undefined })],
+    });
+    expect(missing.admitted).toEqual([]);
+    expect(missing.diff).toBe(value.diff);
+    const otherAccount = await run(value, {
+      reviews: [reviewFor(value.reviewBody, { userId: 999 })],
+    });
+    expect(otherAccount.admitted).toEqual([]);
+    expect(otherAccount.diff).toBe(value.diff);
+    const otherState = await run(value, {
+      reviews: [reviewFor(value.reviewBody, { state: 'APPROVED' })],
+    });
+    expect(otherState.admitted).toEqual([]);
+    expect(otherState.diff).toBe(value.diff);
+  });
+
+  test('GF-02 refuses a pretty-printed receipt even when its canonical digest matches', async () => {
+    const value = scene('small\n');
+    const payload = value.reviewBody
+      .split('```generated-fixture-receipt-v1\n')[1]
+      ?.split('\n```')[0];
+    if (!payload) throw new Error('missing payload');
+    const pretty = JSON.stringify(JSON.parse(payload), null, 2);
+    const prettyBody = value.reviewBody.replace(payload, pretty);
+    expect(generatedFixtureReceiptDigest(prettyBody)).toBeNull();
+    const result = await run(value, {
+      reviewBody: prettyBody,
+      pins: [pinFor(value.reviewBody)],
+    });
+    expect(result.admitted).toEqual([]);
+    expect(result.diff).toBe(value.diff);
+  });
+
+  test('GF-03 refuses an index that is not the authenticated blob and a non-canonical mode', async () => {
+    const value = scene('small\n');
+    const golden = block(value.diff, GOLDEN);
+    const wrong = value.diff.replace(
+      golden,
+      golden.replace(/^index .+$/m, 'index 00000000..deadbeef')
+    );
+    const wrongIndex = await run(value, { diff: wrong });
+    expect(wrongIndex.admitted).toEqual([]);
+    expect(wrongIndex.diff).toBe(wrong);
+    expect(wrongIndex.diff).toContain('\n+small\n');
+    const shortId = gitSha(value.fixture).slice(0, 6);
+    const short = value.diff.replace(
+      golden,
+      golden.replace(/^index .+$/m, `index ${'0'.repeat(shortId.length)}..${shortId}`)
+    );
+    const shortIndex = await run(value, { diff: short });
+    expect(shortIndex.admitted).toEqual([]);
+    expect(shortIndex.diff).toContain('\n+small\n');
+    const full = gitSha(value.fixture);
+    const exact = value.diff.replace(
+      golden,
+      golden.replace(/^index .+$/m, `index ${'0'.repeat(40)}..${full}`)
+    );
+    const exactIndex = await run(value, { diff: exact });
+    expect(exactIndex.admitted).toEqual([
+      { path: GOLDEN, bytes: value.fixture.length, sha256: sha256(value.fixture) },
+    ]);
+    const files = new Map(value.files);
+    files.set(`${HEAD}:${GOLDEN}`, { bytes: value.fixture, mode: '100755' });
+    const executable = await run(value, { files });
+    expect(executable.admitted).toEqual([]);
+    expect(executable.diff).toBe(value.diff);
+  });
+
+  test('GF-04 keeps generators, tests, authored source, and unapproved data inline when their own digests match', async () => {
+    const value = scene('small\n');
+    const script = value.files.get(`${HEAD}:${SCRIPT}`);
+    const testFile = value.files.get(`${HEAD}:${TEST_FILE}`);
+    const product = value.files.get(`${HEAD}:${PRODUCT}`);
+    const corpus = value.files.get(`${HEAD}:${CORPUS}`);
+    if (
+      !(script instanceof Buffer) ||
+      !(testFile instanceof Buffer) ||
+      !(product instanceof Buffer) ||
+      !(corpus instanceof Buffer)
+    ) {
+      throw new Error('scene buffers missing');
+    }
+    const scriptCommand = 'node scripts/ce/gen-parser-goldens.ts --script';
+    const testCommand = 'node scripts/ce/gen-parser-goldens.ts --test';
+    const authoredCommand = 'node scripts/ce/gen-parser-goldens.ts --authored';
+    const corpusCommand = 'node scripts/ce/gen-parser-corpus.mjs';
+    const reviewBody = fenced(
+      receipt([
+        fileProof(GOLDEN, COMMAND, value.fixture),
+        fileProof(SCRIPT, scriptCommand, script),
+        fileProof(TEST_FILE, testCommand, testFile),
+        fileProof(PRODUCT, authoredCommand, product),
+        fileProof(CORPUS, corpusCommand, corpus),
+      ])
+    );
+    const body = section([
+      { path: GOLDEN, command: COMMAND },
+      { path: SCRIPT, command: scriptCommand },
+      { path: TEST_FILE, command: testCommand },
+      { path: PRODUCT, command: authoredCommand },
+      { path: CORPUS, command: corpusCommand },
+    ]);
+    const result = await run(value, {
+      body,
+      reviewBody,
+      pins: [pinFor(reviewBody, REVIEW_ID, [GOLDEN])],
+    });
+    expect(result.admitted).toEqual([
+      { path: GOLDEN, bytes: value.fixture.length, sha256: sha256(value.fixture) },
+    ]);
+    expect(block(result.diff, SCRIPT)).toBe(block(value.diff, SCRIPT));
+    expect(block(result.diff, TEST_FILE)).toBe(block(value.diff, TEST_FILE));
+    expect(block(result.diff, PRODUCT)).toBe(block(value.diff, PRODUCT));
+    expect(block(result.diff, CORPUS)).toBe(block(value.diff, CORPUS));
+    expect(result.diff).toContain(SCRIPT_TOKEN);
+    expect(result.diff).toContain(TEST_TOKEN);
+    expect(result.diff).toContain(PRODUCT_TOKEN);
+    expect(result.diff).toContain(CORPUS_TOKEN);
+    const productOnly = fenced(receipt([fileProof(PRODUCT, authoredCommand, product)]));
+    const hidden = await run(value, {
+      body: section([{ path: PRODUCT, command: authoredCommand }]),
+      reviewBody: productOnly,
+      pins: [pinFor(productOnly, REVIEW_ID, [PRODUCT])],
+    });
+    expect(hidden.admitted).toEqual([]);
+    expect(block(hidden.diff, PRODUCT)).toBe(block(value.diff, PRODUCT));
+    expect(hidden.diff).toContain(PRODUCT_TOKEN);
+  });
 });
 
 test('adapter keeps the full diff unless the caller supplies the one matching pin', async () => {
@@ -543,6 +727,18 @@ test('adapter keeps the full diff unless the caller supplies the one matching pi
     },
     request: async (route: string, params: Record<string, unknown>) => {
       requestLog.push(route);
+      if (route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews/{review_id}') {
+        reviewsCalled += 1;
+        return {
+          data: {
+            id: params.review_id,
+            body: value.reviewBody,
+            state: REVIEW_STATE,
+            commit_id: HEAD,
+            user: { login: 'independent-reviewer', id: REVIEWER_ID },
+          },
+        };
+      }
       return { data: await read(route, params) };
     },
   } as unknown as RealGitHubOctokitLike;

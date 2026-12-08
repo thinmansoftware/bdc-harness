@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { PROMOTION_APP_ID } from './m09-promotion-reconcile';
-import { reconcilesText, verifiedBlobBytes, type ProofRead } from './bundle-review-proof';
+import { blob, reconcilesText, tree, type Entry, type ProofRead } from './bundle-review-proof';
 import { classifyRateLimitError } from './github-rate-limit';
 
 /**
@@ -12,18 +12,41 @@ import { classifyRateLimitError } from './github-rate-limit';
  * review's receipt binds the path, command and full digest to the immutable Git
  * blob that the diff block reconciles to.
  *
+ * The pin also names the reviewer account id (not the login), the exact
+ * submitted state, the SHA-256 of the one canonical fenced payload, and the
+ * exact generated-data paths. Authored source, tests and generators stay in
+ * the diff even when their own blob and digest match. The receipt hash is the
+ * exact fence payload, and that payload must already be the canonical JSON.
+ *
  * Authority is the pin below, not a GitHub login. The list is empty until a
  * reviewed change adds one row for a receipt that an independent reviewer has
- * already posted. The Overseer app (PROMOTION_APP_ID) and GitHub Actions cannot
- * satisfy the pin: that would be self-approval or a check run standing in for
- * a regeneration review. The command is compared as data and is never run or
- * copied into the prompt.
+ * already posted. The Overseer app (PROMOTION_APP_ID, account 316351793) and
+ * GitHub Actions cannot satisfy the pin: that would be self-approval or a
+ * check run standing in for a regeneration review. The command is compared as
+ * data and is never run or copied into the prompt.
  */
 export const GENERATED_FIXTURE_RECEIPT_PINS: readonly GeneratedFixtureReceiptPin[] = [];
 
 /** GitHub Actions. Trusted for check runs, never for a regeneration receipt. */
 const GITHUB_ACTIONS_APP_ID = 15368;
 const OVERSEER_LOGIN = 'thinman-overseer[bot]';
+/** Same account as PROMOTION_BOT_ID in m09-promotion-reconcile.ts. */
+const OVERSEER_USER_ID = 316351793;
+const REGULAR_FILE_MODE = '100644';
+const AUTHORED_EXT = new Set([
+  'ts',
+  'tsx',
+  'js',
+  'jsx',
+  'mjs',
+  'cjs',
+  'mts',
+  'cts',
+  'py',
+  'sh',
+  'ps1',
+  'gs',
+]);
 const RECEIPT_SCHEMA = 'generated-fixture-receipt-v1';
 const FENCE_OPEN = '```generated-fixture-receipt-v1';
 const SHA1_RE = /^[a-f0-9]{40}$/;
@@ -40,7 +63,14 @@ export interface GeneratedFixtureReceiptPin {
   readonly headSha: string;
   readonly baseSha: string;
   readonly reviewId: number;
+  /** Stable GitHub account id. A login is not this field. */
+  readonly reviewerId: number;
+  /** Exact submitted review state. Any other state is refused. */
+  readonly state: 'APPROVED' | 'CHANGES_REQUESTED' | 'COMMENTED';
+  /** SHA-256 of the exact single-line canonical fenced payload. */
   readonly receiptSha256: string;
+  /** Exact generated-data paths this pin may summarize. */
+  readonly paths: readonly string[];
 }
 
 export interface GeneratedFixtureReview {
@@ -49,6 +79,8 @@ export interface GeneratedFixtureReview {
   readonly state?: string | null;
   readonly commitId?: string | null;
   readonly userLogin?: string | null;
+  /** Stable GitHub account id from review.user.id. Missing identity is refused. */
+  readonly userId?: number | null;
   readonly appId?: number | null;
 }
 
@@ -225,13 +257,17 @@ function fencePayload(body: string): string | null {
   return lines.slice(opens[0] + 1, close).join('\n');
 }
 
-/** Canonical SHA-256 of one fenced receipt, or null when the body is not one. */
-export function generatedFixtureReceiptDigest(
+/**
+ * One parse of the single fenced receipt. The payload must be one line and
+ * byte-for-byte the canonical JSON. Pretty-printing, key reordering and a
+ * second fence are refused. The digest is the hash of that exact payload.
+ */
+function readFencedReceipt(
   reviewBody: string | null | undefined
-): string | null {
+): { payload: string; receipt: Receipt } | null {
   if (typeof reviewBody !== 'string') return null;
   const payload = fencePayload(reviewBody);
-  if (payload === null) return null;
+  if (payload === null || payload.includes('\n') || payload.includes('\r')) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(payload);
@@ -239,19 +275,16 @@ export function generatedFixtureReceiptDigest(
     return null;
   }
   const receipt = parseReceiptObject(parsed);
-  if (!receipt) return null;
-  return sha256Hex(canonicalize(receipt));
+  if (!receipt || canonicalize(receipt) !== payload) return null;
+  return { payload, receipt };
 }
 
-function receiptFromReview(reviewBody: string | null | undefined): Receipt | null {
-  if (typeof reviewBody !== 'string') return null;
-  const payload = fencePayload(reviewBody);
-  if (payload === null) return null;
-  try {
-    return parseReceiptObject(JSON.parse(payload));
-  } catch {
-    return null;
-  }
+/** SHA-256 of the exact fenced payload, or null when the body is not one. */
+export function generatedFixtureReceiptDigest(
+  reviewBody: string | null | undefined
+): string | null {
+  const parsed = readFencedReceipt(reviewBody);
+  return parsed ? sha256Hex(parsed.payload) : null;
 }
 
 function statusOf(error: unknown): number | undefined {
@@ -266,24 +299,39 @@ function httpError(error: unknown): boolean {
   return statusOf(error) !== undefined;
 }
 
-async function contentsAt(
-  read: ProofRead,
-  ref: string,
-  path: string
-): Promise<{ type: string; sha: string } | null> {
-  try {
-    const value = await read('GET /repos/{owner}/{repo}/contents/{path}', { path, ref });
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-    const record = value as Record<string, unknown>;
-    if (typeof record.type !== 'string' || typeof record.sha !== 'string') return null;
-    if (!SHA1_RE.test(record.sha)) return null;
-    return { type: record.type, sha: record.sha };
-  } catch (error) {
-    if (classifyRateLimitError(error)) throw error;
-    if (statusOf(error) === 404) return null;
-    if (httpError(error)) throw error;
-    throw error;
+function authoredPath(path: string): boolean {
+  const base = path.slice(path.lastIndexOf('/') + 1);
+  if (base.includes('.test.') || base.includes('.spec.')) return true;
+  if (path.startsWith('scripts/') || path.includes('/scripts/')) return true;
+  const dot = base.lastIndexOf('.');
+  if (dot < 0) return false;
+  return AUTHORED_EXT.has(base.slice(dot + 1));
+}
+
+function approvedDataPaths(paths: readonly string[]): boolean {
+  if (paths.length < 1 || paths.length > 100) return false;
+  const seen = new Set<string>();
+  for (const path of paths) {
+    if (!canonicalPath(path) || authoredPath(path) || seen.has(path)) return false;
+    seen.add(path);
   }
+  return true;
+}
+
+function indexIds(block: string): { oldId: string; newId: string } | null {
+  const lines = block.split('\n').filter(line => line.startsWith('index '));
+  if (lines.length !== 1) return null;
+  const match = /^index ([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})(?: 100644)?$/.exec(lines[0]);
+  if (!match) return null;
+  return { oldId: match[1], newId: match[2] };
+}
+
+function identifies(token: string, sha: string): boolean {
+  return sha.startsWith(token);
+}
+
+function absentBlob(token: string): boolean {
+  return /^0+$/.test(token);
 }
 
 function blockPaths(block: string): { a: string; b: string } | null {
@@ -337,6 +385,12 @@ function pinMatches(pin: GeneratedFixtureReceiptPin, input: GeneratedFixtureDiff
     pin.baseSha === input.baseSha &&
     Number.isInteger(pin.reviewId) &&
     pin.reviewId > 0 &&
+    Number.isInteger(pin.reviewerId) &&
+    pin.reviewerId > 0 &&
+    pin.reviewerId !== OVERSEER_USER_ID &&
+    SUBMITTED.has(pin.state) &&
+    Array.isArray(pin.paths) &&
+    approvedDataPaths(pin.paths) &&
     SHA1_RE.test(pin.headSha) &&
     SHA1_RE.test(pin.baseSha) &&
     SHA256_RE.test(pin.receiptSha256)
@@ -344,6 +398,7 @@ function pinMatches(pin: GeneratedFixtureReceiptPin, input: GeneratedFixtureDiff
 }
 
 function selfApproval(review: GeneratedFixtureReview): boolean {
+  if (review.userId === OVERSEER_USER_ID) return true;
   if ((review.userLogin ?? '').toLowerCase() === OVERSEER_LOGIN) return true;
   if (review.appId === PROMOTION_APP_ID || review.appId === GITHUB_ACTIONS_APP_ID) return true;
   return false;
@@ -354,30 +409,33 @@ async function proveFile(
   block: string,
   path: string,
   file: ReceiptFile,
-  mergeBase: string,
-  headSha: string
+  before: Entry | undefined,
+  after: Entry | undefined
 ): Promise<{ bytes: number; sha256: string } | null> {
-  const paths = blockPaths(block);
-  if (paths?.a !== path || paths?.b !== path) return null;
+  if (!block.startsWith(`diff --git a/${path} b/${path}\n`)) return null;
   if (hasRenameOrCopy(block)) return null;
-  const before = await contentsAt(read, mergeBase, path);
-  const after = await contentsAt(read, headSha, path);
-  if (after?.type !== 'file' || after?.sha !== file.blob) return null;
-  if (before?.type !== undefined && before.type !== 'file') return null;
-  const added = before === null;
+  if (authoredPath(path) || !after) return null;
+  if (after.mode !== REGULAR_FILE_MODE || after.sha !== file.blob) return null;
+  const index = indexIds(block);
+  if (!index || !identifies(index.newId, after.sha)) return null;
+  let priorSha: string | null = null;
+  if (before === undefined) {
+    if (!absentBlob(index.oldId)) return null;
+  } else if (
+    before.mode !== REGULAR_FILE_MODE ||
+    !identifies(index.oldId, before.sha) ||
+    absentBlob(index.oldId)
+  ) {
+    return null;
+  } else {
+    priorSha = before.sha;
+  }
+  const added = priorSha === null;
   if (refusesMode(block, added)) return null;
   if (added && !block.includes('\n--- /dev/null\n')) return null;
   if (!added && !block.includes(`\n--- a/${path}\n`)) return null;
-  const beforeBytes: Buffer = before
-    ? verifiedBlobBytes(
-        await read('GET /repos/{owner}/{repo}/git/blobs/{file_sha}', { file_sha: before.sha }),
-        before.sha
-      )
-    : Buffer.alloc(0);
-  const afterBytes = verifiedBlobBytes(
-    await read('GET /repos/{owner}/{repo}/git/blobs/{file_sha}', { file_sha: after.sha }),
-    after.sha
-  );
+  const beforeBytes: Buffer = priorSha === null ? Buffer.alloc(0) : await blob(read, priorSha);
+  const afterBytes = await blob(read, after.sha);
   const digest = createHash('sha256').update(afterBytes).digest('hex');
   if (afterBytes.length !== file.bytes || digest !== file.sha256) return null;
   // Reuse the bundle proof's hunk applicator. A binary or incomplete hunk fails closed.
@@ -404,11 +462,12 @@ export async function applyGeneratedFixtureDiff(
     const reviews = input.reviews.filter(review => review.id === pin.reviewId);
     if (reviews.length !== 1) return unchanged;
     const review = reviews[0];
-    if (!review.state || !SUBMITTED.has(review.state)) return unchanged;
+    if (review.state !== pin.state || !SUBMITTED.has(review.state)) return unchanged;
+    if (!Number.isInteger(review.userId) || review.userId !== pin.reviewerId) return unchanged;
     if (review.commitId !== input.headSha || selfApproval(review)) return unchanged;
-    const receipt = receiptFromReview(review.body);
-    if (!receipt) return unchanged;
-    if (generatedFixtureReceiptDigest(review.body) !== pin.receiptSha256) return unchanged;
+    const fenced = readFencedReceipt(review.body);
+    if (!fenced || sha256Hex(fenced.payload) !== pin.receiptSha256) return unchanged;
+    const receipt = fenced.receipt;
     if (
       receipt.owner !== input.owner ||
       receipt.repo !== input.repo ||
@@ -418,8 +477,10 @@ export async function applyGeneratedFixtureDiff(
     ) {
       return unchanged;
     }
+    const approved = new Set(pin.paths);
     const wanted = new Map<string, ReceiptFile>();
     for (const file of receipt.files) {
+      if (!approved.has(file.path) || authoredPath(file.path)) continue;
       if (declarations.get(file.path) === file.command) wanted.set(file.path, file);
     }
     if (wanted.size === 0 || !input.diff.startsWith('diff --git ')) return unchanged;
@@ -432,6 +493,10 @@ export async function applyGeneratedFixtureDiff(
         : undefined;
     const mergeBase = mergeRecord?.sha;
     if (typeof mergeBase !== 'string' || !SHA1_RE.test(mergeBase)) return unchanged;
+    const [beforeTree, headTree] = await Promise.all([
+      tree(input.read, mergeBase),
+      tree(input.read, input.headSha),
+    ]);
     const blocks = input.diff.split(/(?=^diff --git )/m);
     const admitted: AdmittedGeneratedFixture[] = [];
     const next: string[] = [];
@@ -450,7 +515,14 @@ export async function applyGeneratedFixtureDiff(
       }
       let proved: { bytes: number; sha256: string } | null = null;
       try {
-        proved = await proveFile(input.read, block, identity.b, file, mergeBase, input.headSha);
+        proved = await proveFile(
+          input.read,
+          block,
+          identity.b,
+          file,
+          beforeTree.entries.get(identity.b),
+          headTree.entries.get(identity.b)
+        );
       } catch (error) {
         if (classifyRateLimitError(error)) throw error;
         if (httpError(error) && statusOf(error) !== 404) throw error;
