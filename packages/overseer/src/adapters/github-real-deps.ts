@@ -71,6 +71,12 @@ import {
   decodeBundleRecordDiff,
 } from '../bundle-record-diff';
 import type { IndependentReviewFinding } from '../independent-review-evidence';
+import {
+  applyGeneratedFixtureDiff,
+  GENERATED_FIXTURE_RECEIPT_PINS,
+  type GeneratedFixtureReceiptPin,
+  type GeneratedFixtureReview,
+} from '../generated-fixture-diff';
 
 const log = createLogger('overseer/github-real-deps');
 
@@ -287,11 +293,14 @@ export interface RealGitHubOctokitLike {
       page?: number;
     }): Promise<{
       data: {
+        id?: number;
+        body?: string | null;
         user: { login?: string | null } | null;
         state: string;
         commit_id: string;
         /** ISO time the review was submitted (WO-HARNESS-MERGE-GATES-01 Amendment 1). */
         submitted_at?: string | null;
+        performed_via_github_app?: { id?: number | null } | null;
       }[];
     }>;
   };
@@ -786,10 +795,52 @@ async function withEvidenceLabel<T>(work: Promise<T>, label: string): Promise<T>
  *   deferral would still be forever (#777 review). Injectable so tests can
  *   substitute an in-memory store rather than stand up a database.
  */
+const FIXTURE_REVIEW_PAGE_SIZE = 100;
+const FIXTURE_REVIEW_MAX_PAGES = 10;
+
+async function listGeneratedFixtureReviews(
+  octokit: RealGitHubOctokitLike,
+  input: { owner: string; repo: string; prNumber: number }
+): Promise<{ complete: boolean; reviews: GeneratedFixtureReview[] }> {
+  if (!octokit.pulls.listReviews) return { complete: false, reviews: [] };
+  const reviews: GeneratedFixtureReview[] = [];
+  for (let page = 1; page <= FIXTURE_REVIEW_MAX_PAGES; page += 1) {
+    let data: Awaited<
+      ReturnType<NonNullable<RealGitHubOctokitLike['pulls']['listReviews']>>
+    >['data'];
+    try {
+      const batch = await octokit.pulls.listReviews({
+        owner: input.owner,
+        repo: input.repo,
+        pull_number: input.prNumber,
+        per_page: FIXTURE_REVIEW_PAGE_SIZE,
+        page,
+      });
+      data = batch.data ?? [];
+    } catch (error) {
+      if (classifyRateLimitError(error)) throw error;
+      return { complete: false, reviews: [] };
+    }
+    for (const review of data) {
+      reviews.push({
+        id: review.id,
+        body: review.body,
+        state: review.state,
+        commitId: review.commit_id,
+        userLogin: review.user?.login ?? null,
+        appId: review.performed_via_github_app?.id ?? null,
+      });
+    }
+    if (data.length < FIXTURE_REVIEW_PAGE_SIZE) return { complete: true, reviews };
+  }
+  return { complete: false, reviews: [] };
+}
+
 export function createRealFetchExactHeadPullRequestEvidence(
   octokit: RealGitHubOctokitLike,
   patOctokit?: RealGitHubOctokitLike,
-  attemptStore: AttemptCounterStore = createDurableAttemptCounterStore()
+  attemptStore: AttemptCounterStore = createDurableAttemptCounterStore(),
+  pins: readonly GeneratedFixtureReceiptPin[] = GENERATED_FIXTURE_RECEIPT_PINS
 ): (input: {
   owner: string;
   repo: string;
@@ -965,6 +1016,36 @@ export function createRealFetchExactHeadPullRequestEvidence(
       } catch (error) {
         if (classifyRateLimitError(error)) throw error;
         throw new Error('pr_review_diff_evidence_unavailable');
+      }
+    }
+    // Generated fixtures are summarized only for a reviewed exact-head pin.
+    // No pin is an unchanged diff: the read is skipped and nothing is suppressed.
+    const fixturePins = pins.filter(
+      pin =>
+        pin.owner === input.owner &&
+        pin.repo === input.repo &&
+        pin.prNumber === input.prNumber &&
+        pin.headSha === input.headSha &&
+        pin.baseSha === baseSha
+    );
+    if (fixturePins.length === 1 && octokit.request && octokit.pulls.listReviews) {
+      const listed = await listGeneratedFixtureReviews(octokit, input);
+      if (listed.complete) {
+        const request = octokit.request.bind(octokit);
+        const filtered = await applyGeneratedFixtureDiff({
+          diff,
+          body: pr.data.body,
+          owner: input.owner,
+          repo: input.repo,
+          prNumber: input.prNumber,
+          headSha: input.headSha,
+          baseSha,
+          reviews: listed.reviews,
+          pins: fixturePins,
+          read: async (route, parameters) =>
+            (await request(route, { owner: input.owner, repo: input.repo, ...parameters })).data,
+        });
+        diff = filtered.diff;
       }
     }
     // Required status-check contexts on the base branch are the authoritative

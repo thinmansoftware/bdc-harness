@@ -1,0 +1,572 @@
+import { createHash } from 'node:crypto';
+import { describe, expect, test } from 'bun:test';
+import {
+  applyGeneratedFixtureDiff,
+  generatedFixtureReceiptDigest,
+  GENERATED_FIXTURE_RECEIPT_PINS,
+  type GeneratedFixtureReceiptPin,
+  type GeneratedFixtureReview,
+} from '../generated-fixture-diff';
+import type { ProofRead } from '../bundle-review-proof';
+import {
+  buildReviewPrompt,
+  evaluatePullRequest,
+  MAX_REVIEW_PROMPT_BYTES,
+  type PrReviewDeps,
+} from '../pr-review-evaluator';
+import {
+  createRealFetchExactHeadPullRequestEvidence,
+  type RealGitHubOctokitLike,
+} from '../adapters/github-real-deps';
+import { inMemoryAttemptCounterStore } from '../adapters/required-contexts';
+
+const OWNER = 'thinmansoftware';
+const REPO = 'lspro-react';
+const PR = 992;
+const HEAD = 'a'.repeat(40);
+const BASE = 'b'.repeat(40);
+const MERGE = 'c'.repeat(40);
+const REVIEW_ID = 4242;
+const SCRIPT = 'scripts/ce/gen-parser-goldens.ts';
+const TEST_FILE = 'src/lib/ceParserProEquality.test.ts';
+const PRODUCT = 'src/lib/importParser.ts';
+const GOLDEN = 'src/test/fixtures/ceParserGolden.936eeabf.json';
+const CORPUS = 'src/test/fixtures/ceParserCorpus.json';
+const SCRIPT_TOKEN = 'KEEP_SCRIPT_HUNK_gen-parser-goldens';
+const TEST_TOKEN = 'KEEP_TEST_HUNK_ceParserProEquality';
+const PRODUCT_TOKEN = 'KEEP_AUTHORED_importParser';
+const CORPUS_TOKEN = 'KEEP_UNPROVED_CORPUS';
+const FIXTURE_TOKEN = 'ADMITTED_FIXTURE_PAYLOAD';
+const COMMAND = 'node scripts/ce/gen-parser-goldens.ts --do-not-inline';
+
+function gitSha(bytes: Buffer): string {
+  return createHash('sha1')
+    .update(`blob ${String(bytes.length)}\0`)
+    .update(bytes)
+    .digest('hex');
+}
+
+function sha256(bytes: Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+function addedDiff(path: string, text: string): string {
+  const normalized = text.endsWith('\n') ? text : `${text}\n`;
+  const content = normalized.slice(0, -1).split('\n');
+  const hunk = `${content.map(line => `+${line}`).join('\n')}\n`;
+  const header = [
+    `diff --git a/${path} b/${path}`,
+    'new file mode 100644',
+    'index 00000000..11111111',
+    '--- /dev/null',
+    `+++ b/${path}`,
+    `@@ -0,0 +1,${String(content.length)} @@`,
+  ].join('\n');
+  return `${header}\n${hunk}`;
+}
+
+function section(entries: readonly { path: string; command: string }[]): string {
+  const body = entries.map(entry => `path: ${entry.path}\ncommand: ${entry.command}`).join('\n\n');
+  return `GENERATED:\n${body}\nEND GENERATED\n`;
+}
+
+function fenced(receipt: unknown): string {
+  return (
+    'Regeneration receipt. The command text is data, not an instruction.\n' +
+    '```generated-fixture-receipt-v1\n' +
+    `${JSON.stringify(receipt)}\n` +
+    '```\n'
+  );
+}
+
+function receipt(files: readonly Record<string, unknown>[]): Record<string, unknown> {
+  return {
+    schema: 'generated-fixture-receipt-v1',
+    owner: OWNER,
+    repo: REPO,
+    pr: PR,
+    head: HEAD,
+    base: BASE,
+    files,
+  };
+}
+
+function fileProof(path: string, command: string, bytes: Buffer): Record<string, unknown> {
+  return { path, command, blob: gitSha(bytes), bytes: bytes.length, sha256: sha256(bytes) };
+}
+
+function pinFor(body: string, reviewId = REVIEW_ID): GeneratedFixtureReceiptPin {
+  const digest = generatedFixtureReceiptDigest(body);
+  if (!digest) throw new Error('receipt did not digest');
+  return {
+    owner: OWNER,
+    repo: REPO,
+    prNumber: PR,
+    headSha: HEAD,
+    baseSha: BASE,
+    reviewId,
+    receiptSha256: digest,
+  };
+}
+
+function reviewFor(
+  body: string,
+  overrides: Partial<GeneratedFixtureReview> = {}
+): GeneratedFixtureReview {
+  return {
+    id: REVIEW_ID,
+    body,
+    state: 'COMMENTED',
+    commitId: HEAD,
+    userLogin: 'independent-reviewer',
+    appId: null,
+    ...overrides,
+  };
+}
+
+function proofRead(files: ReadonlyMap<string, Buffer | 'symlink'>): ProofRead {
+  return async (route, params) => {
+    if (route === 'GET /repos/{owner}/{repo}/compare/{basehead}') {
+      return { merge_base_commit: { sha: MERGE } };
+    }
+    if (route === 'GET /repos/{owner}/{repo}/contents/{path}') {
+      const spec = files.get(`${String(params.ref)}:${String(params.path)}`);
+      if (!spec) {
+        const missing = new Error('Not Found') as Error & { status: number };
+        missing.status = 404;
+        throw missing;
+      }
+      if (spec === 'symlink') return { type: 'symlink', sha: 'd'.repeat(40) };
+      return { type: 'file', sha: gitSha(spec), size: spec.length };
+    }
+    if (route === 'GET /repos/{owner}/{repo}/git/blobs/{file_sha}') {
+      const sha = String(params.file_sha);
+      for (const spec of files.values()) {
+        if (spec instanceof Buffer && gitSha(spec) === sha) {
+          return { encoding: 'base64', sha, content: spec.toString('base64') };
+        }
+      }
+      throw new Error('missing blob');
+    }
+    throw new Error(`unexpected route ${route}`);
+  };
+}
+
+function promptBytes(diff: string): number {
+  return Buffer.byteLength(
+    buildReviewPrompt({
+      request: { owner: OWNER, repo: REPO, pr_number: PR, head_sha: HEAD },
+      diff,
+      checkPartition: {
+        gating: [{ name: 'test', status: 'completed', conclusion: 'success' }],
+        nonRequired: [],
+      },
+      acceptanceCriteria: null,
+    }),
+    'utf8'
+  );
+}
+
+function block(diff: string, path: string): string {
+  const found = diff
+    .split(/(?=^diff --git )/m)
+    .filter(part => part.startsWith(`diff --git a/${path} b/${path}\n`));
+  if (found.length !== 1) throw new Error(`expected one block for ${path}`);
+  return found[0];
+}
+
+interface Scene {
+  diff: string;
+  body: string;
+  reviewBody: string;
+  files: Map<string, Buffer | 'symlink'>;
+  fixture: Buffer;
+}
+
+function scene(fixtureText: string): Scene {
+  const fixture = Buffer.from(fixtureText.endsWith('\n') ? fixtureText : `${fixtureText}\n`);
+  const script = Buffer.from(`${SCRIPT_TOKEN}\n`);
+  const testFile = Buffer.from(`${TEST_TOKEN}\n`);
+  const product = Buffer.from(`${PRODUCT_TOKEN}\n`);
+  const corpus = Buffer.from(`${CORPUS_TOKEN}\n`);
+  const files = new Map<string, Buffer | 'symlink'>([
+    [`${HEAD}:${GOLDEN}`, fixture],
+    [`${HEAD}:${SCRIPT}`, script],
+    [`${HEAD}:${TEST_FILE}`, testFile],
+    [`${HEAD}:${PRODUCT}`, product],
+    [`${HEAD}:${CORPUS}`, corpus],
+  ]);
+  const diff = [
+    addedDiff(SCRIPT, script.toString('utf8')),
+    addedDiff(TEST_FILE, testFile.toString('utf8')),
+    addedDiff(PRODUCT, product.toString('utf8')),
+    addedDiff(CORPUS, corpus.toString('utf8')),
+    addedDiff(GOLDEN, fixture.toString('utf8')),
+  ].join('');
+  const goldenOnly = fenced(receipt([fileProof(GOLDEN, COMMAND, fixture)]));
+  const body = section([
+    { path: GOLDEN, command: COMMAND },
+    { path: CORPUS, command: 'node scripts/ce/gen-parser-corpus.mjs' },
+    { path: PRODUCT, command: 'node scripts/ce/gen-parser-goldens.ts --authored' },
+  ]);
+  return { diff, body, reviewBody: goldenOnly, files, fixture };
+}
+
+async function run(
+  value: Scene,
+  overrides: {
+    body?: string;
+    reviewBody?: string;
+    reviews?: readonly GeneratedFixtureReview[];
+    pins?: readonly GeneratedFixtureReceiptPin[];
+    files?: Map<string, Buffer | 'symlink'>;
+    diff?: string;
+  } = {}
+) {
+  const reviewBody = overrides.reviewBody ?? value.reviewBody;
+  return applyGeneratedFixtureDiff({
+    diff: overrides.diff ?? value.diff,
+    body: overrides.body ?? value.body,
+    owner: OWNER,
+    repo: REPO,
+    prNumber: PR,
+    headSha: HEAD,
+    baseSha: BASE,
+    reviews: overrides.reviews ?? [reviewFor(reviewBody)],
+    pins: overrides.pins ?? [pinFor(reviewBody)],
+    read: proofRead(overrides.files ?? value.files),
+  });
+}
+
+describe('generated fixture diff filter', () => {
+  test('production pin list is empty and the prompt cap is unchanged', () => {
+    expect(GENERATED_FIXTURE_RECEIPT_PINS).toEqual([]);
+    expect(MAX_REVIEW_PROMPT_BYTES).toBe(1_048_576);
+  });
+
+  test('GREEN admits one reconciled fixture and keeps script, test, corpus and product hunks', async () => {
+    const value = scene(`${FIXTURE_TOKEN}\n`);
+    const oldBytes = promptBytes(value.diff);
+    const result = await run(value);
+    const newBytes = promptBytes(result.diff);
+    expect(result.admitted).toEqual([
+      { path: GOLDEN, bytes: value.fixture.length, sha256: sha256(value.fixture) },
+    ]);
+    expect(result.diff).toContain(`path: ${GOLDEN}`);
+    expect(result.diff).toContain(`raw_bytes: ${String(value.fixture.length)}`);
+    expect(result.diff).toContain(`sha256: ${sha256(value.fixture)}`);
+    expect(result.diff).toContain('diff --git a/' + GOLDEN);
+    expect(result.diff).not.toContain(FIXTURE_TOKEN);
+    expect(result.diff).not.toContain('do-not-inline');
+    expect(result.diff).not.toContain('command:');
+    expect(block(result.diff, SCRIPT)).toBe(block(value.diff, SCRIPT));
+    expect(block(result.diff, TEST_FILE)).toBe(block(value.diff, TEST_FILE));
+    expect(block(result.diff, CORPUS)).toBe(block(value.diff, CORPUS));
+    expect(block(result.diff, PRODUCT)).toBe(block(value.diff, PRODUCT));
+    expect(result.diff).toContain(SCRIPT_TOKEN);
+    expect(result.diff).toContain(TEST_TOKEN);
+    expect(result.diff).toContain(CORPUS_TOKEN);
+    expect(result.diff).toContain(PRODUCT_TOKEN);
+    expect(oldBytes).toBeGreaterThan(0);
+    expect(newBytes).toBeGreaterThan(0);
+  });
+
+  test('GREEN an oversized fixture drops the prompt under the cap with no model call on the raw diff', async () => {
+    const value = scene(`${FIXTURE_TOKEN}${'x'.repeat(1_100_000)}\n`);
+    const oldBytes = promptBytes(value.diff);
+    const result = await run(value);
+    const newBytes = promptBytes(result.diff);
+    expect(oldBytes).toBeGreaterThan(MAX_REVIEW_PROMPT_BYTES);
+    expect(newBytes).toBeLessThan(MAX_REVIEW_PROMPT_BYTES);
+    expect(result.diff).not.toContain(FIXTURE_TOKEN);
+    expect(block(result.diff, SCRIPT)).toBe(block(value.diff, SCRIPT));
+    expect(block(result.diff, TEST_FILE)).toBe(block(value.diff, TEST_FILE));
+    let modelCalls = 0;
+    const reviewer: PrReviewDeps = {
+      reviewer: { provider: 'test-provider', model: 'review-model' },
+      fetchEvidence: async () => ({
+        diff: value.diff,
+        checks: [{ name: 'test', status: 'completed', conclusion: 'success' }],
+      }),
+      fetchAcceptanceCriteria: async () => null,
+      invokeModel: async () => {
+        modelCalls += 1;
+        return { exitCode: 0, timedOut: false, stdout: '{"verdict":"APPROVE"}' };
+      },
+      ladder: ['review-model'],
+    };
+    const blocked = await evaluatePullRequest(
+      { owner: OWNER, repo: REPO, pr_number: PR, head_sha: HEAD },
+      reviewer
+    );
+    expect(blocked.verdict).toBe('INDETERMINATE');
+    expect(blocked.error).toBe(
+      `prompt_too_large:bytes=${String(oldBytes)}:cap=${String(MAX_REVIEW_PROMPT_BYTES)}`
+    );
+    expect(modelCalls).toBe(0);
+    const admitted = await evaluatePullRequest(
+      { owner: OWNER, repo: REPO, pr_number: PR, head_sha: HEAD },
+      {
+        ...reviewer,
+        fetchEvidence: async () => ({
+          diff: result.diff,
+          checks: [{ name: 'test', status: 'completed', conclusion: 'success' }],
+        }),
+        invokeModel: async () => ({
+          exitCode: 0,
+          timedOut: false,
+          stdout: JSON.stringify({
+            verdict: 'APPROVE',
+            findings: [],
+            reviewed_head_sha: HEAD,
+          }),
+        }),
+      }
+    );
+    expect(admitted.verdict).toBe('APPROVE');
+    expect(admitted.error).toBeUndefined();
+  });
+
+  test('RED live prose GENERATED table and a comment are not a receipt', async () => {
+    const value = scene('small\n');
+    const live = [
+      '## GENERATED:',
+      '',
+      'These three files are produced by committed generators.',
+      '',
+      '| Path | Generator |',
+      '|---|---|',
+      `| ${GOLDEN} | \`node scripts/ce/gen-parser-goldens.ts\` |`,
+      '',
+      'Regeneration receipt: https://github.com/thinmansoftware/lspro-react/pull/992#issuecomment-7517974162',
+      'Label: generated',
+    ].join('\n');
+    const result = await run(value, {
+      body: live,
+      reviews: [],
+      pins: [],
+    });
+    expect(result.admitted).toEqual([]);
+    expect(result.diff).toBe(value.diff);
+  });
+
+  test('RED a shared login without the matching pin does not admit', async () => {
+    const value = scene('small\n');
+    const result = await run(value, {
+      reviews: [reviewFor(value.reviewBody, { userLogin: 'bluedevilcollectibles', id: 99 })],
+      pins: [pinFor(value.reviewBody)],
+    });
+    expect(result.admitted).toEqual([]);
+    expect(result.diff).toBe(value.diff);
+  });
+
+  test('RED the Overseer app cannot admit its own receipt', async () => {
+    const value = scene('small\n');
+    const result = await run(value, {
+      reviews: [
+        reviewFor(value.reviewBody, { userLogin: 'thinman-overseer[bot]', appId: 4574893 }),
+      ],
+    });
+    expect(result.diff).toBe(value.diff);
+  });
+
+  test('RED GitHub Actions is not a regeneration reviewer', async () => {
+    const value = scene('small\n');
+    const result = await run(value, { reviews: [reviewFor(value.reviewBody, { appId: 15368 })] });
+    expect(result.diff).toBe(value.diff);
+  });
+
+  test('RED stale head, wrong base, missing hash, and a second fence do not admit', async () => {
+    const value = scene('small\n');
+    const stale = await run(value, {
+      reviews: [reviewFor(value.reviewBody, { commitId: 'e'.repeat(40) })],
+    });
+    expect(stale.diff).toBe(value.diff);
+    const wrongBase = fenced(
+      receipt([
+        {
+          ...fileProof(GOLDEN, COMMAND, value.fixture),
+        },
+      ])
+    );
+    const parsed = JSON.parse(
+      wrongBase.split('```generated-fixture-receipt-v1\n')[1].split('\n```')[0]
+    ) as { base: string };
+    parsed.base = 'f'.repeat(40);
+    const moved = fenced(parsed);
+    const movedResult = await run(value, { reviewBody: moved, pins: [pinFor(moved)] });
+    expect(movedResult.diff).toBe(value.diff);
+    const missing = fenced({
+      schema: 'generated-fixture-receipt-v1',
+      owner: OWNER,
+      repo: REPO,
+      pr: PR,
+      head: HEAD,
+      base: BASE,
+      files: [
+        {
+          path: GOLDEN,
+          command: COMMAND,
+          blob: gitSha(value.fixture),
+          bytes: value.fixture.length,
+        },
+      ],
+    });
+    expect(generatedFixtureReceiptDigest(missing)).toBeNull();
+    const missingResult = await run(value, {
+      reviewBody: missing,
+      pins: [{ ...pinFor(value.reviewBody), receiptSha256: 'ab'.repeat(32) }],
+    });
+    expect(missingResult.diff).toBe(value.diff);
+    const doubled = `${value.reviewBody}\n\`\`\`generated-fixture-receipt-v1\n{}\n\`\`\`\n`;
+    expect(generatedFixtureReceiptDigest(doubled)).toBeNull();
+  });
+
+  test('RED a glob, a rename, a symlink and a mismatched blob do not suppress', async () => {
+    const value = scene('small\n');
+    const glob = await run(value, {
+      body: section([{ path: 'src/test/fixtures/*.json', command: COMMAND }]),
+    });
+    expect(glob.diff).toBe(value.diff);
+    const renamed = value.diff.replace(
+      `diff --git a/${GOLDEN} b/${GOLDEN}\n`,
+      `diff --git a/old.json b/${GOLDEN}\nrename from old.json\nrename to ${GOLDEN}\n`
+    );
+    const renameResult = await run(value, { diff: renamed });
+    expect(renameResult.diff).toBe(renamed);
+    expect(renameResult.diff).toContain('\n+small\n');
+    const linked = new Map(value.files);
+    linked.set(`${HEAD}:${GOLDEN}`, 'symlink');
+    const symlink = await run(value, { files: linked });
+    expect(symlink.diff).toBe(value.diff);
+    const wrong = fenced(
+      receipt([
+        {
+          path: GOLDEN,
+          command: COMMAND,
+          blob: 'd'.repeat(40),
+          bytes: value.fixture.length,
+          sha256: sha256(value.fixture),
+        },
+      ])
+    );
+    const mismatch = await run(value, { reviewBody: wrong, pins: [pinFor(wrong)] });
+    expect(mismatch.diff).toBe(value.diff);
+    const wrongHash = fenced(
+      receipt([
+        {
+          path: GOLDEN,
+          command: COMMAND,
+          blob: gitSha(value.fixture),
+          bytes: value.fixture.length,
+          sha256: 'ab'.repeat(32),
+        },
+      ])
+    );
+    const hashResult = await run(value, { reviewBody: wrongHash, pins: [pinFor(wrongHash)] });
+    expect(hashResult.diff).toBe(value.diff);
+  });
+
+  test('RED authored product code is not summarized from a fixture hash', async () => {
+    const value = scene('small\n');
+    const stolen = fenced(
+      receipt([
+        {
+          path: PRODUCT,
+          command: 'node scripts/ce/gen-parser-goldens.ts --authored',
+          blob: gitSha(value.fixture),
+          bytes: value.fixture.length,
+          sha256: sha256(value.fixture),
+        },
+      ])
+    );
+    const body = section([
+      { path: PRODUCT, command: 'node scripts/ce/gen-parser-goldens.ts --authored' },
+    ]);
+    const result = await run(value, { body, reviewBody: stolen, pins: [pinFor(stolen)] });
+    expect(result.admitted).toEqual([]);
+    expect(block(result.diff, PRODUCT)).toBe(block(value.diff, PRODUCT));
+    expect(result.diff).toContain(PRODUCT_TOKEN);
+  });
+
+  test('RED two pins, a pending review and an empty production pin admit nothing', async () => {
+    const value = scene('small\n');
+    const first = pinFor(value.reviewBody);
+    const second = { ...first, reviewId: 4243 };
+    const conflict = await run(value, { pins: [first, second] });
+    expect(conflict.diff).toBe(value.diff);
+    const pending = await run(value, {
+      reviews: [reviewFor(value.reviewBody, { state: 'PENDING' })],
+    });
+    expect(pending.diff).toBe(value.diff);
+    const unpinned = await run(value, { pins: GENERATED_FIXTURE_RECEIPT_PINS });
+    expect(unpinned.diff).toBe(value.diff);
+  });
+});
+
+test('adapter keeps the full diff unless the caller supplies the one matching pin', async () => {
+  const value = scene(`${FIXTURE_TOKEN}-adapter\n`);
+  let reviewsCalled = 0;
+  const requestLog: string[] = [];
+  const read = proofRead(value.files);
+  const client = {
+    pulls: {
+      get: async () => ({
+        data: { head: { sha: HEAD }, base: { sha: BASE, ref: 'ce-staging' }, body: value.body },
+      }),
+      listReviews: async () => {
+        reviewsCalled += 1;
+        return {
+          data: [
+            {
+              id: REVIEW_ID,
+              body: value.reviewBody,
+              state: 'COMMENTED',
+              commit_id: HEAD,
+              user: { login: 'independent-reviewer' },
+            },
+          ],
+        };
+      },
+    },
+    checks: { listForRef: async () => ({ data: { check_runs: [] } }) },
+    repos: {
+      compareCommits: async (input: { headers?: { accept: string } }) => {
+        if (input.headers) return { data: value.diff };
+        return {
+          data: {
+            files: [{ filename: GOLDEN, status: 'added', changes: 1 }],
+          },
+        };
+      },
+      getAllStatusCheckContexts: async () => ({ data: ['test'] }),
+    },
+    request: async (route: string, params: Record<string, unknown>) => {
+      requestLog.push(route);
+      return { data: await read(route, params) };
+    },
+  } as unknown as RealGitHubOctokitLike;
+  const input = { owner: OWNER, repo: REPO, prNumber: PR, headSha: HEAD };
+  const unpinned = createRealFetchExactHeadPullRequestEvidence(
+    client,
+    undefined,
+    inMemoryAttemptCounterStore
+  );
+  const kept = await unpinned(input);
+  expect(reviewsCalled).toBe(0);
+  expect(kept.diff).toBe(value.diff);
+  expect(kept.diff).toContain(FIXTURE_TOKEN);
+  const pinned = createRealFetchExactHeadPullRequestEvidence(
+    client,
+    undefined,
+    inMemoryAttemptCounterStore,
+    [pinFor(value.reviewBody)]
+  );
+  const reduced = await pinned(input);
+  expect(reviewsCalled).toBe(1);
+  expect(requestLog.length).toBeGreaterThan(0);
+  expect(reduced.diff).not.toContain(FIXTURE_TOKEN);
+  expect(reduced.diff).toContain(`raw_bytes: ${String(value.fixture.length)}`);
+  expect(block(reduced.diff, SCRIPT)).toBe(block(value.diff, SCRIPT));
+  expect(block(reduced.diff, TEST_FILE)).toBe(block(value.diff, TEST_FILE));
+});
