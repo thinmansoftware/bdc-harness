@@ -38,6 +38,7 @@ const OVERSEER_LOGIN = 'thinman-overseer[bot]';
 /** Same account as PROMOTION_BOT_ID in m09-promotion-reconcile.ts. */
 const OVERSEER_USER_ID = 316351793;
 const REGULAR_FILE_MODE = '100644';
+const TREE_MODE = '040000';
 const AUTHORED_EXT = new Set([
   'ts',
   'tsx',
@@ -273,15 +274,36 @@ function closingFence(line: string, fence: { char: '`' | '~'; len: number }): bo
   return true;
 }
 
-/** The receipt fence counts only when it is not nested in another fence. */
+/**
+ * CommonMark HTML block type 2: a line that starts (after up to three spaces)
+ * with `<!--` opens a block that ends on the first line containing `-->`,
+ * which may be the opening line itself. Returns whether the block is still
+ * open after this line.
+ */
+function opensHtmlComment(line: string): boolean {
+  let indent = 0;
+  while (indent < line.length && indent < 3 && line[indent] === ' ') indent += 1;
+  if (!line.startsWith('<!--', indent)) return false;
+  return !line.includes('-->', indent);
+}
+
+/**
+ * The receipt fence counts only when it is not nested in another fence and
+ * not inside a raw HTML comment block.
+ */
 function fencePayload(body: string): string | null {
   const lines = linesOf(body);
   let fence: { char: '`' | '~'; len: number } | null = null;
+  let comment = false;
   let receiptAt = -1;
   let receiptClose = -1;
   let receipts = 0;
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] ?? '';
+    if (comment) {
+      if (line.includes('-->')) comment = false;
+      continue;
+    }
     if (fence) {
       if (receiptAt >= 0 && receiptClose < 0 && line === '```') {
         receiptClose = index;
@@ -300,6 +322,7 @@ function fencePayload(body: string): string | null {
     }
     const opened = openingFence(line);
     if (opened) fence = opened;
+    else if (opensHtmlComment(line)) comment = true;
   }
   if (receipts !== 1 || receiptClose <= receiptAt + 1) return null;
   return lines.slice(receiptAt + 1, receiptClose).join('\n');
@@ -464,6 +487,16 @@ function classifyCandidate(
   items: readonly { path: string; mode: string; type: string; sha: string }[],
   path: string
 ): Candidate {
+  // Parity with walkCandidate: a listed parent must be exactly one real tree.
+  // An absent parent entry stays compatible with blob-only listings.
+  const parts = path.split('/');
+  for (let depth = 1; depth < parts.length; depth += 1) {
+    const prefix = parts.slice(0, depth).join('/');
+    const parents = items.filter(item => item.path === prefix);
+    if (parents.length > 1) return 'rejected';
+    const parent = parents[0];
+    if (parent && (parent.type !== 'tree' || parent.mode !== TREE_MODE)) return 'rejected';
+  }
   const matches = items.filter(item => item.path === path);
   if (matches.length > 1) return 'rejected';
   const item = matches[0];
