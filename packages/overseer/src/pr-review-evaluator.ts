@@ -355,33 +355,56 @@ export function incrementalRuleViolations(
 ): string[] {
   if (prior.history_rewritten) return [];
   const reasoned = new Set(parsed.newly_relevant);
+  const earlier = priorFindingScopes(prior.summary);
   return parsed.findings
     .filter(
       (finding, index) =>
         (finding.severity === 'blocker' || finding.severity === 'major') &&
         !reasoned.has(index) &&
-        // A finding the earlier review already raised is a re-raise, not a new finding.
-        !prior.summary.includes(finding.scope) &&
+        // A finding with the exact scope of an earlier finding is a re-raise, not a new finding.
+        !earlier.has(finding.scope) &&
         !touchesChangedLines(finding.scope, prior)
     )
     .map(finding => finding.scope);
 }
 
 /**
- * True when a finding scope names a changed file and, if it carries a line number after the
- * path (`path:12` or `path:12-20`), that line falls in a changed range of that file.
+ * Exact scopes of the findings in an earlier review body, which the wiring writes one per line as
+ * `[severity] scope: summary`. Other text in the body never matches.
+ */
+function priorFindingScopes(summary: string): Set<string> {
+  const scopes = new Set<string>();
+  for (const line of summary.split('\n')) {
+    const match = /^\[(?:blocker|major|minor|note)\] (.+?): /.exec(line.trim());
+    if (match) scopes.add(match[1]);
+  }
+  return scopes;
+}
+
+const PATH_CHAR = /[A-Za-z0-9_.\-/]/;
+
+/**
+ * True when a finding scope names a changed file on a path boundary and, if a line or line range
+ * follows the path (`path:12`, `path:12-20`, `path (line 12)`, `path (lines 12-20)`, `path#L12`,
+ * `path#L12-L20`), that range overlaps a changed range of the file. A scope with no line counts
+ * as the whole file.
  */
 function touchesChangedLines(scope: string, prior: PriorReviewContext): boolean {
   return prior.changed_files.some(file => {
     if (file.length === 0) return false;
-    const at = scope.indexOf(file);
-    if (at === -1) return false;
-    const ranges = prior.changed_lines?.[file];
-    if (!ranges) return true;
-    const line = /^:(\d+)/.exec(scope.slice(at + file.length));
-    if (!line) return true;
-    const n = Number(line[1]);
-    return ranges.some(([start, end]) => n >= start && n <= end);
+    for (let at = scope.indexOf(file); at !== -1; at = scope.indexOf(file, at + 1)) {
+      const before = at === 0 ? '' : scope[at - 1];
+      const after = scope.slice(at + file.length);
+      if ((before && PATH_CHAR.test(before)) || (after[0] && PATH_CHAR.test(after[0]))) continue;
+      const ranges = prior.changed_lines?.[file];
+      if (!ranges) return true;
+      const line = /^(?::|\s*\(lines?\s+|#L)(\d+)(?:\s*-\s*L?(\d+))?/.exec(after);
+      if (!line) return true;
+      const first = Number(line[1]);
+      const last = line[2] === undefined ? first : Math.max(first, Number(line[2]));
+      if (ranges.some(([start, end]) => first <= end && last >= start)) return true;
+    }
+    return false;
   });
 }
 

@@ -2782,18 +2782,44 @@ export async function fetchPriorReviewerReview(
 }
 
 /**
- * New-side line ranges of a unified-diff patch, one per hunk, inclusive. A hunk that only deletes
- * counts its anchor line, so a finding next to a deletion still matches. Null when no hunk header
- * parses, so the caller treats the whole file as changed.
+ * New-side line ranges of the added lines in a unified-diff patch, inclusive and merged. Context
+ * lines are not changes. A deletion counts the line that now follows it, so a finding next to a
+ * deletion still matches. Null when no hunk header parses, so the caller treats the whole file
+ * as changed.
  */
 export function patchNewSideRanges(patch: string): [number, number][] | null {
-  const ranges: [number, number][] = [];
-  for (const match of patch.matchAll(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm)) {
-    const start = Number(match[1]);
-    const count = match[2] === undefined ? 1 : Number(match[2]);
-    ranges.push([Math.max(start, 1), Math.max(start, 1) + Math.max(count, 1) - 1]);
+  const lines = new Set<number>();
+  let next = 0;
+  let sawHunk = false;
+  for (const raw of patch.split('\n')) {
+    const text = raw.replace(/\r$/, '');
+    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(text);
+    if (hunk) {
+      next = Number(hunk[1]);
+      sawHunk = true;
+      continue;
+    }
+    if (!sawHunk) continue;
+    if (text.startsWith('+')) {
+      lines.add(Math.max(next, 1));
+      next += 1;
+    } else if (text.startsWith('-')) {
+      // A deletion has no new-side line; its anchor is the line that now follows it.
+      lines.add(Math.max(next, 1));
+    } else if (text.startsWith(' ')) {
+      next += 1;
+    }
+    // "\ No newline at end of file" and anything else does not move the counter.
   }
-  return ranges.length > 0 ? ranges : null;
+  if (!sawHunk) return null;
+  const sorted = [...lines].sort((a, b) => a - b);
+  const ranges: [number, number][] = [];
+  for (const n of sorted) {
+    const last = ranges[ranges.length - 1];
+    if (last && n === last[1] + 1) last[1] = n;
+    else ranges.push([n, n]);
+  }
+  return ranges;
 }
 
 export interface RealListOpenPullRequestsOptions {

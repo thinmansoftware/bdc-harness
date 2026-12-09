@@ -1733,6 +1733,54 @@ describe('bdc-xo #7347 -- exhaustive pass and incremental re-review', () => {
     expect(result.prior_review_head_sha).toBe(HEAD_B);
   });
 
+  test('7347-15 scope forms respect path boundaries and line ranges overlap', async () => {
+    const result = await evaluatePullRequest(
+      input,
+      deps({
+        fetchPriorReview: async () => ({
+          ...prior,
+          changed_files: ['src/a.ts'],
+          changed_lines: { 'src/a.ts': [[5, 5]] },
+        }),
+        invokeModel: blockers(
+          'src/a.ts (line 900)',
+          'src/a.ts.extra:900',
+          'lib/src/a.ts:5',
+          'src/a.ts:1-10',
+          'src/a.ts (lines 4-6)',
+          'src/a.ts#L5',
+          'src/a.ts#L1-L9',
+          'src/a.ts (line 5)',
+          'see src/a.ts',
+          'src/a.ts:6'
+        ),
+      })
+    );
+    expect(result.verdict).toBe('REQUEST_CHANGES');
+    expect(result.findings).toHaveLength(10);
+    expect(result.incremental_rule_violation).toEqual([
+      'src/a.ts (line 900)',
+      'src/a.ts.extra:900',
+      'lib/src/a.ts:5',
+      'src/a.ts:6',
+    ]);
+  });
+
+  test('7347-16 only an exact earlier finding scope is a re-raise', async () => {
+    const result = await evaluatePullRequest(
+      input,
+      deps({
+        fetchPriorReview: async () => ({
+          ...prior,
+          summary:
+            '[blocker] src/old.ts:100: earlier\n[minor] src/old.ts:20: nit\nNote: see src/old.ts:30 later.\nReview coverage: exhaustive',
+        }),
+        invokeModel: blockers('src/old.ts:100', 'src/old.ts:10', 'src/old.ts:20', 'src/old.ts:30'),
+      })
+    );
+    expect(result.incremental_rule_violation).toEqual(['src/old.ts:10', 'src/old.ts:30']);
+  });
+
   test('7347-6 the prior-review fence refuses a marker the earlier review contains', () => {
     const markers = ['MARK7347', 'MARK7347', 'CLEAN'];
     const prompt = buildReviewPrompt({
@@ -1798,7 +1846,7 @@ describe('bdc-xo #7347 -- reading the earlier review and reporting coverage', ()
       changed_files: ['src/b.ts', 'src/new-name.ts', 'src/old-name.ts'],
       changed_lines: {
         'src/b.ts': [
-          [1, 3],
+          [2, 2],
           [41, 41],
         ],
       },
@@ -1837,12 +1885,20 @@ describe('bdc-xo #7347 -- reading the earlier review and reporting coverage', ()
     }
   });
 
-  test('7347-11 patch hunks give new-side line ranges; no hunk means the whole file', () => {
-    expect(patchNewSideRanges('@@ -10,4 +12,6 @@ fn\n x\n@@ -1 +1 @@\n-a\n+b')).toEqual([
-      [12, 17],
-      [1, 1],
+  test('7347-11 only added lines and deletion anchors count; no hunk means the whole file', () => {
+    // Context lines are not changes (round 2): only line 2 was added here.
+    expect(patchNewSideRanges('@@ -1,3 +1,4 @@\n a\n+b\n c\n d')).toEqual([[2, 2]]);
+    // Two hunks, consecutive additions merge, CRLF and the no-newline marker are tolerated.
+    expect(
+      patchNewSideRanges(
+        '@@ -10,4 +12,7 @@ fn\r\n x\r\n+y\r\n+z\r\n w\r\n@@ -40,2 +43,2 @@\n-a\n+b\n c\n\\ No newline at end of file'
+      )
+    ).toEqual([
+      [13, 14],
+      [43, 43],
     ]);
-    expect(patchNewSideRanges('@@ -5,3 +4,0 @@\n-a')).toEqual([[4, 4]]);
+    // A pure deletion anchors at the line that now follows it.
+    expect(patchNewSideRanges('@@ -5,3 +4,0 @@\n-a\n-b\n-c')).toEqual([[4, 4]]);
     expect(patchNewSideRanges('Binary files differ')).toBeNull();
   });
 
