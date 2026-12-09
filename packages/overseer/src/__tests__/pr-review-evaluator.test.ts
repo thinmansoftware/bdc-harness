@@ -1505,7 +1505,7 @@ describe('evidence read failures', () => {
 describe('bdc-xo #7347 -- exhaustive pass and incremental re-review', () => {
   const prior = {
     head_sha: HEAD_B,
-    summary: '[blocker] src/old.ts:10: earlier finding',
+    summary: '[blocker] src/old.ts:10: earlier finding\nReview coverage: exhaustive',
     changed_files: ['src/changed.ts'],
   };
   const basePromptInput = {
@@ -1727,7 +1727,7 @@ describe('bdc-xo #7347 -- exhaustive pass and incremental re-review', () => {
       })
     );
     expect(seen).toContain('The branch history was rewritten since that head');
-    expect(seen).toContain('Changed lines since that head: unknown (history rewritten)');
+    expect(seen).toContain('Changed lines since that head: not used; treat every line as changed.');
     expect(result.verdict).toBe('REQUEST_CHANGES');
     expect(result.incremental_rule_violation).toBeUndefined();
     expect(result.prior_review_head_sha).toBe(HEAD_B);
@@ -1779,6 +1779,34 @@ describe('bdc-xo #7347 -- exhaustive pass and incremental re-review', () => {
       })
     );
     expect(result.incremental_rule_violation).toEqual(['src/old.ts:10', 'src/old.ts:30']);
+  });
+
+  test('7347-17 an earlier review without exhaustive coverage is never used to narrow', async () => {
+    for (const summary of [
+      '[blocker] src/old.ts:10: earlier finding\nReview coverage: partial (not reviewed: src/untouched.ts)',
+      '[blocker] src/old.ts:10: earlier finding\nReview coverage: unstated',
+      '[blocker] src/old.ts:10: earlier finding',
+      'see Review coverage: exhaustive in the docs',
+    ]) {
+      let seen = '';
+      const result = await evaluatePullRequest(
+        input,
+        deps({
+          fetchPriorReview: async () => ({ ...prior, summary }),
+          invokeModel: async (binary, prompt, context) => {
+            seen = prompt;
+            return blockers('src/untouched.ts:5')(binary, prompt, context);
+          },
+        })
+      );
+      expect(seen).toContain(
+        'That earlier review did not record exhaustive coverage, so review the whole diff as new'
+      );
+      expect(seen).not.toContain('only if that older code is newly relevant');
+      expect(result.verdict).toBe('REQUEST_CHANGES');
+      expect(result.incremental_rule_violation).toBeUndefined();
+      expect(result.prior_review_head_sha).toBe(HEAD_B);
+    }
   });
 
   test('7347-6 the prior-review fence refuses a marker the earlier review contains', () => {
