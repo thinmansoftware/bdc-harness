@@ -14,8 +14,10 @@ import {
 } from './fixtures/required-check-decisions';
 import {
   createRealFetchExactHeadPullRequestEvidence,
+  fetchPriorReviewerReview,
   type RealGitHubOctokitLike,
 } from '../adapters/github-real-deps.ts';
+import { reviewCoverageSummary } from '../pr-review-wiring.ts';
 import {
   inMemoryAttemptCounterStore,
   resetRequiredContextsAttemptCounters,
@@ -1496,5 +1498,256 @@ describe('evidence read failures', () => {
         headSha: input.head_sha,
       })
     ).rejects.toThrow('diff');
+  });
+});
+
+describe('bdc-xo #7347 -- exhaustive pass and incremental re-review', () => {
+  const prior = {
+    head_sha: HEAD_B,
+    summary: '[blocker] src/old.ts:10: earlier finding',
+    changed_files: ['src/changed.ts'],
+  };
+  const basePromptInput = {
+    request: input,
+    diff: '+ change',
+    checkPartition: { gating: [], nonRequired: [] },
+    acceptanceCriteria: null,
+    fenceMarker: () => 'MARK7347',
+  };
+
+  test('7347-1 the prompt asks for every blocking finding at the head', () => {
+    const prompt = buildReviewPrompt(basePromptInput);
+    expect(prompt).toContain(
+      'Report every blocking issue you can find at this head in this one pass; do not stop at the first.'
+    );
+    expect(prompt).toContain('"review_coverage":"exhaustive|partial"');
+    expect(prompt).toContain('coverage_note');
+  });
+
+  test('7347-2 a reply without a valid coverage value is refused', () => {
+    const reply = (extra: Record<string, unknown>) =>
+      JSON.stringify({ verdict: 'APPROVE', findings: [], reviewed_head_sha: HEAD_A, ...extra });
+    expect(parseReviewVerdict(reply({ review_coverage: 'most' }))).toBeNull();
+    expect(parseReviewVerdict(reply({ review_coverage: 'partial' }))).toBeNull();
+    expect(
+      parseReviewVerdict(reply({ review_coverage: 'partial', coverage_note: '  ' }))
+    ).toBeNull();
+    expect(
+      parseReviewVerdict(
+        JSON.stringify({
+          verdict: 'REQUEST_CHANGES',
+          findings: [{ scope: 'a.ts', severity: 'major', summary: 'x', newly_relevant: '' }],
+          reviewed_head_sha: HEAD_A,
+          review_coverage: 'exhaustive',
+        })
+      )
+    ).toBeNull();
+    expect(parseReviewVerdict(reply({ review_coverage: 'exhaustive' }))?.review_coverage).toBe(
+      'exhaustive'
+    );
+    const partial = parseReviewVerdict(
+      reply({ review_coverage: 'partial', coverage_note: 'vendored files' })
+    );
+    expect(partial?.review_coverage).toBe('partial');
+    expect(partial?.coverage_note).toBe('vendored files');
+    // No value at all is recorded, not refused.
+    expect(parseReviewVerdict(reply({}))?.review_coverage).toBe('unstated');
+  });
+
+  test('7347-3 a re-review prompt carries the prior head, prior findings and the files changed since', async () => {
+    let seen = '';
+    const result = await evaluatePullRequest(
+      input,
+      deps({
+        fetchPriorReview: async () => prior,
+        invokeModel: async (_binary, prompt) => {
+          seen = prompt;
+          return {
+            exitCode: 0,
+            timedOut: false,
+            stdout: JSON.stringify({
+              verdict: 'APPROVE',
+              findings: [],
+              reviewed_head_sha: HEAD_A,
+              review_coverage: 'exhaustive',
+            }),
+          };
+        },
+      })
+    );
+    expect(seen).toContain(`Your earlier review of this pull request was at head ${HEAD_B}.`);
+    expect(seen).toContain('[blocker] src/old.ts:10: earlier finding');
+    expect(seen).toContain('- src/changed.ts');
+    expect(seen).toContain('newly_relevant');
+    expect(result.verdict).toBe('APPROVE');
+    expect(result.review_coverage).toBe('exhaustive');
+    expect(result.prior_review_head_sha).toBe(HEAD_B);
+    expect(result.incremental_rule_violation).toBeUndefined();
+  });
+
+  test('7347-4 a new blocker on an unchanged file with no newly_relevant reason stays blocking and is recorded as a violation', async () => {
+    const result = await evaluatePullRequest(
+      input,
+      deps({
+        fetchPriorReview: async () => prior,
+        invokeModel: async () => ({
+          exitCode: 0,
+          timedOut: false,
+          stdout: JSON.stringify({
+            verdict: 'REQUEST_CHANGES',
+            findings: [
+              { scope: 'src/untouched.ts:5', severity: 'blocker', summary: 'old bug' },
+              { scope: 'src/changed.ts:7', severity: 'major', summary: 'new bug' },
+              {
+                scope: 'src/other.ts:9',
+                severity: 'major',
+                summary: 'old code now reachable',
+                newly_relevant: 'the change calls it',
+              },
+              { scope: 'src/untouched.ts:8', severity: 'minor', summary: 'nit' },
+            ],
+            reviewed_head_sha: HEAD_A,
+            review_coverage: 'exhaustive',
+          }),
+        }),
+      })
+    );
+    expect(result.verdict).toBe('REQUEST_CHANGES');
+    expect(result.findings.map(f => [f.scope, f.severity])).toEqual([
+      ['src/untouched.ts:5', 'blocker'],
+      ['src/changed.ts:7', 'major'],
+      ['src/other.ts:9', 'major'],
+      ['src/untouched.ts:8', 'minor'],
+    ]);
+    expect(result.findings[2].summary).toBe(
+      'old code now reachable (newly relevant: the change calls it)'
+    );
+    expect(result.incremental_rule_violation).toEqual(['src/untouched.ts:5']);
+    expect(Object.keys(result)).not.toContain('newly_relevant');
+  });
+
+  test('7347-5 a first review (no prior row) builds the same prompt as today plus the coverage rule', async () => {
+    const prompts: string[] = [];
+    const capture: PrReviewDeps['invokeModel'] = async (_binary, prompt) => {
+      prompts.push(prompt);
+      return { exitCode: 0, timedOut: false, stdout: output('APPROVE') };
+    };
+    const none = await evaluatePullRequest(input, deps({ invokeModel: capture }));
+    const nullPrior = await evaluatePullRequest(
+      input,
+      deps({ invokeModel: capture, fetchPriorReview: async () => null })
+    );
+    const failedPrior = await evaluatePullRequest(
+      input,
+      deps({
+        invokeModel: capture,
+        fetchPriorReview: async () => {
+          throw new Error('github down');
+        },
+      })
+    );
+    const sameHead = await evaluatePullRequest(
+      input,
+      deps({ invokeModel: capture, fetchPriorReview: async () => ({ ...prior, head_sha: HEAD_A }) })
+    );
+    expect(new Set(prompts).size).toBe(1);
+    expect(prompts[0]).not.toContain('This is a re-review.');
+    expect(prompts[0]).toContain('Report every blocking issue you can find at this head');
+    for (const result of [none, nullPrior, failedPrior, sameHead]) {
+      expect(result.verdict).toBe('APPROVE');
+      expect(result.review_coverage).toBe('unstated');
+      expect(result.prior_review_head_sha).toBeUndefined();
+    }
+  });
+
+  test('7347-6 the prior-review fence refuses a marker the earlier review contains', () => {
+    const markers = ['MARK7347', 'MARK7347', 'CLEAN'];
+    const prompt = buildReviewPrompt({
+      ...basePromptInput,
+      priorReview: { ...prior, summary: 'text with MARK7347 inside' },
+      fenceMarker: () => markers.shift() ?? 'CLEAN',
+    });
+    expect(prompt).toContain('BEGIN PRIOR REVIEW CLEAN');
+    expect(prompt).toContain('END PRIOR REVIEW CLEAN');
+  });
+});
+
+describe('bdc-xo #7347 -- reading the earlier review and reporting coverage', () => {
+  const BOT = 'thinman-overseer[bot]';
+  function octokitWith(
+    reviews: { user: { login: string }; state: string; commit_id: string; body?: string }[],
+    calls: Record<string, unknown>[] = []
+  ): RealGitHubOctokitLike {
+    return {
+      pulls: {
+        listReviews: async (args: Record<string, unknown>) => {
+          calls.push({ listReviews: args });
+          return { data: reviews };
+        },
+      },
+      repos: {
+        compareCommits: async (args: Record<string, unknown>) => {
+          calls.push({ compareCommits: args });
+          return {
+            data: {
+              files: [
+                { filename: 'src/b.ts' },
+                { filename: 'src/new-name.ts', previous_filename: 'src/old-name.ts' },
+              ],
+            },
+          };
+        },
+      },
+    } as unknown as RealGitHubOctokitLike;
+  }
+  const req = { owner: 'o', repo: 'r', prNumber: 7, headSha: HEAD_A, reviewerLogin: BOT };
+
+  test("7347-7 the earlier review is this reviewer's latest judged review at another head", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const found = await fetchPriorReviewerReview(
+      octokitWith(
+        [
+          { user: { login: BOT }, state: 'CHANGES_REQUESTED', commit_id: 'c1', body: 'first' },
+          { user: { login: BOT }, state: 'DISMISSED', commit_id: 'c2', body: 'second' },
+          { user: { login: 'someone' }, state: 'APPROVED', commit_id: 'c3', body: 'human' },
+          { user: { login: BOT }, state: 'COMMENTED', commit_id: 'c4', body: 'no verdict' },
+          { user: { login: BOT }, state: 'APPROVED', commit_id: HEAD_A, body: 'same head' },
+        ],
+        calls
+      ),
+      req
+    );
+    expect(found).toEqual({
+      head_sha: 'c2',
+      summary: 'second',
+      changed_files: ['src/b.ts', 'src/new-name.ts', 'src/old-name.ts'],
+    });
+    expect(calls[1]).toEqual({
+      compareCommits: { owner: 'o', repo: 'r', base: 'c2', head: HEAD_A },
+    });
+  });
+
+  test('7347-8 no earlier judged review means a first review', async () => {
+    const calls: Record<string, unknown>[] = [];
+    const found = await fetchPriorReviewerReview(
+      octokitWith([{ user: { login: BOT }, state: 'APPROVED', commit_id: HEAD_A }], calls),
+      req
+    );
+    expect(found).toBeNull();
+    expect(calls.some(call => 'compareCommits' in call)).toBe(false);
+  });
+
+  test('7347-9 the review body states coverage, the earlier head and any violation', () => {
+    expect(reviewCoverageSummary({})).toBe('');
+    expect(
+      reviewCoverageSummary({
+        review_coverage: 'partial',
+        coverage_note: 'generated files',
+        prior_review_head_sha: HEAD_B,
+        incremental_rule_violation: ['src/x.ts:1', 'src/y.ts:2'],
+      })
+    ).toBe(
+      `\nReview coverage: partial (not reviewed: generated files)\nRe-review of earlier head ${HEAD_B}.\nIncremental rule violation (new blocking finding on code unchanged since the earlier review, no reason given; still blocking): src/x.ts:1; src/y.ts:2`
+    );
   });
 });

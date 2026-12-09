@@ -2701,6 +2701,67 @@ export async function fetchAllPullRequestReviews(
   return { reviews, complete: false };
 }
 
+/** Longest earlier-review body carried into a re-review prompt (bdc-xo #7347). */
+export const PRIOR_REVIEW_BODY_MAX_CHARS = 8000;
+
+/**
+ * bdc-xo #7347: the reviewer's own latest APPROVED or CHANGES_REQUESTED review of this PR at a
+ * head other than `headSha`, with the files changed between that head and `headSha`. Returns
+ * null when there is none. Throws when GitHub cannot be read; the evaluator then treats the
+ * pass as a first review.
+ */
+export async function fetchPriorReviewerReview(
+  octokit: RealGitHubOctokitLike,
+  input: { owner: string; repo: string; prNumber: number; headSha: string; reviewerLogin: string }
+): Promise<{ head_sha: string; summary: string; changed_files: string[] } | null> {
+  if (!octokit.pulls.listReviews || !octokit.repos?.compareCommits) return null;
+  let latest: { commit_id: string; body: string } | null = null;
+  for (let page = 1; page <= MAX_REVIEW_PAGES; page += 1) {
+    const batch = await octokit.pulls.listReviews({
+      owner: input.owner,
+      repo: input.repo,
+      pull_number: input.prNumber,
+      per_page: REVIEW_PAGE_SIZE,
+      page,
+    });
+    const data = batch.data ?? [];
+    for (const review of data) {
+      if (
+        review.user?.login === input.reviewerLogin &&
+        (review.state === 'APPROVED' ||
+          review.state === 'CHANGES_REQUESTED' ||
+          review.state === 'DISMISSED') &&
+        review.commit_id &&
+        review.commit_id !== input.headSha
+      ) {
+        latest = { commit_id: review.commit_id, body: review.body ?? '' };
+      }
+    }
+    if (data.length < REVIEW_PAGE_SIZE) break;
+  }
+  if (!latest) return null;
+  const compare = await octokit.repos.compareCommits({
+    owner: input.owner,
+    repo: input.repo,
+    base: latest.commit_id,
+    head: input.headSha,
+  });
+  const changed = new Set<string>();
+  for (const file of compare.data.files ?? []) {
+    changed.add(file.filename);
+    if (file.previous_filename) changed.add(file.previous_filename);
+  }
+  const body = latest.body.trim();
+  return {
+    head_sha: latest.commit_id,
+    summary:
+      body.length > PRIOR_REVIEW_BODY_MAX_CHARS
+        ? `${body.slice(0, PRIOR_REVIEW_BODY_MAX_CHARS)}\n[earlier review truncated]`
+        : body || '(no findings text)',
+    changed_files: [...changed].sort(),
+  };
+}
+
 export interface RealListOpenPullRequestsOptions {
   /** Review Gate identity required among approvers. Defaults to env/Overseer bot. */
   readonly reviewGateLogin?: string;
