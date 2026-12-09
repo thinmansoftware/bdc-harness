@@ -399,6 +399,8 @@ export interface RealGitHubOctokitLike {
       headers?: { accept: string };
     }): Promise<{
       data: {
+        /** ahead, behind, diverged or identical: head relative to base. */
+        status?: string;
         files?: {
           filename: string;
           patch?: string;
@@ -2713,7 +2715,13 @@ export const PRIOR_REVIEW_BODY_MAX_CHARS = 8000;
 export async function fetchPriorReviewerReview(
   octokit: RealGitHubOctokitLike,
   input: { owner: string; repo: string; prNumber: number; headSha: string; reviewerLogin: string }
-): Promise<{ head_sha: string; summary: string; changed_files: string[] } | null> {
+): Promise<{
+  head_sha: string;
+  summary: string;
+  changed_files: string[];
+  changed_lines?: Record<string, [number, number][]>;
+  history_rewritten?: boolean;
+} | null> {
   if (!octokit.pulls.listReviews || !octokit.repos?.compareCommits) return null;
   let latest: { commit_id: string; body: string } | null = null;
   for (let page = 1; page <= MAX_REVIEW_PAGES; page += 1) {
@@ -2746,20 +2754,46 @@ export async function fetchPriorReviewerReview(
     base: latest.commit_id,
     head: input.headSha,
   });
+  const body = latest.body.trim();
+  const summary =
+    body.length > PRIOR_REVIEW_BODY_MAX_CHARS
+      ? `${body.slice(0, PRIOR_REVIEW_BODY_MAX_CHARS)}\n[earlier review truncated]`
+      : body || '(no findings text)';
+  // GitHub compares from the merge base. Only when the new head descends from the earlier head
+  // (status "ahead") is its file list the change since that head; otherwise (force-push back,
+  // rebase, reset) the history was rewritten and nothing is narrowed.
+  if (compare.data.status !== 'ahead') {
+    return { head_sha: latest.commit_id, summary, changed_files: [], history_rewritten: true };
+  }
   const changed = new Set<string>();
+  const changedLines: Record<string, [number, number][]> = {};
   for (const file of compare.data.files ?? []) {
     changed.add(file.filename);
     if (file.previous_filename) changed.add(file.previous_filename);
+    const ranges = file.patch ? patchNewSideRanges(file.patch) : null;
+    if (ranges) changedLines[file.filename] = ranges;
   }
-  const body = latest.body.trim();
   return {
     head_sha: latest.commit_id,
-    summary:
-      body.length > PRIOR_REVIEW_BODY_MAX_CHARS
-        ? `${body.slice(0, PRIOR_REVIEW_BODY_MAX_CHARS)}\n[earlier review truncated]`
-        : body || '(no findings text)',
+    summary,
     changed_files: [...changed].sort(),
+    changed_lines: changedLines,
   };
+}
+
+/**
+ * New-side line ranges of a unified-diff patch, one per hunk, inclusive. A hunk that only deletes
+ * counts its anchor line, so a finding next to a deletion still matches. Null when no hunk header
+ * parses, so the caller treats the whole file as changed.
+ */
+export function patchNewSideRanges(patch: string): [number, number][] | null {
+  const ranges: [number, number][] = [];
+  for (const match of patch.matchAll(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm)) {
+    const start = Number(match[1]);
+    const count = match[2] === undefined ? 1 : Number(match[2]);
+    ranges.push([Math.max(start, 1), Math.max(start, 1) + Math.max(count, 1) - 1]);
+  }
+  return ranges.length > 0 ? ranges : null;
 }
 
 export interface RealListOpenPullRequestsOptions {

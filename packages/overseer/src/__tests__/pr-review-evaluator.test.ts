@@ -15,6 +15,7 @@ import {
 import {
   createRealFetchExactHeadPullRequestEvidence,
   fetchPriorReviewerReview,
+  patchNewSideRanges,
   type RealGitHubOctokitLike,
 } from '../adapters/github-real-deps.ts';
 import { reviewCoverageSummary } from '../pr-review-wiring.ts';
@@ -1660,6 +1661,78 @@ describe('bdc-xo #7347 -- exhaustive pass and incremental re-review', () => {
     }
   });
 
+  function blockers(...scopes: string[]): PrReviewDeps['invokeModel'] {
+    return async () => ({
+      exitCode: 0,
+      timedOut: false,
+      stdout: JSON.stringify({
+        verdict: 'REQUEST_CHANGES',
+        findings: scopes.map(scope => ({ scope, severity: 'blocker', summary: 'bug' })),
+        reviewed_head_sha: HEAD_A,
+        review_coverage: 'exhaustive',
+      }),
+    });
+  }
+
+  test('7347-12 an unchanged line inside a changed file is not a changed line', async () => {
+    const result = await evaluatePullRequest(
+      input,
+      deps({
+        fetchPriorReview: async () => ({
+          ...prior,
+          changed_lines: { 'src/changed.ts': [[5, 5]] },
+        }),
+        invokeModel: blockers('src/changed.ts:900', 'src/changed.ts:5', 'src/changed.ts'),
+      })
+    );
+    expect(result.verdict).toBe('REQUEST_CHANGES');
+    expect(result.incremental_rule_violation).toEqual(['src/changed.ts:900']);
+    const prompt = buildReviewPrompt({
+      ...basePromptInput,
+      priorReview: {
+        ...prior,
+        changed_lines: {
+          'src/changed.ts': [
+            [5, 5],
+            [8, 12],
+          ],
+        },
+      },
+    });
+    expect(prompt).toContain('- src/changed.ts (lines 5, 8-12)');
+  });
+
+  test('7347-13 re-raising an unfixed earlier finding is not a violation', async () => {
+    const result = await evaluatePullRequest(
+      input,
+      deps({
+        fetchPriorReview: async () => prior,
+        invokeModel: blockers('src/old.ts:10', 'src/old.ts:11'),
+      })
+    );
+    expect(result.findings.map(f => f.scope)).toEqual(['src/old.ts:10', 'src/old.ts:11']);
+    expect(result.incremental_rule_violation).toEqual(['src/old.ts:11']);
+  });
+
+  test('7347-14 rewritten history: whole diff is new and nothing is a violation', async () => {
+    let seen = '';
+    const result = await evaluatePullRequest(
+      input,
+      deps({
+        fetchPriorReview: async () => ({ ...prior, changed_files: [], history_rewritten: true }),
+        invokeModel: async (binary, prompt, context) => {
+          seen = prompt;
+          return blockers('src/untouched.ts:5')(binary, prompt, context);
+        },
+      })
+    );
+    expect(seen).toContain('The branch history was rewritten since that head');
+    expect(seen).toContain('Changed lines since that head: unknown (history rewritten)');
+    expect(result.verdict).toBe('REQUEST_CHANGES');
+    expect(result.incremental_rule_violation).toBeUndefined();
+    expect(result.prior_review_head_sha).toBe(HEAD_B);
+  });
+
   test('7347-6 the prior-review fence refuses a marker the earlier review contains', () => {
     const markers = ['MARK7347', 'MARK7347', 'CLEAN'];
     const prompt = buildReviewPrompt({
@@ -1676,7 +1749,8 @@ describe('bdc-xo #7347 -- reading the earlier review and reporting coverage', ()
   const BOT = 'thinman-overseer[bot]';
   function octokitWith(
     reviews: { user: { login: string }; state: string; commit_id: string; body?: string }[],
-    calls: Record<string, unknown>[] = []
+    calls: Record<string, unknown>[] = [],
+    status: string | null = 'ahead'
   ): RealGitHubOctokitLike {
     return {
       pulls: {
@@ -1690,8 +1764,9 @@ describe('bdc-xo #7347 -- reading the earlier review and reporting coverage', ()
           calls.push({ compareCommits: args });
           return {
             data: {
+              ...(status === null ? {} : { status }),
               files: [
-                { filename: 'src/b.ts' },
+                { filename: 'src/b.ts', patch: '@@ -1,2 +1,3 @@\n a\n+b\n c\n@@ -40 +41,0 @@\n-x' },
                 { filename: 'src/new-name.ts', previous_filename: 'src/old-name.ts' },
               ],
             },
@@ -1721,6 +1796,12 @@ describe('bdc-xo #7347 -- reading the earlier review and reporting coverage', ()
       head_sha: 'c2',
       summary: 'second',
       changed_files: ['src/b.ts', 'src/new-name.ts', 'src/old-name.ts'],
+      changed_lines: {
+        'src/b.ts': [
+          [1, 3],
+          [41, 41],
+        ],
+      },
     });
     expect(calls[1]).toEqual({
       compareCommits: { owner: 'o', repo: 'r', base: 'c2', head: HEAD_A },
@@ -1735,6 +1816,34 @@ describe('bdc-xo #7347 -- reading the earlier review and reporting coverage', ()
     );
     expect(found).toBeNull();
     expect(calls.some(call => 'compareCommits' in call)).toBe(false);
+  });
+
+  test('7347-10 a head that does not descend from the earlier head narrows nothing', async () => {
+    for (const status of ['behind', 'diverged', 'identical', null]) {
+      const found = await fetchPriorReviewerReview(
+        octokitWith(
+          [{ user: { login: BOT }, state: 'CHANGES_REQUESTED', commit_id: 'c1', body: 'old' }],
+          [],
+          status
+        ),
+        req
+      );
+      expect(found).toEqual({
+        head_sha: 'c1',
+        summary: 'old',
+        changed_files: [],
+        history_rewritten: true,
+      });
+    }
+  });
+
+  test('7347-11 patch hunks give new-side line ranges; no hunk means the whole file', () => {
+    expect(patchNewSideRanges('@@ -10,4 +12,6 @@ fn\n x\n@@ -1 +1 @@\n-a\n+b')).toEqual([
+      [12, 17],
+      [1, 1],
+    ]);
+    expect(patchNewSideRanges('@@ -5,3 +4,0 @@\n-a')).toEqual([[4, 4]]);
+    expect(patchNewSideRanges('Binary files differ')).toBeNull();
   });
 
   test('7347-9 the review body states coverage, the earlier head and any violation', () => {
