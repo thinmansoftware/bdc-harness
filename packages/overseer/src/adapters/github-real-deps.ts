@@ -2703,6 +2703,12 @@ export async function fetchAllPullRequestReviews(
   return { reviews, complete: false };
 }
 
+/**
+ * Most files the compare API returns in one response
+ * (https://docs.github.com/en/rest/commits/commits#compare-two-commits).
+ */
+export const COMPARE_FILE_LIMIT = 300;
+
 /** Longest earlier-review body carried into a re-review prompt (bdc-xo #7347). */
 export const PRIOR_REVIEW_BODY_MAX_CHARS = 8000;
 
@@ -2721,6 +2727,7 @@ export async function fetchPriorReviewerReview(
   changed_files: string[];
   changed_lines?: Record<string, [number, number][]>;
   history_rewritten?: boolean;
+  changes_incomplete?: boolean;
 } | null> {
   if (!octokit.pulls.listReviews || !octokit.repos?.compareCommits) return null;
   let latest: { commit_id: string; body: string } | null = null;
@@ -2765,9 +2772,15 @@ export async function fetchPriorReviewerReview(
   if (compare.data.status !== 'ahead') {
     return { head_sha: latest.commit_id, summary, changed_files: [], history_rewritten: true };
   }
+  // The compare API returns at most COMPARE_FILE_LIMIT files and no total, so a full page may be
+  // cut off. An incomplete list never narrows anything (Overseer, PR 1669).
+  const files = compare.data.files;
+  if (!Array.isArray(files) || files.length >= COMPARE_FILE_LIMIT) {
+    return { head_sha: latest.commit_id, summary, changed_files: [], changes_incomplete: true };
+  }
   const changed = new Set<string>();
   const changedLines: Record<string, [number, number][]> = {};
-  for (const file of compare.data.files ?? []) {
+  for (const file of files) {
     changed.add(file.filename);
     if (file.previous_filename) changed.add(file.previous_filename);
     const ranges = file.patch ? patchNewSideRanges(file.patch) : null;

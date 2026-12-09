@@ -14,6 +14,7 @@ import {
 } from './fixtures/required-check-decisions';
 import {
   createRealFetchExactHeadPullRequestEvidence,
+  COMPARE_FILE_LIMIT,
   fetchPriorReviewerReview,
   patchNewSideRanges,
   type RealGitHubOctokitLike,
@@ -1809,6 +1810,26 @@ describe('bdc-xo #7347 -- exhaustive pass and incremental re-review', () => {
     }
   });
 
+  test('7347-19 an incomplete change list makes the re-review cover the whole diff', async () => {
+    let seen = '';
+    const result = await evaluatePullRequest(
+      input,
+      deps({
+        fetchPriorReview: async () => ({ ...prior, changed_files: [], changes_incomplete: true }),
+        invokeModel: async (binary, prompt, context) => {
+          seen = prompt;
+          return blockers('src/untouched.ts:5')(binary, prompt, context);
+        },
+      })
+    );
+    expect(seen).toContain(
+      'The list of changes since that head may be incomplete, so review the whole diff as new'
+    );
+    expect(seen).not.toContain('only if that older code is newly relevant');
+    expect(result.verdict).toBe('REQUEST_CHANGES');
+    expect(result.incremental_rule_violation).toBeUndefined();
+  });
+
   test('7347-6 the prior-review fence refuses a marker the earlier review contains', () => {
     const markers = ['MARK7347', 'MARK7347', 'CLEAN'];
     const prompt = buildReviewPrompt({
@@ -1892,6 +1913,35 @@ describe('bdc-xo #7347 -- reading the earlier review and reporting coverage', ()
     );
     expect(found).toBeNull();
     expect(calls.some(call => 'compareCommits' in call)).toBe(false);
+  });
+
+  test('7347-18 a compare list that may be cut off narrows nothing', async () => {
+    const withFiles = (files: unknown): RealGitHubOctokitLike =>
+      ({
+        pulls: {
+          listReviews: async () => ({
+            data: [{ user: { login: BOT }, state: 'APPROVED', commit_id: 'c1', body: 'old' }],
+          }),
+        },
+        repos: {
+          compareCommits: async () => ({
+            data: { status: 'ahead', ...(files === undefined ? {} : { files }) },
+          }),
+        },
+      }) as unknown as RealGitHubOctokitLike;
+    const many = (n: number) => Array.from({ length: n }, (_, i) => ({ filename: `f${i}.ts` }));
+    expect(COMPARE_FILE_LIMIT).toBe(300);
+    for (const files of [many(COMPARE_FILE_LIMIT), many(COMPARE_FILE_LIMIT + 5), undefined]) {
+      expect(await fetchPriorReviewerReview(withFiles(files), req)).toEqual({
+        head_sha: 'c1',
+        summary: 'old',
+        changed_files: [],
+        changes_incomplete: true,
+      });
+    }
+    const under = await fetchPriorReviewerReview(withFiles(many(COMPARE_FILE_LIMIT - 1)), req);
+    expect(under?.changes_incomplete).toBeUndefined();
+    expect(under?.changed_files).toHaveLength(COMPARE_FILE_LIMIT - 1);
   });
 
   test('7347-10 a head that does not descend from the earlier head narrows nothing', async () => {

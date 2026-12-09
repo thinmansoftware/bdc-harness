@@ -138,6 +138,8 @@ export interface PriorReviewContext {
    * or reset). The file list is then not trusted: every line counts as changed.
    */
   history_rewritten?: boolean;
+  /** True when the list of changes since the earlier head may be cut off: nothing is narrowed. */
+  changes_incomplete?: boolean;
 }
 
 export interface PrReviewCheckPartition {
@@ -423,6 +425,9 @@ function changedFileLine(file: string, prior: PriorReviewContext): string {
  */
 export function wholeDiffReason(prior: PriorReviewContext): string | null {
   if (prior.history_rewritten) return 'The branch history was rewritten since that head';
+  if (prior.changes_incomplete) {
+    return 'The list of changes since that head may be incomplete';
+  }
   if (!/^Review coverage: exhaustive$/m.test(prior.summary)) {
     return 'That earlier review did not record exhaustive coverage';
   }
