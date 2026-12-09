@@ -399,6 +399,8 @@ export interface RealGitHubOctokitLike {
       headers?: { accept: string };
     }): Promise<{
       data: {
+        /** ahead, behind, diverged or identical: head relative to base. */
+        status?: string;
         files?: {
           filename: string;
           patch?: string;
@@ -2699,6 +2701,138 @@ export async function fetchAllPullRequestReviews(
   }
   // Hit the page ceiling with full pages throughout: more may remain unread.
   return { reviews, complete: false };
+}
+
+/**
+ * Most files the compare API returns in one response
+ * (https://docs.github.com/en/rest/commits/commits#compare-two-commits).
+ */
+export const COMPARE_FILE_LIMIT = 300;
+
+/** Longest earlier-review body carried into a re-review prompt (bdc-xo #7347). */
+export const PRIOR_REVIEW_BODY_MAX_CHARS = 8000;
+
+/**
+ * bdc-xo #7347: the reviewer's own latest APPROVED or CHANGES_REQUESTED review of this PR at a
+ * head other than `headSha`, with the files changed between that head and `headSha`. Returns
+ * null when there is none. Throws when GitHub cannot be read; the evaluator then treats the
+ * pass as a first review.
+ */
+export async function fetchPriorReviewerReview(
+  octokit: RealGitHubOctokitLike,
+  input: { owner: string; repo: string; prNumber: number; headSha: string; reviewerLogin: string }
+): Promise<{
+  head_sha: string;
+  summary: string;
+  changed_files: string[];
+  changed_lines?: Record<string, [number, number][]>;
+  history_rewritten?: boolean;
+  changes_incomplete?: boolean;
+} | null> {
+  if (!octokit.pulls.listReviews || !octokit.repos?.compareCommits) return null;
+  let latest: { commit_id: string; body: string } | null = null;
+  for (let page = 1; page <= MAX_REVIEW_PAGES; page += 1) {
+    const batch = await octokit.pulls.listReviews({
+      owner: input.owner,
+      repo: input.repo,
+      pull_number: input.prNumber,
+      per_page: REVIEW_PAGE_SIZE,
+      page,
+    });
+    const data = batch.data ?? [];
+    for (const review of data) {
+      if (
+        review.user?.login === input.reviewerLogin &&
+        (review.state === 'APPROVED' ||
+          review.state === 'CHANGES_REQUESTED' ||
+          review.state === 'DISMISSED') &&
+        review.commit_id &&
+        review.commit_id !== input.headSha
+      ) {
+        latest = { commit_id: review.commit_id, body: review.body ?? '' };
+      }
+    }
+    if (data.length < REVIEW_PAGE_SIZE) break;
+  }
+  if (!latest) return null;
+  const compare = await octokit.repos.compareCommits({
+    owner: input.owner,
+    repo: input.repo,
+    base: latest.commit_id,
+    head: input.headSha,
+  });
+  const body = latest.body.trim();
+  const summary =
+    body.length > PRIOR_REVIEW_BODY_MAX_CHARS
+      ? `${body.slice(0, PRIOR_REVIEW_BODY_MAX_CHARS)}\n[earlier review truncated]`
+      : body || '(no findings text)';
+  // GitHub compares from the merge base. Only when the new head descends from the earlier head
+  // (status "ahead") is its file list the change since that head; otherwise (force-push back,
+  // rebase, reset) the history was rewritten and nothing is narrowed.
+  if (compare.data.status !== 'ahead') {
+    return { head_sha: latest.commit_id, summary, changed_files: [], history_rewritten: true };
+  }
+  // The compare API returns at most COMPARE_FILE_LIMIT files and no total, so a full page may be
+  // cut off. An incomplete list never narrows anything (Overseer, PR 1669).
+  const files = compare.data.files;
+  if (!Array.isArray(files) || files.length >= COMPARE_FILE_LIMIT) {
+    return { head_sha: latest.commit_id, summary, changed_files: [], changes_incomplete: true };
+  }
+  const changed = new Set<string>();
+  const changedLines: Record<string, [number, number][]> = {};
+  for (const file of files) {
+    changed.add(file.filename);
+    if (file.previous_filename) changed.add(file.previous_filename);
+    const ranges = file.patch ? patchNewSideRanges(file.patch) : null;
+    if (ranges) changedLines[file.filename] = ranges;
+  }
+  return {
+    head_sha: latest.commit_id,
+    summary,
+    changed_files: [...changed].sort(),
+    changed_lines: changedLines,
+  };
+}
+
+/**
+ * New-side line ranges of the added lines in a unified-diff patch, inclusive and merged. Context
+ * lines are not changes. A deletion counts the line that now follows it, so a finding next to a
+ * deletion still matches. Null when no hunk header parses, so the caller treats the whole file
+ * as changed.
+ */
+export function patchNewSideRanges(patch: string): [number, number][] | null {
+  const lines = new Set<number>();
+  let next = 0;
+  let sawHunk = false;
+  for (const raw of patch.split('\n')) {
+    const text = raw.replace(/\r$/, '');
+    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(text);
+    if (hunk) {
+      next = Number(hunk[1]);
+      sawHunk = true;
+      continue;
+    }
+    if (!sawHunk) continue;
+    if (text.startsWith('+')) {
+      lines.add(Math.max(next, 1));
+      next += 1;
+    } else if (text.startsWith('-')) {
+      // A deletion has no new-side line; its anchor is the line that now follows it.
+      lines.add(Math.max(next, 1));
+    } else if (text.startsWith(' ')) {
+      next += 1;
+    }
+    // "\ No newline at end of file" and anything else does not move the counter.
+  }
+  if (!sawHunk) return null;
+  const sorted = [...lines].sort((a, b) => a - b);
+  const ranges: [number, number][] = [];
+  for (const n of sorted) {
+    const last = ranges[ranges.length - 1];
+    if (last && n === last[1] + 1) last[1] = n;
+    else ranges.push([n, n]);
+  }
+  return ranges;
 }
 
 export interface RealListOpenPullRequestsOptions {
