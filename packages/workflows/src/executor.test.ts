@@ -815,7 +815,10 @@ describe('executeWorkflow', () => {
         'db-conv-1',
         'codebase-id'
       );
-      expect(result).toEqual({ success: false, error: 'codex_only_binding_required' });
+      expect(result).toEqual({
+        success: false,
+        error: 'lane_unbound_phase1: retired until bound by a later WO',
+      });
       expect(deps.loadConfig).not.toHaveBeenCalled();
       expect(store.getCodebaseEnvVars).not.toHaveBeenCalled();
       expect(store.findResumableRun).not.toHaveBeenCalled();
@@ -875,7 +878,10 @@ describe('executeWorkflow', () => {
         undefined,
         run
       );
-      expect(result).toEqual({ success: false, error: 'codex_only_resume_unsupported' });
+      expect(result).toEqual({
+        success: false,
+        error: 'lane_unbound_phase1: retired until bound by a later WO',
+      });
       expect(deps.loadConfig).not.toHaveBeenCalled();
       expectNoExecution(deps, store);
       expect(run).toEqual(before);

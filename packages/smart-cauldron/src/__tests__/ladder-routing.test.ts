@@ -520,11 +520,8 @@ describe('cascade entry override and refuse', () => {
       expect(record.winningTier).toBe('codex');
       expect(record.frontierApproval).toBeUndefined();
       expect(record.attempts.map(a => a.tier)).toEqual(['cursor', 'codex']);
-      expect(firedWorkflows).toEqual([
-        'bdc-feature-development-cursor',
-        'bdc-feature-development-codex',
-      ]);
-      expect(firedWorkflows).not.toContain('bdc-feature-development');
+      expect(firedWorkflows).toEqual(['bdc-feature-development', 'bdc-feature-development-codex']);
+      expect(record.attempts.map(a => a.tier)).not.toContain('claude');
     } finally {
       await rm(outDir, { recursive: true, force: true });
     }

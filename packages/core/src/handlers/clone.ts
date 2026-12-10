@@ -6,9 +6,10 @@ import { access, rm } from 'fs/promises';
 import { join, basename, resolve } from 'path';
 import * as codebaseDb from '../db/codebases';
 import { sanitizeError } from '../utils/credential-sanitizer';
-import { execFileAsync, addSafeDirectory, toRepoPath } from '@archon/git';
+import { execFileAsync, addSafeDirectory, toRepoPath, canonicalGitHubRemote } from '@archon/git';
 import {
   expandTilde,
+  laneEnv,
   getCommandFolderSearchPaths,
   ensureProjectStructure,
   getProjectSourcePath,
@@ -172,9 +173,10 @@ function normalizeRepoUrl(rawUrl: string): {
   repoName: string;
   targetPath: string;
 } {
+  if (/^https?:\/\/[^/]*@/.test(rawUrl)) throw new Error('clone_url_credentials_refused');
   const normalizedUrl = rawUrl.replace(/\/+$/, '');
 
-  let workingUrl = normalizedUrl;
+  let workingUrl = normalizedUrl.replace(/^http:\/\/github\.com\//, 'https://github.com/');
   if (normalizedUrl.startsWith('git@github.com:')) {
     workingUrl = normalizedUrl.replace('git@github.com:', 'https://github.com/');
   }
@@ -243,19 +245,20 @@ export async function cloneRepository(repoUrl: string): Promise<RegisterResult> 
 
   getLog().info({ url: workingUrl, targetPath }, 'clone_started');
 
-  // Build clone command with authentication if GitHub token is available
-  let cloneUrl = workingUrl;
-  const ghToken = process.env.GH_TOKEN;
-
-  if (ghToken && workingUrl.includes('github.com')) {
-    if (workingUrl.startsWith('https://github.com')) {
-      cloneUrl = workingUrl.replace('https://github.com', `https://${ghToken}@github.com`);
-    } else if (workingUrl.startsWith('http://github.com')) {
-      cloneUrl = workingUrl.replace('http://github.com', `https://${ghToken}@github.com`);
-    } else if (!workingUrl.startsWith('http')) {
-      cloneUrl = `https://${ghToken}@${workingUrl}`;
-    }
-    getLog().debug('clone_authenticated');
+  // Authentication is ephemeral process configuration, never URL userinfo.
+  const cloneUrl = workingUrl;
+  const cloneEnv: NodeJS.ProcessEnv = workingUrl.startsWith('https://github.com/')
+    ? laneEnv()
+    : { ...process.env };
+  const ghToken = process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN;
+  if (ghToken && workingUrl.startsWith('https://github.com/')) {
+    cloneEnv.GIT_CONFIG_COUNT = '3';
+    cloneEnv.GIT_CONFIG_KEY_0 = 'credential.helper';
+    cloneEnv.GIT_CONFIG_VALUE_0 = '';
+    cloneEnv.GIT_CONFIG_KEY_2 = 'core.hooksPath';
+    cloneEnv.GIT_CONFIG_VALUE_2 = process.platform === 'win32' ? 'NUL' : '/dev/null';
+    cloneEnv.GIT_CONFIG_KEY_1 = 'http.https://github.com/.extraHeader';
+    cloneEnv.GIT_CONFIG_VALUE_1 = `Authorization: Basic ${Buffer.from(`x-access-token:${ghToken}`).toString('base64')}`;
   }
 
   // Remove the empty source/ directory before cloning (git clone requires non-existent target)
@@ -269,7 +272,14 @@ export async function cloneRepository(repoUrl: string): Promise<RegisterResult> 
   }
 
   try {
-    await execFileAsync('git', ['clone', cloneUrl, targetPath]);
+    await execFileAsync('git', ['clone', cloneUrl, targetPath], { env: cloneEnv });
+    if (workingUrl.startsWith('https://github.com/')) {
+      await execFileAsync(
+        'git',
+        ['-C', targetPath, 'remote', 'set-url', 'origin', canonicalGitHubRemote(workingUrl)],
+        { env: laneEnv() }
+      );
+    }
   } catch (error) {
     const safeErr = sanitizeError(error as Error);
     throw new Error(`Failed to clone repository: ${safeErr.message}`);

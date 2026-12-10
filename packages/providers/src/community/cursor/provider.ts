@@ -31,7 +31,7 @@ import type {
   ProviderCapabilities,
   SendQueryOptions,
 } from '../../types';
-import { stripPersonalTokens } from '@archon/paths';
+import { laneEnv } from '@archon/paths';
 import { CURSOR_AGENT_CAPABILITIES } from './capabilities';
 import { parseCursorAgentConfig } from './config';
 
@@ -118,7 +118,7 @@ export class CursorAgentProvider implements IAgentProvider {
     const argv = buildCursorAgentArgv(this.binaryPath, model, cwd);
     // No personal GitHub token names for the cursor-agent child (bdc-xo#5464).
     const env = {
-      ...stripPersonalTokens({ ...process.env, ...(options?.env ?? {}) }),
+      ...laneEnv({ ...process.env, ...(options?.env ?? {}) }),
       ARCHON_GITHUB_NO_PERMISSION_FALLBACK: '1',
     };
     const child = this.spawn(argv, { cwd, env });

@@ -18,8 +18,7 @@ describe('lane environment (bdc-xo#5464)', () => {
     const env = laneEnv({ ...personal, PATH: '/usr/bin', GITHUB_APP_RUN_NODES_ID: '5407122' });
     for (const name of PERSONAL_TOKEN_ENV_NAMES) expect(name in env).toBe(false);
     expect(env.PATH).toBe('/usr/bin');
-    // the builder App identity (not a personal token) must stay for the gh shim
-    expect(env.GITHUB_APP_RUN_NODES_ID).toBe('5407122');
+    expect(env.GITHUB_APP_RUN_NODES_ID).toBeUndefined();
   });
 
   test('laneEnv switches the GitHub permission fallback off', () => {

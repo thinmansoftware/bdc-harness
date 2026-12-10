@@ -546,35 +546,30 @@ nodes:
         exit 1
       fi
       # ---- BEGIN rtw core (byte-identical across lanes; extracted by unit test) ----
-      # Reclaim a repair branch held by another worktree only when every signal says
-      # the holder is dead: not this worktree; every remote_agent_workflow_runs row
-      # for that working_path (fields are '-' when NULL, so none collapse; a NULL
-      # completed_at is refused) is completed, failed, escalated, or cancelled with
-      # completed_at at least RTW_MIN_AGE_SECONDS old (default 600; escalated, failed
-      # and cancelled holders are waived); no observable process cwd under
-      # RTW_PROC_ROOT (default /proc) is the holder or inside it. EVERY observable cwd
-      # holder blocks: start time (after the holder run's started_at) and uid only
-      # label the holder (run_owned, predates_run, foreign_uid), they never excuse it.
-      # A predates_run or foreign_uid holder is refused at once, never waited on.
-      # Skipped: this shell, its ancestors and PID 1. A same-uid entry whose cwd, stat
-      # or status cannot be read makes the scan incomplete and is refused, unless it
-      # started at or before the holder run (a non-dumpable session process). When every
-      # row is terminal and a live cwd is the only blocker, rtw_wait_for_holder_exit
-      # polls every 5 s up to RTW_HOLDER_WAIT_SECONDS (default 120). A clean holder:
-      # if its tip is not an ancestor of FETCH_HEAD, push it to
-      # refs/heads/backup/<branch>-<sha7>-<UTC stamp>, then plain git worktree remove
-      # (git refuses if anything appeared since the status check). A dirty holder is
-      # never removed: rtw_backup_dirty_holder snapshots it through a temporary index,
-      # pushes refs/heads/backup/<branch>-dirty-<sha7>-<UTC stamp>, writes
-      # $ARTIFACTS_DIR/reclaimed-holder/<run id8>/released.json, then detaches the
-      # holder HEAD at the same commit so the branch is free. Then retry the checkout
-      # once. Anything else is refused. Never removes any other worktree. Env
-      # overrides: RTW_RUNS_DB (default /.archon/archon.db), RTW_MIN_AGE_SECONDS
-      # (default 600), RTW_PROC_ROOT (default /proc), RTW_HOLDER_WAIT_SECONDS (default
-      # 120), RTW_CLK_TCK (default getconf CLK_TCK).
+      # Phase 1 reclaims only an idle clean holder whose tip needs no backup.
+      # Keep June's terminal-status, age and live-process gates for that path.
+      # Dirty, divergent and multiply-terminal holders refuse without mutation.
+      # RTW_RUNS_DB is accepted only by an explicitly flagged extracted test core;
+      # real lane environments remove both test-only names before launching.
       rtw_refuse() {
         printf 'repair_target_branch_held: %s is checked out by %s; not reclaimed: %s\n' "$branch" "$holder" "$1"
         printf 'repair_target_branch_held: %s is checked out by %s; not reclaimed: %s\n' "$branch" "$holder" "$1" >&2
+        case "$1" in
+          prior_holder_backup_required|resumed_holder_multiple_terminal_runs)
+            python3 - "$holder" "$branch" "${WORKFLOW_ID:-}" "$rtw_db_out" "$1" <<'PHASE1_HANDOFF'
+      import json, shlex, sys
+      holder, branch, run_id, rows, reason = sys.argv[1:]
+      with open(rows, encoding="utf-8") as stream:
+          holder_ids = sorted(set(line.split("\t")[0] for line in stream if line.strip()))
+      quote = lambda value: chr(39) + value.replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39)) + chr(39)
+      command = "git -C " + quote(holder) + " switch -c " + quote("wip/phase1-holder-" + run_id)
+      data = dict(holder_path=holder, branch=branch, receiving_run_id=run_id, holder_run_ids=holder_ids, reason=reason, command=command, location="inside archon-app-1 as the app user")
+      encoded = "BDC_REPAIR_HOLDER_HANDOFF " + json.dumps(data, sort_keys=True)
+      print(encoded)
+      print(encoded, file=sys.stderr)
+      PHASE1_HANDOFF
+            ;;
+        esac
         rm -f "$err_file" "$rtw_query" "$rtw_db_out" "$rtw_db_err"
         return 1
       }
@@ -815,44 +810,10 @@ nodes:
           waited=$((waited + 5))
         done
       }
-      rtw_json_escape() {
-        printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
-      }
-      rtw_backup_dirty_holder() {
-        local art="${ARTIFACTS_DIR:-}" tip="" idx_dir="" tree="" commit="" sha7="" stamp=""
-        local ref="" lines="" rdir="" rid8=""
-        [ -n "$art" ] || return 1
-        tip=$(git -C "$holder" rev-parse HEAD) || return 1
-        idx_dir=$(mktemp -d) || return 1
-        if ! GIT_INDEX_FILE="$idx_dir/index" git -C "$holder" read-tree "$tip" \
-          || ! GIT_INDEX_FILE="$idx_dir/index" git -C "$holder" add -A -- . \
-          || ! tree=$(GIT_INDEX_FILE="$idx_dir/index" git -C "$holder" write-tree); then
-          rm -rf "$idx_dir"
-          return 1
-        fi
-        rm -rf "$idx_dir"
-        commit=$(git -C "$holder" -c user.name="${CAULDRON_GIT_AUTHOR_NAME:-Thinman Cauldron}" \
-          -c user.email="${CAULDRON_GIT_AUTHOR_EMAIL:-admin@bluedevilcollectibles.com}" \
-          commit-tree "$tree" -p "$tip" -m "rtw dirty holder snapshot of ${branch}") || return 1
-        sha7=$(printf '%s' "$tip" | cut -c1-7)
-        stamp=$(date -u +%Y%m%dT%H%M%SZ)
-        ref="refs/heads/backup/${branch}-dirty-${sha7}-${stamp}"
-        pubg_push "$commit" "${ref#refs/heads/}" || return 1
-        lines=$(git --no-optional-locks -C "$holder" status --porcelain | wc -l | tr -d ' ')
-        rid8=$(printf '%s' "$best_id" | cut -c1-8)
-        rdir="${art}/reclaimed-holder/${rid8:-unknown}"
-        mkdir -p "$rdir" || return 1
-        printf '{"holder":"%s","branch":"%s","tip":"%s","backup_ref":"%s","porcelain_lines":%s,"cleanup":"overnight"}\n' \
-          "$(rtw_json_escape "$holder")" "$(rtw_json_escape "$branch")" "$tip" \
-          "$(rtw_json_escape "$ref")" "${lines:-0}" > "$rdir/released.json" || return 1
-        git -C "$holder" update-ref --no-deref HEAD "$tip" || return 1
-        printf 'repair_target_holder_released: %s detached at %s backup %s\n' "$holder" "$tip" "$ref"
-        return 0
-      }
       rtw_checkout_repair_branch() {
         local branch="$1"
         local err_file rtw_query rtw_db_out rtw_db_err err
-        local checkout_code=0 retry_code=0 ancestor_code=0 rtw_db_code=0 row_seen=0
+        local checkout_code=0 retry_code=0 ancestor_code=0 rtw_db_code=0 row_seen=0 terminal_count=0
         local holder="" rtw_top="" rtw_db="" min_age="" proc_root=""
         local best_id="" best_status="" best_ts="" best_epoch=-1
         local holder_sha="" backup_ref="" sha7="" stamp="" id8=""
@@ -877,7 +838,7 @@ nodes:
           rm -f "$err_file" "$rtw_query" "$rtw_db_out" "$rtw_db_err"
           return "$checkout_code"
         fi
-        holder=$(printf '%s\n' "$err" | sed -nE "s/.* at '([^']*)'.*/\1/p")
+        holder=$(git worktree list --porcelain | awk -v ref="refs/heads/$branch" '/^worktree / { path=substr($0,10) } /^branch / && substr($0,8)==ref { print path }')
         holder=${holder%%$'\n'*}
         if [ -z "$holder" ]; then
           holder="unknown"
@@ -887,7 +848,8 @@ nodes:
         if [ "$holder" = "$rtw_top" ]; then
           rtw_refuse "holder is this worktree" || return
         fi
-        rtw_db="${RTW_RUNS_DB:-/.archon/archon.db}"
+        rtw_db="/.archon/archon.db"
+        if [ "${RTW_TEST_HARNESS:-0}" = 1 ]; then rtw_db="${RTW_RUNS_DB:-$rtw_db}"; fi
         min_age="${RTW_MIN_AGE_SECONDS:-600}"
         cat > "$rtw_query" << 'RTW_BUN'
       import { Database } from "bun:sqlite";
@@ -927,9 +889,15 @@ nodes:
           fi
           rtw_refuse "runs db unreadable" || return
         fi
+        terminal_count=$(awk -F '\t' '$2 ~ /^(completed|failed|escalated|cancelled)$/ { n++ } END { print n+0 }' "$rtw_db_out")
+        if [ "$terminal_count" -gt 1 ]; then
+          rtw_refuse "resumed_holder_multiple_terminal_runs" || return
+        fi
+        terminal_count=0
         while IFS=$'\t' read -r row_id row_status row_completed row_started || [ -n "${row_id:-}" ]; do
           [ -n "${row_id:-}${row_status:-}${row_completed:-}" ] || continue
           row_seen=1
+          terminal_count=$((terminal_count + 1))
           case "$row_status" in
             completed|failed|escalated|cancelled) ;;
             *) rtw_refuse "status ${row_status} is not terminal" || return ;;
@@ -950,7 +918,7 @@ nodes:
           if [ "$rtw_holder_started_ms" -lt 0 ] || [ "$row_started_ms" -lt "$rtw_holder_started_ms" ]; then
             rtw_holder_started_ms=$row_started_ms
           fi
-          if [ "$row_epoch" -gt "$best_epoch" ]; then
+          if [ "$terminal_count" -eq 1 ]; then
             best_epoch=$row_epoch
             best_id=$row_id
             best_status=$row_status
@@ -959,6 +927,9 @@ nodes:
         done < "$rtw_db_out"
         if [ "$row_seen" -eq 0 ]; then
           rtw_refuse "no run row for holder" || return
+        fi
+        if [ "$terminal_count" -gt 1 ]; then
+          rtw_refuse "resumed_holder_multiple_terminal_runs" || return
         fi
         now_epoch=$(date -u +%s)
         row_age=$((now_epoch - best_epoch))
@@ -988,9 +959,7 @@ nodes:
         rtw_collect_skip_pids
         rtw_wait_for_holder_exit || return
         if [ -n "$(git --no-optional-locks -C "$holder" status --porcelain)" ]; then
-          if ! rtw_backup_dirty_holder; then
-            rtw_refuse "worktree is dirty" || return
-          fi
+          rtw_refuse "prior_holder_backup_required" || return
         else
           holder_sha=$(git -C "$holder" rev-parse HEAD)
           backup_ref=""
@@ -1001,12 +970,7 @@ nodes:
             if [ "$ancestor_code" -ne 1 ]; then
               rtw_refuse "could not compare holder tip to FETCH_HEAD" || return
             fi
-            sha7=$(printf '%s' "$holder_sha" | cut -c1-7)
-            stamp=$(date -u +%Y%m%dT%H%M%SZ)
-            backup_ref="refs/heads/backup/${branch}-${sha7}-${stamp}"
-            if ! pubg_push "$holder_sha" "${backup_ref#refs/heads/}"; then
-              rtw_refuse "backup push failed" || return
-            fi
+            rtw_refuse "prior_holder_backup_required" || return
           fi
           if ! git worktree remove "$holder"; then
             rtw_refuse "worktree remove failed" || return
@@ -1029,25 +993,6 @@ nodes:
         fi
       }
       # ---- END rtw core ----
-      # The guarded publisher (pubg core) is defined once, in preflight-github-auth, which saves it
-      # and records its sha256 in its engine-held node output. The first pubg_push call loads a
-      # private copy of the saved core only when its sha256 equals that value; a missing value, a
-      # missing file or a mismatch refuses publication (nothing is written, no retry).
-      pubg_push() {
-        local pf want have copy file="${ARTIFACTS_DIR:-/nonexistent}/evidence/pubg.core.sh"
-        pf=$preflight-github-auth.output
-        want=$(printf '%s\n' "$pf" | sed -n 's/^PUBG_CORE_SHA256=\([0-9a-f]\{64\}\)$/\1/p' | tail -n 1)
-        copy=$(mktemp "${TMPDIR:-/tmp}/pubg-core.XXXXXX") || copy=""
-        if [ -n "$copy" ] && cp "$file" "$copy" 2>/dev/null; then have=$(sha256sum < "$copy" | cut -c1-64); else have=""; fi
-        if [ -z "$want" ] || [ "$have" != "$want" ]; then
-          [ -z "$copy" ] || rm -f "$copy"
-          echo "pubg_refused: publication core unverified (expected sha256 ${want:-missing}, saved core ${have:-missing}); nothing was pushed and the unpublished work was NOT preserved" >&2
-          return 1
-        fi
-        . "$copy"
-        rm -f "$copy"
-        pubg_push "$@"
-      }
       rtw_checkout_repair_branch "$SPEC_REPAIR_BRANCH"
       git fetch origin "+refs/heads/${SPEC_REPAIR_BRANCH}:refs/remotes/origin/${SPEC_REPAIR_BRANCH}"
       git branch --set-upstream-to="origin/${SPEC_REPAIR_BRANCH}" "${SPEC_REPAIR_BRANCH}"
@@ -6627,7 +6572,7 @@ nodes:
       REVIEWER_LOGIN="${OVERSEER_REVIEW_IDENTITY:-thinman-overseer[bot]}"
       resolve_acting_login() {
         if [ -f /app/scripts/github-service-login.ts ]; then
-          bun /app/scripts/github-service-login.ts "${ARCHON_GITHUB_SERVICE:-run_nodes}" 2>/dev/null
+          gh api user --jq .login 2>/dev/null
         else
           gh api user --jq .login 2>/dev/null
         fi
@@ -6727,7 +6672,7 @@ nodes:
         fi
         if [ -z "${ACTING_LOGIN:-}" ]; then
           if [ -f /app/scripts/github-service-login.ts ]; then
-            ACTING_LOGIN="$(bun /app/scripts/github-service-login.ts "${ARCHON_GITHUB_SERVICE:-run_nodes}")" || exit 1
+            ACTING_LOGIN="$(gh api user --jq .login)" || exit 1
           else ACTING_LOGIN="$(gh api user --jq .login)" || exit 1; fi
         fi
         : "${ACTING_LOGIN:?acting login required}"

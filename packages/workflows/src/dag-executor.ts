@@ -1,3 +1,9 @@
+import {
+  readRepairHolderRefusal,
+  validateRepairHolderHandoff,
+  repairHolderDetail,
+} from '@archon/overseer';
+import { DEFAULT_BUILDER_MONITOR_URL } from '@archon/overseer/escalation-delivery';
 /**
  * DAG Workflow Executor
  *
@@ -4595,11 +4601,25 @@ async function executeBashNode(
           scriptPreparationFailed: true,
         });
       }
-      ({ stdout, stderr } = await execFileAsync('bash', [scriptFile], {
-        cwd,
-        timeout,
-        env: subprocessEnv,
-      }));
+      if (workflowRun.workflow_name === 'bdc-feature-development') {
+        if (!deps.runCredentialFreeBashNode) throw new Error('github_bash_boundary_unavailable');
+        ({ stdout, stderr } = await deps.runCredentialFreeBashNode({
+          nodeId: node.id,
+          workflowRun,
+          cwd,
+          artifactsDir,
+          scriptFile,
+          env: subprocessEnv,
+          timeout,
+          checkoutOutput: nodeOutputs.get('checkout-repair-target')?.output ?? '',
+        }));
+      } else {
+        ({ stdout, stderr } = await execFileAsync('bash', [scriptFile], {
+          cwd,
+          timeout,
+          env: subprocessEnv,
+        }));
+      }
     } finally {
       try {
         await unlink(scriptFile);
@@ -4791,6 +4811,25 @@ async function executeBashNode(
     const woId = woIdMatch ? woIdMatch[0] : undefined;
     const exitCode = typeof err.code === 'number' ? err.code : undefined;
 
+    const handoffLines = (err.stdout ?? '')
+      .split(/\r?\n/)
+      .filter(line => line.startsWith('BDC_REPAIR_HOLDER_HANDOFF '));
+    let checkoutHandoff: Record<string, unknown> = {};
+    if (handoffLines.length) {
+      if (
+        handoffLines.length !== 1 ||
+        node.id !== 'checkout-repair-target' ||
+        workflowRun.workflow_name !== 'bdc-feature-development'
+      ) {
+        throw new Error('repair_holder_handoff_source_invalid');
+      }
+      checkoutHandoff = {
+        phase1_repair_holder_handoff: validateRepairHolderHandoff(
+          JSON.parse(handoffLines[0].slice('BDC_REPAIR_HOLDER_HANDOFF '.length)),
+          workflowRun.id
+        ),
+      };
+    }
     const failResult = await handleNodeFailure(
       { store: deps.store, emitter, log: getLog(), logNodeError },
       workflowRun,
@@ -4805,7 +4844,7 @@ async function executeBashNode(
         validatorOutput,
         woId,
         gateResult: { passed: false, nodeType: 'bash', exitCode, isTimeout },
-        extraEventData: { type: 'bash', isTimeout },
+        extraEventData: { type: 'bash', isTimeout, ...checkoutHandoff },
       }
     );
 
@@ -8354,9 +8393,11 @@ async function executeDagWorkflowInternal(
 
   if (runAbort) {
     if (await skipIfStatusChanged('dag.skip_fail_status_changed')) return;
+    const refusal = readRepairHolderRefusal(workflowRun.metadata, workflowRun.id);
+    const refusalDetail = refusal ? '\n' + repairHolderDetail(refusal.handoff) : '';
     const failMsg =
       `DAG workflow '${workflow.name}' aborted: node '${runAbort.nodeId}' failed ` +
-      `(abort_run_on_failure): ${runAbort.reason}`;
+      `(abort_run_on_failure): ${runAbort.reason}${refusalDetail}`;
     const failedOutcome = await makeTerminalOutcome('failed');
     const teardownMd = await finalizeRunTeardown(deps.store, workflowRun);
     try {
@@ -8368,6 +8409,7 @@ async function executeDagWorkflowInternal(
           node_counts: nodeCounts,
           terminal_cause: 'repair_checkout_failed',
           repair_failure_reason: runAbort.reason,
+          ...(refusal ? { phase1_repair_holder_refusal: refusal } : {}),
           failed_nodes: [runAbort.nodeId],
         },
         eventData: {
@@ -8375,6 +8417,7 @@ async function executeDagWorkflowInternal(
           node_counts: nodeCounts,
           terminal_cause: 'repair_checkout_failed',
           repair_failure_reason: runAbort.reason,
+          ...(refusal ? { phase1_repair_holder_refusal: refusal } : {}),
         },
       });
     } catch (dbErr) {
@@ -8399,6 +8442,23 @@ async function executeDagWorkflowInternal(
     await safeSendMessage(platform, conversationId, `\u274c ${failMsg}`, {
       workflowId: workflowRun.id,
     });
+    if (refusal && workflowRun.metadata.overseer_m31_permit === undefined) {
+      const response = await fetch(
+        process.env.BUILDER_MONITOR_WEBHOOK_URL ?? DEFAULT_BUILDER_MONITOR_URL,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            builder: 'Cauldron',
+            wo_id: /\bWO-[A-Z0-9-]+/.exec(workflowRun.user_message)?.[0] ?? 'unknown',
+            run_id: workflowRun.id,
+            action: 'needs_human',
+            detail: repairHolderDetail(refusal.handoff),
+          }),
+        }
+      );
+      if (!response.ok) throw new Error(`repair_holder_abort_monitor_failed:${response.status}`);
+    }
     return;
   }
 
