@@ -108,12 +108,13 @@ describe('provisioner main and the additive environment value', () => {
     expect(getRepoBasePolicy(PROV, 'main', policy)).toEqual({ unattended: true, docsOnly: 'skip' });
     expect(getRepoBasePolicy(PROV, 'staging', policy)).toBeUndefined();
     expect(getRepoBasePolicy(PROV, 'release/x', policy)).toBeUndefined();
-    // every other repository keeps exactly the entries it had
+    // Every repository on this list has an explicit policy entry.
     expect(Object.keys(policy).sort()).toEqual(
       [
         'thinmansoftware/bdc-harness',
         'thinmansoftware/bdc-shopify-app',
         'thinmansoftware/bdc-xo',
+        'thinmansoftware/cgc-pool',
         'thinmansoftware/comicstoreos-provisioner',
         'thinmansoftware/lspro-react',
         'thinmansoftware/receiving-shipping-desk',
@@ -177,23 +178,26 @@ const LIVE_ENV_2026_11_12 =
   '{"thinmansoftware/bdc-harness":{"dev":{"unattended":true,"docs_only":"skip"},"staging":{"unattended":true,"docs_only":"skip"},"main":{"unattended":false,"docs_only":"skip"}},"thinmansoftware/shopops":{"staging":{"unattended":true,"docs_only":"skip"},"master":{"unattended":false,"docs_only":"skip"}},"thinmansoftware/lspro-react":{"dev":{"unattended":true,"docs_only":"skip"},"staging":{"unattended":true,"docs_only":"skip"},"main":{"unattended":false,"docs_only":"skip"},"lspro/comics-integration":{"unattended":true,"docs_only":"skip"}},"thinmansoftware/shopops-storefront":{"staging":{"unattended":true,"docs_only":"skip"},"master":{"unattended":false,"docs_only":"skip"}},"thinmansoftware/bdc-xo":{"main":{"unattended":true,"docs_only":"merge"}},"thinmansoftware/bdc-ci":{"main":{"unattended":false,"docs_only":"skip"}},"thinmansoftware/bdc-shopify-app":{"main":{"unattended":false,"docs_only":"skip"}}}';
 
 describe('additive environment policy admits only the intended additional bases', () => {
+  const CGC = 'thinmansoftware/cgc-pool';
   const PROV = 'thinmansoftware/comicstoreos-provisioner';
   const DESK = 'thinmansoftware/receiving-shipping-desk';
   const V2 = 'thinmansoftware/shopops-v2';
   const liveValue = JSON.parse(LIVE_ENV_2026_11_12) as Record<string, Record<string, unknown>>;
   const effective = resolveMergeRepoPolicy({ rawPolicy: LIVE_ENV_2026_11_12 });
 
-  test('the default adds only provisioner main, desk staging and shopops-v2 to the historical environment', () => {
+  test('the default adds only the reviewed repositories to the historical environment', () => {
     const missing = Object.keys(DEFAULT_MERGE_REPO_POLICY)
       .filter(repo => !Object.hasOwn(liveValue, repo))
       .sort();
-    expect(missing).toEqual([PROV, DESK, V2]);
+    expect(missing).toEqual([CGC, PROV, DESK, V2]);
+    expect(effective[CGC]).toEqual({ main: { unattended: true, docsOnly: 'skip' } });
     expect(Object.keys(DEFAULT_MERGE_REPO_POLICY[PROV] ?? {})).toEqual(['main']);
     expect(DEFAULT_MERGE_REPO_POLICY[PROV]?.main).toEqual({ unattended: true, docsOnly: 'skip' });
   });
 
   test('the effective policy preserves every repository in the historical environment', () => {
     const asLive = JSON.parse(JSON.stringify(effective)) as Record<string, unknown>;
+    delete asLive[CGC];
     delete asLive[PROV];
     delete asLive[DESK];
     delete asLive[V2];
@@ -222,7 +226,7 @@ describe('additive environment policy admits only the intended additional bases'
     ];
     for (const [repo, base] of production)
       expect(getRepoBasePolicy(repo, base, effective)?.unattended ?? false).toBe(false);
-    // Only provisioner main, desk staging and shopops-v2 staging gain unattended coverage.
+    // Only the explicitly reviewed bases gain unattended coverage.
     const unattended = (policyToCheck: typeof effective): string[] =>
       Object.entries(policyToCheck)
         .flatMap(([repo, bases]) =>
@@ -233,6 +237,7 @@ describe('additive environment policy admits only the intended additional bases'
         .sort();
     const live = unattended(parseMergeRepoPolicy(LIVE_ENV_2026_11_12));
     expect(unattended(effective).filter(entry => !live.includes(entry))).toEqual([
+      `${CGC}:main`,
       `${PROV}:main`,
       `${DESK}:staging`,
       `${V2}:staging`,

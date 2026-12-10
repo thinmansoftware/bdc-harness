@@ -1388,7 +1388,42 @@ describe('merge candidate discovery -- unavailable is never silent', () => {
     expect(info?.obj.perRepoBases).toEqual({
       'thinmansoftware/bdc-xo': ['main'],
       'thinmansoftware/bdc-harness': ['dev'],
+      'thinmansoftware/cgc-pool': ['main'],
     });
+  });
+
+  test('an enabled sweep adds CGC Pool main under the effective policy', async () => {
+    const repo = 'thinmansoftware/cgc-pool';
+    const savedRepos = process.env.OVERSEER_MERGE_DISCOVERY_REPOS;
+    const savedPolicy = process.env.MERGE_MANAGER_REPO_POLICY;
+    process.env.OVERSEER_MERGE_DISCOVERY_REPOS = 'thinmansoftware/bdc-xo';
+    process.env.MERGE_MANAGER_REPO_POLICY = '{}';
+    const listed: string[] = [];
+    const { logger } = captureLogger();
+    try {
+      await discoverMergeCandidates(
+        {
+          listOpenPullRequests: async ({ owner, repo, baseBranches }) => {
+            listed.push(`${owner}/${repo}:${baseBranches?.join(',')}`);
+            return [];
+          },
+          findPullRequest: async () => greenEvidence(1),
+        },
+        { logger }
+      );
+      expect(listed).toEqual(['thinmansoftware/bdc-xo:main', `${repo}:main`]);
+      expect(
+        describeDiscoveryConfiguration({
+          ...process.env,
+          MERGE_MANAGER_REPO_POLICY: JSON.stringify({ [repo]: {} }),
+        }).repos
+      ).toEqual([{ owner: 'thinmansoftware', repo: 'bdc-xo' }]);
+    } finally {
+      if (savedRepos === undefined) delete process.env.OVERSEER_MERGE_DISCOVERY_REPOS;
+      else process.env.OVERSEER_MERGE_DISCOVERY_REPOS = savedRepos;
+      if (savedPolicy === undefined) delete process.env.MERGE_MANAGER_REPO_POLICY;
+      else process.env.MERGE_MANAGER_REPO_POLICY = savedPolicy;
+    }
   });
 
   test('a malformed repo policy reports no watched bases (fail closed), never throws', () => {

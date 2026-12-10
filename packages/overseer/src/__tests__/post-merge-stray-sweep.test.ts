@@ -722,6 +722,7 @@ describe.serial('GitHub-derived candidates (merges by any path)', () => {
           'thinmansoftware/bdc-harness',
           'thinmansoftware/bdc-shopify-app',
           'thinmansoftware/bdc-xo',
+          'thinmansoftware/cgc-pool',
           'thinmansoftware/comicstoreos-provisioner',
           'thinmansoftware/lspro-react',
           'thinmansoftware/receiving-shipping-desk',

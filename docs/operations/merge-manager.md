@@ -188,6 +188,46 @@ ssh hetzner-prod 'docker exec archon-app-1 printenv MERGE_MANAGER_REPO_POLICY' |
 
 Expected output: `1`.
 
+## CGC Pool source admission and held recovery
+
+[Chair comment 7586602027](https://github.com/thinmansoftware/cgc-pool/pull/32#issuecomment-7586602027)
+scopes admission to `thinmansoftware/cgc-pool:main`, with the normal Merge Manager gates.
+The default adds only that base, with docs-only merges skipped. An enabled sweep adds the repo
+when its effective unattended bases are exactly `main`. Existing configured targets keep their
+order and a configured CGC Pool target is listed once. A repo-level policy override still wins,
+malformed policy fails closed, and an empty discovery list stays disabled.
+
+CGC Pool's main-branch workflow runs CI, including disposable staging smoke and deploy gate tests.
+The separate [staging host gate](https://github.com/thinmansoftware/cgc-pool/blob/main/deploy/staging/deploy-gate.sh)
+pins the requested release SHA. Deployment, DB apply, production release and operator console
+activation or Access changes require their own authority. [PR 32's source clearance](https://github.com/thinmansoftware/cgc-pool/pull/32#issuecomment-7573637314)
+covers the source merge alone.
+
+This recovery is for `e63161fe-79d9-4a04-84d6-9971a15fab3f`,
+`pr-discovery:thinmansoftware/cgc-pool#32`, head `c39de98dc973ec543c092204812abc5427674af8`.
+It is a terminal `repo_not_allowed` with zero merge attempts, no mutation sent and no merge SHA.
+The queued hold-release receipt `f1320d41-59a9-4c5e-9e1a-ef8f04a42139` at
+`2026-12-10T03:11:06.359Z` applies only to a pending exact-head verdict. The existing transient
+requeue excludes this reason, and ordinary rediscovery deduplicates the existing run and head.
+
+1. After separately authorized admission, read back the running revision, effective
+   `cgc-pool:main` policy and startup discovery `perRepoBases`. Verify that main still has only
+   source CI and that the GitHub App can read the repo. Verify live that PR 32 is open, ready,
+   CLEAN and free of holds, with the same head and base, exact-head Overseer approval and all
+   required checks green. Stop if any evidence has changed or is missing.
+2. Obtain separate XO authorization for a reviewed single-verdict re-arm. There is no supported
+   exact terminal requeue command at this revision. The future action must archive the original
+   receipt and compare-and-set only this verdict using its ID, PR, run, exact head, observed
+   timestamps and terminal reason. Require it to still be the latest verdict for that PR and
+   head, with `flag_merge_ready`, no mutation, no merge SHA and zero attempts. If exactly one
+   row cannot be re-armed, stop. Preserve the approval and head, clear the terminal action fields
+   and deferral, and record a fresh update time so the normal bridge sees a pending, due verdict.
+   Leave the old wake and every other verdict untouched.
+3. Let the incumbent bridge claim and recheck the due verdict under its normal live gates.
+   Read back the exact verdict and GitHub PR. Record either the bridge's skip reason or
+   `merge_executed` and the matching GitHub merge SHA. No recovery or deployment is part of
+   admission preparation.
+
 ## Requeue verdicts stranded by the old behavior
 
 Preview eligible transient skips:
