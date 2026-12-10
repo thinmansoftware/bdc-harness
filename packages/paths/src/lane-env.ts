@@ -67,8 +67,18 @@ export function stripPersonalTokens<T extends Record<string, string | undefined>
  * token names, and with the GitHub permission fallback switched off, so an App 403 fails
  * closed instead of silently retrying as a user.
  */
-export function laneEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  let cleaned = stripPersonalTokens(base);
+export function laneEnv(
+  base: NodeJS.ProcessEnv = process.env,
+  overrides: NodeJS.ProcessEnv = {}
+): NodeJS.ProcessEnv {
+  const overridden = new Set(Object.keys(overrides).map(name => name.toUpperCase()));
+  const inherited =
+    process.platform === 'win32'
+      ? Object.fromEntries(
+          Object.entries(base).filter(([name]) => !overridden.has(name.toUpperCase()))
+        )
+      : base;
+  let cleaned = stripPersonalTokens({ ...inherited, ...overrides });
   if (process.platform === 'win32') {
     // Windows environment names are case-insensitive; Node keeps only the first
     // lexical spelling when both Path and PATH are supplied to a child.

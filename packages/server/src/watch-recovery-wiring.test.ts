@@ -1,4 +1,5 @@
 import { recoveryNetwork } from './watch-recovery-network.fixture';
+import * as ladder from '@archon/smart-cauldron/ladder';
 import { afterEach, beforeEach, expect, test, spyOn } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { getRunArtifactsPath } from '@archon/paths';
@@ -71,7 +72,12 @@ import type { PullRequestEvidence } from '@archon/overseer';
 
 const REPO = 'thinmansoftware/bdc-harness';
 const REMOTE = `https://github.com/${REPO}.git`;
-const WORKFLOW = 'bdc-feature-development';
+// This one-node workflow tests recovery transport, not admission of the reserved
+// main lane. Phase 1 correctly refuses a counterfeit main definition. Keep its
+// isolated ladder binding while the focused Phase 1 suite proves main admission.
+const WORKFLOW = 'watch-recovery-fixture';
+const recoveryLadder = ladder.loadLadder();
+let ladderBinding: ReturnType<typeof spyOn>;
 const SPEC = 'Base branch: dev\n';
 const SPEC_HASH = `sha256:${createHash('sha256').update(SPEC).digest('hex')}`;
 const DOC_SPEC = 'Base branch: dev\nWO Class: DOCUMENTATION-ONLY\n';
@@ -115,6 +121,11 @@ async function sql(statement: string, params: unknown[] = []): Promise<void> {
 }
 
 beforeEach(async () => {
+  ladderBinding = spyOn(ladder, 'loadLadder').mockImplementation(() =>
+    recoveryLadder.map(tier =>
+      tier.name === 'claude' ? { ...tier, workflowName: WORKFLOW } : tier
+    )
+  );
   await closeDatabase();
   resetDatabase();
   home = mkdtempSync(join(tmpdir(), 'watch-recovery-'));
@@ -179,6 +190,7 @@ nodes:
 });
 
 afterEach(async () => {
+  ladderBinding.mockRestore();
   recoveryNetwork.enabled = false;
   await closeDatabase();
   resetDatabase();

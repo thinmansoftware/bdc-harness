@@ -159,3 +159,29 @@ Follow-through source working-file SHA256s (prior table is historical):
 - packages/core/src/workflows/trusted-github-publication.ts: 2ed280914d93a81ce7b44693dd52450abda5d7fb7862cc46d71f58b8b99f5371
 - packages/git/src/github-boundary.ts: 27f08776ba3913b663bd97ab69269e20106660841a1f060cd3d350d7fbbbebe7
 - packages/workflows/src/build-github-write-boundary.test.ts: ee4442e2db5ea2e3776aca83d9535a20dc0dd65f711067e61f386f2108971f7e
+
+## XO-cleared Bash selection and subsequent CI follow-through
+
+XO #4108 comment7601097281 removed only the prior Bash-selection scope blocker. Companion exact head c8280d6698044a08bf9618069eec7f5de4c27e5b is now hosted GREEN: run48658080935 supervised job149551236889 proves all six scenarios, all35 original assertions, and additional absent/unusable/invalid-spec controls; Gitleaks/fire verification/other checks PASS. Local Windows PowerShell5.1.28000.3722 with three discovered Bash applications: old3d444952 source RED exit1; final selection GREEN exit0. Fixture uses valid WO ID and LF valid spec, mocks only external spec fetch, runs real validator, propagates dot-sourced exit status. No SkipSpecGate or live fire. Hashes/commands and log receipts recorded in paired PR body.
+
+Hosted harness dcdfe41a:13/13 selected Phase1,21/21 legacy and531 June checks passed; CodeQL PASS. Subsequent Ubuntu failures were two zero-tier workflow-name assertions; Windows failed obsolete cursor-seat mapping. Fixed test assertions by requiring exact zero/cursor tier identities while keeping fire/climb/escalation bounds, and approved main workflow binding. GREEN138/138 zero-tier and16/16 cursor tests; pushed7fae76e9.
+
+Next Ubuntu job149545722712 (run48656525584) advanced to full monorepo tests and exposed backup-parity Test10 and WATCH_RECOVERY fixtures. Test10 now asserts zero main backup writers, both refusal reasons, age/process gates, retired variant guard and unchanged retired/rta parity:6/6 PASS,417assertions. WATCH_RECOVERY used a counterfeit one-node reserved main, correctly refused by new admission; fixture now has a distinct identity and isolated test-only Claude ladder binding. No production gate is mocked or altered; actual main admission remains proven by the13-case suite. All50 recovery cases PASS,569assertions, including authorization/fencing/invalid-effect/ownership controls. Temporary diagnostics were restored; no production recovery code changed.
+
+Windows job149545875784 exposed case-insensitive Path/PATH override ordering in Codex. Added a failing env regression, then merge request overrides case-insensitively before credential scrub. Providers use this shared helper. GREEN252/252 env/provider tests,646assertions, including both Windows casing orders and token absence. Native Windows pipe fd3/4 limitation also fixed rather than skipped: Windows uses nonce-framed child standard pipes for argv/results only; Linux retains original descriptors. No credentials/permits cross pipes. Existing actual Test9 negative CLI probe is GREEN;9/10/11 notification matrix3/3 PASS,699assertions. Windows CI installs pinned Gitleaks8.30.1 with official release SHA256 d29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e, matching existing Linux CI requirement; no local tool installed. Latest typecheck/lint/hook and future exact-head hosted results recorded in PR.
+
+All source/CI work stays in owned paired drafts, merge-hold, sole writer. No new review seat/round, settings/runtime/credential/rebuild/manual dispatch/ready/merge/watch action. #7471 incumbent review and pilot23Z preserved. Local XO fixture module-cache artifact is untracked/excluded after automatic command review rejected cleanup as blocked by policy; future cache goes into its own tempRoot.
+
+
+Latest follow-through source working-file SHA256s (historical tables above apply to their stated heads):
+
+- .github/workflows/test.yml: 2647d93b35bbcdec57dc4ed6320f9ca4a58d67120e8b8b0042b233bf6dc6f560
+- packages/core/src/workflows/credential-free-bash.ts: 59649851a10e5f2bdec3653a751f0854625be22b037e883c1a9bd5e4e7e348f2
+- packages/paths/src/lane-env.test.ts: 10a96cc5de5391f4fa1bd6ec8fcb4946d669c9f9c91a10216a40a4e7094aefc1
+- packages/paths/src/lane-env.ts: 26e9b185ffaf9fc0ebc8a17b946bedcdee923982cc0cba59fbc48a4a11c9e1eb
+- packages/providers/src/claude/provider.ts: 2b37427077664b452c0ff509a947a853d1ab719507ad475464aeeba73cb7baf9
+- packages/providers/src/codex/provider.ts: 69a98b8ab1042df4d0fc3fe353c64d17321c9baae1c5e8f25bd8002a716d02eb
+- packages/providers/src/community/cursor/provider.ts: 2b4cccaa3d6616af788fe92d2be467eccdeaa31eddb0cc9bd9644b506c1ef9a7
+- packages/providers/src/community/pi/options-translator.ts: fff39275c8b89613044f9813b35df18498bd326fb5dbdd0a5064a66efc905d9b
+- packages/server/src/watch-recovery-wiring.test.ts: a737b83e486a7c29acb0737a5a444ac57e57d75fcee558329f832b8e679a355d
+- packages/workflows/src/repair-target-lane-wiring.test.ts: 189b50c280eca694430eb6c517c7ac7c8be2c1907ce5af56bb89c5d11ca15c5d

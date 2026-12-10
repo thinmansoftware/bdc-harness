@@ -1,5 +1,6 @@
 import { runGitHubServiceCommand } from '../../../../scripts/github-service-exec';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, writeFile, chmod, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, delimiter } from 'node:path';
@@ -132,13 +133,17 @@ export function createCredentialFreeBashRunner(
     const directory = await mkdtemp(join(tmpdir(), 'archon-github-node-'));
     const active = { value: true };
     const python = join(directory, 'request.py');
+    // Native Windows Python has no CRT descriptors for Bash's inherited fd3/4.
+    // Use the same child-owned standard pipes there, with nonce-framed requests.
+    // This transports argv/results only, never a credential or a permit.
+    const ipcPrefix = process.platform === 'win32' ? `ARCHON_GITHUB_REQUEST_${randomUUID()}:` : '';
     const git = Bun.which('git');
     if (!git) throw new Error('github_boundary_git_missing');
     // Local Git operations remain credential-free. Remote operations and gh
     // cross the already-owned subprocess pipes, never a socket or a public API.
     await writeFile(
       python,
-      `import json, os, sys\ncommand = sys.argv[1]\nargs = sys.argv[2:]\nif command == 'git' and (not args or args[0] not in ('push', 'fetch', 'ls-remote')):\n    os.execv(${JSON.stringify(git)}, [${JSON.stringify(git)}] + args)\nif command == 'gh' and '--body-file' in args:\n    i = args.index('--body-file')\n    with open(args[i+1], encoding='utf-8') as stream:\n        body = stream.read()\n    args[i:i+2] = ['--body', body]\nrequest = os.fdopen(3, 'w', closefd=False)\nrequest.write(json.dumps(dict(command=command,args=args)) + '\\n')\nrequest.flush()\nresponse = json.loads(os.fdopen(4, 'r', closefd=False).readline())\nsys.stdout.write(response['stdout'])\nsys.stderr.write(response['stderr'])\nsys.exit(response['code'])\n`
+      `import json, os, sys\ncommand = sys.argv[1]\nargs = sys.argv[2:]\nif command == 'git' and (not args or args[0] not in ('push', 'fetch', 'ls-remote')):\n    os.execv(${JSON.stringify(git)}, [${JSON.stringify(git)}] + args)\nif command == 'gh' and '--body-file' in args:\n    i = args.index('--body-file')\n    with open(args[i+1], encoding='utf-8') as stream:\n        body = stream.read()\n    args[i:i+2] = ['--body', body]\nrequest = os.fdopen(${ipcPrefix ? 1 : 3}, 'w', closefd=False)\nrequest.write(${JSON.stringify(ipcPrefix)} + json.dumps(dict(command=command,args=args)) + '\\n')\nrequest.flush()\nresponse = json.loads(os.fdopen(${ipcPrefix ? 0 : 4}, 'r', closefd=False).readline())\nsys.stdout.write(response['stdout'])\nsys.stderr.write(response['stderr'])\nsys.exit(response['code'])\n`
     );
     for (const command of ['git', 'gh']) {
       const path = join(directory, command);
@@ -455,7 +460,7 @@ export function createCredentialFreeBashRunner(
       }
     };
     try {
-      return await runPipedBash(input, directory, handle, active);
+      return await runPipedBash(input, directory, handle, active, ipcPrefix);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
@@ -466,66 +471,93 @@ async function runPipedBash(
   input: Input,
   wrappers: string,
   handle: (request: Request) => Promise<Reply>,
-  active: { value: boolean }
+  active: { value: boolean },
+  ipcPrefix: string
 ): Promise<{ stdout: string; stderr: string }> {
   return await new Promise((resolve, reject) => {
     const bash = Bun.which('bash', { PATH: input.env.PATH }) ?? 'bash';
     const child = spawn(bash, [input.scriptFile], {
       cwd: input.cwd,
       env: { ...input.env, PATH: `${wrappers}${delimiter}${input.env.PATH ?? ''}` },
-      stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
+      stdio: ipcPrefix ? ['pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
     });
     let stdout = '';
     let stderr = '';
     let buffer = '';
+    let framedOutput = '';
     let queue = Promise.resolve();
     const fail = (error: Error): void => {
       active.value = false;
       child.kill();
       reject(Object.assign(error, { stdout, stderr }));
     };
-    const responsePipe = child.stdio[4] as Writable;
+    const responsePipe = (ipcPrefix ? child.stdin : child.stdio[4]) as Writable;
     responsePipe.on('error', fail);
+    const enqueue = (line: string): void => {
+      queue = queue.then(async () => {
+        let reply: Reply;
+        try {
+          reply = await handle(JSON.parse(line) as Request);
+        } catch (error) {
+          reply = { code: 1, stdout: '', stderr: `${(error as Error).message.split('\n')[0]}\n` };
+        }
+        if (active.value) responsePipe.write(JSON.stringify(reply) + '\n');
+      });
+    };
     const timer = setTimeout(() => {
       active.value = false;
       child.kill();
       reject(Object.assign(new Error('trusted_bash_timed_out'), { killed: true, stdout, stderr }));
     }, input.timeout);
     child.stdout?.on('data', data => {
-      stdout += String(data);
+      if (!ipcPrefix) stdout += String(data);
+      else {
+        framedOutput += String(data);
+        while (framedOutput.length) {
+          const marker = framedOutput.indexOf(ipcPrefix);
+          if (marker < 0) {
+            const keep = Math.min(ipcPrefix.length - 1, framedOutput.length);
+            stdout += framedOutput.slice(0, framedOutput.length - keep);
+            framedOutput = framedOutput.slice(framedOutput.length - keep);
+            break;
+          }
+          stdout += framedOutput.slice(0, marker);
+          framedOutput = framedOutput.slice(marker);
+          const end = framedOutput.indexOf('\n', ipcPrefix.length);
+          if (end < 0) break;
+          enqueue(framedOutput.slice(ipcPrefix.length, end));
+          framedOutput = framedOutput.slice(end + 1);
+        }
+        if (Buffer.byteLength(framedOutput) > 1024 * 1024)
+          fail(new Error('github_boundary_request_limit'));
+      }
       if (Buffer.byteLength(stdout) > 1024 * 1024) fail(new Error('github_boundary_stdout_limit'));
     });
     child.stderr?.on('data', data => {
       stderr += String(data);
       if (Buffer.byteLength(stderr) > 1024 * 1024) fail(new Error('github_boundary_stderr_limit'));
     });
-    (child.stdio[3] as Readable).on('data', data => {
-      buffer += String(data);
-      if (Buffer.byteLength(buffer) > 1024 * 1024) {
-        fail(new Error('github_boundary_request_limit'));
-        return;
-      }
-      let newline: number;
-      while ((newline = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, newline);
-        buffer = buffer.slice(newline + 1);
-        queue = queue.then(async () => {
-          let reply: Reply;
-          try {
-            reply = await handle(JSON.parse(line) as Request);
-          } catch (error) {
-            reply = { code: 1, stdout: '', stderr: `${(error as Error).message.split('\n')[0]}\n` };
-          }
-          if (active.value) responsePipe.write(JSON.stringify(reply) + '\n');
-        });
-      }
-    });
+    if (!ipcPrefix)
+      (child.stdio[3] as Readable).on('data', data => {
+        buffer += String(data);
+        if (Buffer.byteLength(buffer) > 1024 * 1024) {
+          fail(new Error('github_boundary_request_limit'));
+          return;
+        }
+        let newline: number;
+        while ((newline = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, newline);
+          buffer = buffer.slice(newline + 1);
+          enqueue(line);
+        }
+      });
     child.on('error', error => {
       active.value = false;
       clearTimeout(timer);
       reject(error);
     });
     child.on('close', code => {
+      stdout += framedOutput;
       active.value = false;
       clearTimeout(timer);
       if (code === 0) resolve({ stdout, stderr });

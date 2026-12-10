@@ -10,6 +10,15 @@ const personal = {
 };
 
 describe('lane environment (bdc-xo#5464)', () => {
+  test('request environment wins before the credential scrub, including Windows key casing', () => {
+    const env = laneEnv({ PATH: 'from-process' }, { PATH: 'from-request', GH_TOKEN: 'synthetic' });
+    expect(env.PATH).toBe('from-request');
+    expect(env.GH_TOKEN).toBeUndefined();
+    if (process.platform === 'win32') {
+      expect(laneEnv({ Path: 'old' }, { PATH: 'new' }).PATH).toBe('new');
+      expect(laneEnv({ PATH: 'old' }, { Path: 'new' }).PATH).toBe('new');
+    }
+  });
   test('the list names all five personal-token variables', () => {
     expect([...PERSONAL_TOKEN_ENV_NAMES].sort()).toEqual(Object.keys(personal).sort());
   });

@@ -149,6 +149,16 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Install pinned gitleaks for Windows credential-boundary proofs
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'gitleaks-phase1.zip'
+          $destination = Join-Path $env:RUNNER_TEMP 'gitleaks-phase1'
+          Invoke-WebRequest -Uri 'https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip' -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'd29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e') { throw 'gitleaks archive digest mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $destination
+          $destination | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & (Join-Path $destination 'gitleaks.exe') version
+
       - name: Check bundled defaults
         run: bun run check:bundled
 

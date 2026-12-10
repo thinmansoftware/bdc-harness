@@ -981,9 +981,7 @@ export class ClaudeProvider implements IAgentProvider {
 
     // Build subprocess env once (avoids re-logging auth mode per retry)
     const subprocessEnv = buildSubprocessEnv();
-    const env = requestOptions?.env
-      ? laneEnv({ ...subprocessEnv, ...requestOptions.env })
-      : subprocessEnv;
+    const env = requestOptions?.env ? laneEnv(subprocessEnv, requestOptions.env) : subprocessEnv;
 
     // Apply nodeConfig translation once (deterministic, not retry-dependent)
     // We need a throwaway Options to extract warnings from applyNodeConfig,

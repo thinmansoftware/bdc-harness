@@ -148,7 +148,7 @@ function buildCodexEnv(requestEnv: Record<string, string>): Record<string, strin
   );
   // Managed project env intentionally overrides inherited process env for project-scoped execution.
   // No personal GitHub token names reach the Codex CLI or its tools (bdc-xo#5464).
-  const merged = laneEnv({ ...baseEnv, ...requestEnv });
+  const merged = laneEnv(baseEnv, requestEnv);
   return { ...merged, ARCHON_GITHUB_NO_PERMISSION_FALLBACK: '1' };
 }
 

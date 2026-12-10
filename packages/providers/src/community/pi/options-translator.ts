@@ -128,7 +128,7 @@ function buildBashSpawnHook(env: Record<string, string> | undefined): BashSpawnH
   return (context: BashSpawnContext): BashSpawnContext => ({
     ...context,
     env: {
-      ...laneEnv({ ...context.env, ...(env ?? {}) }),
+      ...laneEnv(context.env, env),
       ARCHON_GITHUB_NO_PERMISSION_FALLBACK: '1',
     },
   });
