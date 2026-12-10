@@ -172,6 +172,36 @@ export async function scanPublication(cwd: string, range: string): Promise<void>
   }
 }
 
+/** Only server-owned operation shapes reach Git; operands follow option termination. */
+async function publicationNetworkGit(
+  args: string[],
+  env: NodeJS.ProcessEnv
+): Promise<{ stdout: string; stderr: string }> {
+  if (args[0] === 'ls-remote' && args.length === 3)
+    return execFileAsync('git', ['ls-remote', '--', args[1] ?? '', args[2] ?? ''], { env });
+  if (args[0] === '-C' && args[2] === 'fetch' && args[3] === '--no-tags' && args.length === 6)
+    return execFileAsync('git', ['fetch', '--no-tags', '--', args[4] ?? '', args[5] ?? ''], {
+      cwd: args[1],
+      env,
+    });
+  const lease = /^--force-with-lease=(refs\/heads\/[A-Za-z0-9_./-]+):([0-9a-f]{40})?$/.exec(
+    args[3] ?? ''
+  );
+  if (args[0] === '-C' && args[2] === 'push' && args.length === 6 && lease)
+    return execFileAsync(
+      'git',
+      [
+        'push',
+        `--force-with-lease=${lease[1]}:${lease[2] ?? ''}`,
+        '--',
+        args[4] ?? '',
+        args[5] ?? '',
+      ],
+      { cwd: args[1], env }
+    );
+  throw new Error('github_publication_transport_arguments_refused');
+}
+
 /** No model code, repo config, hooks or command arguments execute with a writer. */
 export async function publishBoundHead(
   scopeInput: PublicationScope,
@@ -202,10 +232,7 @@ export async function publishBoundHead(
     await deps.store.updateWorkflowRun(scope.authority.runId, {
       metadata: { [bindingKey]: scope.target },
     });
-  const networkGit =
-    deps.networkGit ??
-    ((args, env): Promise<{ stdout: string; stderr: string }> =>
-      execFileAsync('git', args, { env }));
+  const networkGit = deps.networkGit ?? publicationNetworkGit;
   const read = await deps.credential(repository, 'read');
   validateScopedGitHubCredential(read, repository, 'read');
   const remoteResult = await networkGit(['ls-remote', remote, ref], credentialGitEnv(read));

@@ -140,3 +140,22 @@ Working-file SHA256 after formatting; exact Git head is recorded in the PR manif
 | packages/workflows/src/repair-holder-teardown.test.ts | 1efdc87947be656d0a44fed0525be9c2bff24c2a492dc044900e0b0d006d75c1 |
 | packages/workflows/src/repair-target-worktree-reclaim.test.ts | 180de32755cf8ec5ac648622899c794ce382ff9c72d51a56994a84d223691940 |
 | scripts/lane-env-guard.test.ts | d6f997256168046a49dab8ec59bc4d180ea7b17ea0cbc3e8a624600034f2be63 |
+
+## Authorized CI follow-through, 2026-12-10
+
+Historical receipt above applies to initial head 02b9a84ef7677e08ff9dfec6628354ada56c61a0; its hashes are not assertions about later source. Pickup #6691 comment7600357211 and scoped escalation7600467086 retain sole ownership.
+
+Hosted Ubuntu RED: job149483727864, run48639180285, 12 PASS / 1 FAIL (913 assertions). Test7:465 expected scanner refusal but repeated-character ghp sample resolved; its entropy is below the real scanner threshold. Replace only synthetic input with nonfunctional high-entropy material; retain real scan and zero-write/mint assertions.
+
+CodeQL RED check149484056897: clone.ts:275 two argument findings; trusted-github-publication.ts:211 dynamic Git arguments; github-boundary.ts:11 canonical URL string construction. Clone now terminates options before operands. Default publication transport admits only fixed ls-remote/fetch/lease-push operation shapes, terminates operands, and reconstructs the validated lease option. Canonical URL validation stays strict; normalization uses fixed replacements rather than interpolated input. No suppressions, scanner exclusions or reduced assertions.
+
+Local self-attested GREEN: `bun test packages/core/src/handlers/clone.test.ts` 45 PASS, 0 FAIL, 76 assertions; checks URL/destination positions and clone option termination. `bun run type-check` PASS. `bun x eslint packages/core/src/workflows/trusted-github-publication.ts packages/core/src/handlers/clone.ts packages/git/src/github-boundary.ts --max-warnings 0` PASS. New hosted head must prove scanner/CodeQL; no local scanner installed.
+
+Companion external scope blocker: job149470006409/run48635328315 fails before firing because fire.ps1:155 collects multiple Bash ApplicationInfo values and :166 invokes all Source paths as one command. Unchanged from landed main, outside explicit routing-only ruling7563311459. Minimal known correction: select exactly one Bash application, preserve fail-closed spec validation, rerun all six existing Windows PowerShell 5.1 supervised scenarios with multiple Bash entries. Owner: bdc-xo Repo Manager via incumbent Blueprint coordinator/XO for scope clearance; no bypass or companion source edit. Companion Gitleaks/fire-run verification PASS. Windows harness job149483858551 remained in progress at diagnosis.
+
+Follow-through source working-file SHA256s (prior table is historical):
+- packages/core/src/handlers/clone.ts: a9ff13224c5503ff46f1069137bfc16faec265e8e85e5b7613a5a788f4544421
+- packages/core/src/handlers/clone.test.ts: 87f2619a421ccb252ebe9136f11d13561204cddd095bdc077cdab380e5c5e1ca
+- packages/core/src/workflows/trusted-github-publication.ts: 2ed280914d93a81ce7b44693dd52450abda5d7fb7862cc46d71f58b8b99f5371
+- packages/git/src/github-boundary.ts: 27f08776ba3913b663bd97ab69269e20106660841a1f060cd3d350d7fbbbebe7
+- packages/workflows/src/build-github-write-boundary.test.ts: ee4442e2db5ea2e3776aca83d9535a20dc0dd65f711067e61f386f2108971f7e

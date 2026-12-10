@@ -272,7 +272,7 @@ export async function cloneRepository(repoUrl: string): Promise<RegisterResult> 
   }
 
   try {
-    await execFileAsync('git', ['clone', cloneUrl, targetPath], { env: cloneEnv });
+    await execFileAsync('git', ['clone', '--', cloneUrl, targetPath], { env: cloneEnv });
     if (workingUrl.startsWith('https://github.com/')) {
       await execFileAsync(
         'git',

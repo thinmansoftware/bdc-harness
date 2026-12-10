@@ -459,7 +459,12 @@ test('phase1_test7_scan_to_push', async () => {
     stale.initial
   );
   const secret = publicationFixture();
-  writeFileSync(join(secret.scope.cwd, 'credential.txt'), `GITHUB_TOKEN=ghp_${'A'.repeat(36)}\n`);
+  // Synthetic, nonfunctional sample with enough entropy for the pinned scanner.
+  // A repeated-character token is below Gitleaks' entropy threshold.
+  writeFileSync(
+    join(secret.scope.cwd, 'credential.txt'),
+    `GITHUB_TOKEN=ghp_${'aB3dE5fG7hJ9kL2mN4pQ6rS8tU0vW1xY3zA5'}\n`
+  );
   git(secret.scope.cwd, 'add', '.');
   git(secret.scope.cwd, 'commit', '-m', 'synthetic-secret');
   await expect(publishBoundHead(secret.scope, secret.deps)).rejects.toThrow();

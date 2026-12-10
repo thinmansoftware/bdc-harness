@@ -8,7 +8,7 @@ export function canonicalGitHubRemote(remote: string): string {
       remote
     );
   if (!match) throw new Error('github_boundary_remote_invalid');
-  return `https://github.com/${match[1]}.git`;
+  return remote.replace(/^git@github\.com:/, 'https://github.com/').replace(/(?:\.git)?$/, '.git');
 }
 
 export async function assertCheckoutGitHubBoundary(
