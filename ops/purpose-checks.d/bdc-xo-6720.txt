@@ -1,0 +1,4 @@
+# WO-HARNESS-OVERSEER-WATCH-RECOVERY-01; source checks only, no runtime exercise authorized.
+actor_reason|/app/packages/server/src/overseer-recovery.ts|recovery_actor_mismatch|1
+guard_refusal|/app/packages/server/src/routes/api.ts|binding.onRefused?.(guarded.error)|1
+permit_replay|/app/packages/server/src/overseer-recovery.ts|persisted_permit_reused|2
