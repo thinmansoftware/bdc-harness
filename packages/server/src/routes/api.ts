@@ -8925,6 +8925,7 @@ export function registerApiRoutes(
           return rows.length === 1 ? (rows[0]?.id ?? null) : null;
         },
       });
+      if (!guarded.ok) binding.onRefused?.(guarded.error);
       return guarded.ok ? guarded.result : null;
     },
     async resume(run, workflow, activate): Promise<void> {
