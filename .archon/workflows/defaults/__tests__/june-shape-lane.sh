@@ -254,13 +254,15 @@ structural() {
   fi
 
   echo "--- Test 12 (parity): the other 12 lanes change only by the Phase 1 first-step refusal ---"
-  if git -C "$REPO_ROOT" cat-file -e 58251246^{commit} 2>/dev/null; then
+  # The admitted build starts after #1670, which already changed two variants.
+  # Compare against that actual merged source, not the older June pin.
+  if git -C "$REPO_ROOT" cat-file -e 0f3f134c^{commit} 2>/dev/null; then
     for lane in $OTHER_LANES; do
       if python3 - "$REPO_ROOT" "$lane" <<'PHASE1_PARITY'
 import pathlib, subprocess, sys
 root, lane = sys.argv[1:]
 path = '.archon/workflows/defaults/' + lane
-before = subprocess.check_output(['git', '-C', root, 'show', '58251246:' + path]).decode().replace('\r', '')
+before = subprocess.check_output(['git', '-C', root, 'show', '0f3f134c:' + path]).decode().replace('\r', '')
 after = (pathlib.Path(root) / path).read_text().replace('\r', '')
 guard = '      echo "lane_unbound_phase1: retired until bound by a later WO" >&2\n      exit 1\n'
 assert after.count(guard) == 1
@@ -270,7 +272,7 @@ PHASE1_PARITY
       then ok "$lane has only the exact first-step refusal"; else bad "$lane changed beyond the Phase 1 guard"; fi
     done
   else
-    bad "dev 58251246 not reachable in this checkout; cannot prove the other lanes are unchanged"
+    bad "admitted dev 0f3f134c not reachable; cannot prove the variant delta"
   fi
 
   echo "--- ASCII only ---"
