@@ -147,6 +147,8 @@ export interface RecoveryFireBinding {
   readonly message: string;
   readonly woId: string;
   readonly revalidate: () => Promise<boolean>;
+  /** A proved admission refusal, distinct from a lost or unbindable result. */
+  readonly onRefused?: (reason: string) => void;
 }
 
 export interface RecoveryGitHubReads {
@@ -439,7 +441,7 @@ async function readCandidate(record: WatchedRunRecord, eventId: string): Promise
     eventId,
     eventTipId: eventTip.id,
     head,
-    project: codebase.name,
+    project: project,
     scopeDigest: digest(authority),
     canResume:
       ['running', 'interrupted'].includes(run.status) ||
@@ -685,6 +687,14 @@ async function reconcileCase(
     row => row.event_type === 'effect_succeeded' || row.event_type === 'effect_reconciled_succeeded'
   );
   if (claim.effect_attempt_state === 'armed' && !claim.completed_at) {
+    // An overlapping handler must not hand off the live owner's case between
+    // arm and dispatch. Expired claims and recorded uncertainty still reconcile.
+    if (
+      !bound.result &&
+      !receipts.some(row => row.event_sequence === 3) &&
+      Date.parse(claim.expires_at) > Date.parse(await clock())
+    )
+      return 'pending';
     if (!receipts.some(row => row.event_sequence === 3)) {
       await appendM31ExecutionOutcomeV2({
         execution_id: proposal.execution_id,
@@ -877,7 +887,6 @@ function matchesProposal(proposal: M31ActionProposalV2, recovery: RecoveryCase):
     proposal.proposal_id === recovery.id &&
     proposal.repository === recovery.repository &&
     proposal.target_digest === recovery.targetDigest &&
-    proposal.actor === ACTOR &&
     proposal.action_kind === (recovery.action === 'repair' ? 'REPAIR' : 'REFIRE') &&
     canonicalStringify(proposal.action_parameters) ===
       canonicalStringify({
@@ -924,6 +933,33 @@ async function executeCase(
   let permit: M31ActionPermitV2 | undefined;
   let armedClaim: ExecutionClaimResponse | undefined;
   let resumeBinding: OverseerResumeBinding | undefined;
+  let fireRefusal: string | undefined;
+
+  const reusePermit = async (): Promise<boolean> => {
+    const receipts = await listM31ExecutionReceiptEventsV2(proposal.execution_id);
+    const issued = receipts[0];
+    if (
+      !issued?.valid_until ||
+      receipts.length >= 3 ||
+      Date.parse(issued.valid_until) <= Date.parse(await clock())
+    )
+      return false;
+    permit = {
+      permit_id: issued.receipt_event_id,
+      proposal_id: proposal.proposal_id,
+      execution_id: proposal.execution_id,
+      repository: proposal.repository,
+      target: proposal.target,
+      target_digest: proposal.target_digest,
+      target_key: proposal.target_key,
+      snapshot_id: proposal.snapshot_id,
+      action_kind: proposal.action_kind,
+      capability: proposal.capability,
+      issued_at: issued.created_at,
+      valid_until: issued.valid_until,
+    };
+    return true;
+  };
 
   const revalidate = async (): Promise<boolean> => {
     const current = await readCandidate(record, candidate.eventId);
@@ -1008,6 +1044,9 @@ async function executeCase(
       woId: recovery.woId,
       message: buildFireMessage(recovery.woId, candidate.project, undefined, spec),
       revalidate,
+      onRefused: reason => {
+        fireRefusal = reason;
+      },
     });
   };
 
@@ -1032,7 +1071,7 @@ async function executeCase(
     onRamp: {
       async startFirstRefire() {
         await fire();
-        return readDispatchResult();
+        return fireRefusal ? result('failed', null, null, fireRefusal) : readDispatchResult();
       },
     },
     conductor: {
@@ -1069,7 +1108,7 @@ async function executeCase(
             },
           },
         });
-        return readDispatchResult();
+        return fireRefusal ? result('failed', null, null, fireRefusal) : readDispatchResult();
       },
     },
   });
@@ -1129,27 +1168,7 @@ async function executeCase(
       },
       gate: {
         async preparePermit() {
-          const receipts = await listM31ExecutionReceiptEventsV2(proposal.execution_id);
-          const issued = receipts[0];
-          if (
-            issued?.valid_until &&
-            receipts.length < 3 &&
-            Date.parse(issued.valid_until) > Date.parse(await clock())
-          ) {
-            permit = {
-              permit_id: issued.receipt_event_id,
-              proposal_id: proposal.proposal_id,
-              execution_id: proposal.execution_id,
-              repository: proposal.repository,
-              target: proposal.target,
-              target_digest: proposal.target_digest,
-              target_key: proposal.target_key,
-              snapshot_id: proposal.snapshot_id,
-              action_kind: proposal.action_kind,
-              capability: proposal.capability,
-              issued_at: issued.created_at,
-              valid_until: issued.valid_until,
-            };
+          if (await reusePermit()) {
             return { ok: true, reason: 'persisted_permit_reused' };
           }
           const prepared = await prepareM31ActionPermitV2(
@@ -1175,6 +1194,15 @@ async function executeCase(
             }
           );
           if (prepared.ok) permit = prepared.permit;
+          // The other handler may have issued this exact proposal's permit
+          // between our read and prepare. Its durable receipt is the authority.
+          if (
+            !prepared.ok &&
+            'failure' in prepared &&
+            prepared.failure === 'proposal_replayed' &&
+            (await reusePermit())
+          )
+            return { ok: true, reason: 'persisted_permit_reused' };
           return {
             ok: prepared.ok,
             reason: prepared.ok
@@ -1404,7 +1432,9 @@ export function createOverseerWatchRecovery(
           ) {
             proposal = await getOrCreateProposal(candidate, recovery);
           }
-          if (proposal && matchesProposal(proposal, recovery)) {
+          if (proposal && proposal.actor !== ACTOR) {
+            reason = 'recovery_actor_mismatch';
+          } else if (proposal && matchesProposal(proposal, recovery)) {
             let claim = await getRecoveryExecutionClaim(claimIdentity(proposal, recovery));
             if (claim && (claim.effect_attempt_state === 'armed' || claim.status === 'completed')) {
               const reconciled = await reconcileCase(proposal, recovery, claim);

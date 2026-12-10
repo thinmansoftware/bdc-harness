@@ -33,6 +33,7 @@ import {
   createRealOctokitClient,
   createRealReadOnlyPatOctokitClient,
   createRealSubmitPullRequestReview,
+  fetchPriorReviewerReview,
   summarizeChecks,
 } from './adapters/github-real-deps';
 import type { ExactHeadPullRequestEvidence } from './adapters/github-real-deps.ts';
@@ -1246,6 +1247,28 @@ export function buildIndeterminateSummary(
 }
 
 /**
+ * bdc-xo #7347: the review coverage lines added to a judged review body. Empty for a result with
+ * no coverage value (INDETERMINATE and deferrals).
+ */
+export function reviewCoverageSummary(
+  result: Pick<
+    PrReviewResult,
+    'review_coverage' | 'coverage_note' | 'prior_review_head_sha' | 'incremental_rule_violation'
+  >
+): string {
+  if (!result.review_coverage) return '';
+  let text = `\nReview coverage: ${result.review_coverage}`;
+  if (result.coverage_note) text += ` (not reviewed: ${result.coverage_note})`;
+  if (result.prior_review_head_sha) {
+    text += `\nRe-review of earlier head ${result.prior_review_head_sha}.`;
+  }
+  if (result.incremental_rule_violation?.length) {
+    text += `\nIncremental rule violation (new blocking finding on code unchanged since the earlier review, no reason given; still blocking): ${result.incremental_rule_violation.join('; ')}`;
+  }
+  return text;
+}
+
+/**
  * Bind WO-2's evaluator into WO-1's injected submit-side reviewer seam.
  * `reviewerIdentity` is specifically the GitHub actor used for custody checks;
  * the model identity is captured separately from the configured model ladder.
@@ -1327,6 +1350,15 @@ export function createRealSubmitDeps(
           // No authorized runtime WO-spec source exists in this repository.
           // Missing criteria is an explicit, recorded degrade path.
           fetchAcceptanceCriteria: async () => null,
+          // bdc-xo #7347: this reviewer's own earlier pass, for an incremental re-review.
+          fetchPriorReview: request =>
+            fetchPriorReviewerReview(octokit, {
+              owner: request.owner,
+              repo: request.repo,
+              prNumber: request.pr_number,
+              headSha: request.head_sha,
+              reviewerLogin: reviewerIdentity,
+            }),
           invokeModel: overrides.invokeModel ?? invokeConfiguredReviewModel,
           ...(work.executionContext
             ? {
@@ -1456,6 +1488,7 @@ export function createRealSubmitDeps(
       if (result.bundleProofUnavailable)
         summary +=
           '\nBundle exclusion unavailable: producer proof missing or untrusted; full diff retained.';
+      summary += reviewCoverageSummary(result);
       // #847: the INDETERMINATE reason code travels to the submit receipt as
       // well as the PR body, so the event store says WHY (usage_limit_until,
       // provider_credits_exhausted, auth_expired) without a container probe.

@@ -195,6 +195,12 @@ export interface TaskmasterState {
   reconciled: boolean;
   /** Last tick on which a budget hold was made visible. */
   lastHoldMonitorTick: number | null;
+  /**
+   * bdc-xo#7195: journal ids whose ungradable reason was already logged in this
+   * process, so a permanently ungradable row is logged once, not every tick.
+   * Pruned when the row leaves the 24-hour grading window.
+   */
+  ungradableLogged: Set<string>;
 }
 
 export function createTaskmasterState(intervalMs: number): TaskmasterState {
@@ -204,6 +210,7 @@ export function createTaskmasterState(intervalMs: number): TaskmasterState {
     pendingConfirm: new Map(),
     reconciled: false,
     lastHoldMonitorTick: null,
+    ungradableLogged: new Set(),
   };
 }
 
@@ -483,6 +490,12 @@ export interface TickResult {
   rejected: number;
   expired: number;
   failed: number;
+  /**
+   * bdc-xo#7195: sent actions that cannot be graded for a known, closed reason
+   * (today only a fire_cauldron row whose cascade record is missing). They stay
+   * ungraded and are re-checked each tick, but they are not tick failures.
+   */
+  ungradable: number;
 }
 
 function sha256(text: string): string {
@@ -921,6 +934,7 @@ export async function defaultListThreads(
         if (issues.length < 100) break;
         if (page === MAX_PAGES_PER_LABEL) {
           log.warn({ repo, label, page }, 'taskmaster.github_page_limit_reached');
+          throw new Error('taskmaster_github_work_sor_incomplete');
         }
       }
     }
@@ -1327,7 +1341,7 @@ export function digestProposal(
   const githubPools =
     github?.pools
       .map(row => {
-        const state = `${row.pool_id}/${row.resource} ${row.remaining}/${row.limit}.`;
+        const state = `${row.pool_id}/${row.resource} remaining ${row.remaining} of ${row.limit}.`;
         if (row.limit > 0 && row.remaining < row.limit * 0.2) {
           return `${state} GITHUB-QUOTA-LOW ${row.pool_id}/${row.resource} (${(github.servicesByPool.get(row.pool_id) ?? []).join(', ')}).`;
         }
@@ -1715,9 +1729,17 @@ async function gradeSentActions(
   getFireRunEvidence: NonNullable<TaskmasterDeps['getFireRunEvidence']>,
   assessRecipient: NonNullable<TaskmasterDeps['assessDispatchRecipient']>,
   cutoverAt: string | null,
-  getPullRequestState: NonNullable<TaskmasterDeps['getPullRequestState']>
-): Promise<number> {
+  getPullRequestState: NonNullable<TaskmasterDeps['getPullRequestState']>,
+  ungradableLogged: Set<string>
+): Promise<{ failures: number; ungradable: number }> {
   let failures = 0;
+  let ungradable = 0;
+  // bdc-xo#7195 R1-F3: forget ids whose rows left the 24-hour grading window,
+  // so the log-once memory stays bounded by the window.
+  if (ungradableLogged.size > 0) {
+    const inWindow = new Set(actions.map(action => action.id));
+    for (const id of ungradableLogged) if (!inWindow.has(id)) ungradableLogged.delete(id);
+  }
   for (const action of actions) {
     if (action.outcome !== 'sent' || action.grade !== null || !action.idempotency_key) continue;
     try {
@@ -1734,7 +1756,26 @@ async function gradeSentActions(
         const woId = proposal.fireEvidence?.woId;
         const cascadeId = proposal.cascadeId;
         if (!woId || !cascadeId) continue;
-        const run = await getFireRunEvidence(woId, cascadeId, proposal.fireEvidence?.project);
+        let run: Awaited<ReturnType<typeof getFireRunEvidence>>;
+        try {
+          run = await getFireRunEvidence(woId, cascadeId, proposal.fireEvidence?.project);
+        } catch (error) {
+          // bdc-xo#7195: a sent fire whose cascade record does not exist cannot
+          // be graded by retrying. Only this read, and only this closed cause,
+          // is ungradable: count it (not as failed), leave the grade null (no new
+          // grade value, no row edit) and log it once per id per process. Any
+          // other error goes to the failure handler below.
+          if (!(error instanceof Error && error.message === 'missing_cascade_record')) throw error;
+          ungradable += 1;
+          if (!ungradableLogged.has(action.id)) {
+            ungradableLogged.add(action.id);
+            log.warn(
+              { journalId: action.id, reason: 'ungradable_missing_cascade_record' },
+              'taskmaster.grade_ungradable'
+            );
+          }
+          continue;
+        }
         const issue = await getIssueEvidence(action.thread_ref, action.created_at);
         const buildingAtMs = issue?.activeStatusAt ? Date.parse(issue.activeStatusAt) : NaN;
         const deadlineMs = action.proof_deadline_at ? Date.parse(action.proof_deadline_at) : NaN;
@@ -1910,7 +1951,7 @@ async function gradeSentActions(
       if (error instanceof GithubRateLimitBackoffError) break;
     }
   }
-  return failures;
+  return { failures, ungradable };
 }
 
 function isRemediationEvidence(value: RemediationEvidence): boolean {
@@ -2368,7 +2409,7 @@ async function runTick(state: TaskmasterState, deps: TaskmasterDeps): Promise<Ti
   }
 
   // Grade previously sent actions against the external SOR.
-  tickFailures += await gradeSentActions(
+  const grading = await gradeSentActions(
     actions24h,
     dal,
     findEffect,
@@ -2378,8 +2419,10 @@ async function runTick(state: TaskmasterState, deps: TaskmasterDeps): Promise<Ti
     getFireRunEvidence,
     assessRecipient,
     cutoverAt,
-    getPullRequestState
+    getPullRequestState,
+    state.ungradableLogged
   );
+  tickFailures += grading.failures;
 
   // M-155 Q3: useful-rate floor with auto-PAUSE. Counted AFTER
   // gradeSentActions so grades written this tick are included. Writing
@@ -2469,6 +2512,7 @@ async function runTick(state: TaskmasterState, deps: TaskmasterDeps): Promise<Ti
     rejected: 0,
     expired: 0,
     failed: 0,
+    ungradable: grading.ungradable,
   };
 
   let rulings: ThreadSnapshot[] = [];
@@ -3540,7 +3584,13 @@ async function runTick(state: TaskmasterState, deps: TaskmasterDeps): Promise<Ti
 
   result.failed = tickFailures;
   result.successful = tickFailures === 0;
-  if (result.successful) recordTickHeartbeat(state.deadman, nowMs);
+  // bdc-xo#7195: the heartbeat is liveness, not success. A tick that reaches
+  // this line ran to completion, so it records the heartbeat even when an
+  // effect or grade failed; failures are reported separately (result.failed,
+  // surfaced as last_tick_failures on GET /api/taskmaster/status). A tick that
+  // throws never gets here and leaves the heartbeat stale. The clock is sampled
+  // here (R1-F5), so the timestamps report completion, not the tick's start.
+  recordTickHeartbeat(state.deadman, now().getTime(), result.successful);
   return result;
 }
 

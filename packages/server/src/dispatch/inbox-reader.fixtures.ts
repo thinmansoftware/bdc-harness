@@ -79,4 +79,18 @@ export const F12 = fixture(
   '{"kind":"overseer_run_report","blocker":"run BLOCKED"}'
 );
 
-export const INBOX_READER_FIXTURES = [F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12];
+// bdc-xo#7211: the Overseer merge notice to the operator mailbox, as
+// mergeReceiptMailboxBody writes it (packages/overseer/src/merge-manager.ts).
+export const MERGE_NOTICE_BODY = [
+  'Merged: https://github.com/thinmansoftware/bdc-harness/pull/1645 (thinmansoftware/bdc-harness#1645) into dev.',
+  'Merge commit: 27f41929a0b1c2d3e4f5061728394a5b6c7d8e9f',
+  'Head: 9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c',
+  'Path: the merge manager, after an exact-head Overseer approval with required checks green.',
+  'No action is needed.',
+].join('\n');
+export const F13 = fixture('5f0c1e7a-7211-4c2e-9a51-6d3b8f2e7211', MERGE_NOTICE_BODY, {
+  task_type: 'agent_message',
+  subject_key: null,
+});
+
+export const INBOX_READER_FIXTURES = [F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, F13];

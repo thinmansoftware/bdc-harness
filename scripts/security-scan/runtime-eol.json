@@ -1,0 +1,12 @@
+{
+  "_vendored_from": "thinmansoftware/bdc-ci@v0.1.5 (2913d74a) scripts/security-scan/runtime-eol.json",
+  "_vendored_edits": "Added these two _vendored keys only; JSON has no comment syntax. runtime-eol.sh reads .node and ignores them.",
+  "_source": "endoflife.date/nodejs",
+  "_fallback_date": "2026-09-23",
+  "node": {
+    "18": "2025-04-30",
+    "20": "2026-04-30",
+    "22": "2027-04-30",
+    "24": "2028-04-30"
+  }
+}

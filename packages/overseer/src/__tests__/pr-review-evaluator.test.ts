@@ -14,8 +14,12 @@ import {
 } from './fixtures/required-check-decisions';
 import {
   createRealFetchExactHeadPullRequestEvidence,
+  COMPARE_FILE_LIMIT,
+  fetchPriorReviewerReview,
+  patchNewSideRanges,
   type RealGitHubOctokitLike,
 } from '../adapters/github-real-deps.ts';
+import { reviewCoverageSummary } from '../pr-review-wiring.ts';
 import {
   inMemoryAttemptCounterStore,
   resetRequiredContextsAttemptCounters,
@@ -1496,5 +1500,497 @@ describe('evidence read failures', () => {
         headSha: input.head_sha,
       })
     ).rejects.toThrow('diff');
+  });
+});
+
+describe('bdc-xo #7347 -- exhaustive pass and incremental re-review', () => {
+  const prior = {
+    head_sha: HEAD_B,
+    summary: '[blocker] src/old.ts:10: earlier finding\nReview coverage: exhaustive',
+    changed_files: ['src/changed.ts'],
+  };
+  const basePromptInput = {
+    request: input,
+    diff: '+ change',
+    checkPartition: { gating: [], nonRequired: [] },
+    acceptanceCriteria: null,
+    fenceMarker: () => 'MARK7347',
+  };
+
+  test('7347-1 the prompt asks for every blocking finding at the head', () => {
+    const prompt = buildReviewPrompt(basePromptInput);
+    expect(prompt).toContain(
+      'Report every blocking issue you can find at this head in this one pass; do not stop at the first.'
+    );
+    expect(prompt).toContain('"review_coverage":"exhaustive|partial"');
+    expect(prompt).toContain('coverage_note');
+  });
+
+  test('7347-2 a reply without a valid coverage value is refused', () => {
+    const reply = (extra: Record<string, unknown>) =>
+      JSON.stringify({ verdict: 'APPROVE', findings: [], reviewed_head_sha: HEAD_A, ...extra });
+    expect(parseReviewVerdict(reply({ review_coverage: 'most' }))).toBeNull();
+    expect(parseReviewVerdict(reply({ review_coverage: 'partial' }))).toBeNull();
+    expect(
+      parseReviewVerdict(reply({ review_coverage: 'partial', coverage_note: '  ' }))
+    ).toBeNull();
+    expect(
+      parseReviewVerdict(
+        JSON.stringify({
+          verdict: 'REQUEST_CHANGES',
+          findings: [{ scope: 'a.ts', severity: 'major', summary: 'x', newly_relevant: '' }],
+          reviewed_head_sha: HEAD_A,
+          review_coverage: 'exhaustive',
+        })
+      )
+    ).toBeNull();
+    expect(parseReviewVerdict(reply({ review_coverage: 'exhaustive' }))?.review_coverage).toBe(
+      'exhaustive'
+    );
+    const partial = parseReviewVerdict(
+      reply({ review_coverage: 'partial', coverage_note: 'vendored files' })
+    );
+    expect(partial?.review_coverage).toBe('partial');
+    expect(partial?.coverage_note).toBe('vendored files');
+    // No value at all is recorded, not refused.
+    expect(parseReviewVerdict(reply({}))?.review_coverage).toBe('unstated');
+  });
+
+  test('7347-3 a re-review prompt carries the prior head, prior findings and the files changed since', async () => {
+    let seen = '';
+    const result = await evaluatePullRequest(
+      input,
+      deps({
+        fetchPriorReview: async () => prior,
+        invokeModel: async (_binary, prompt) => {
+          seen = prompt;
+          return {
+            exitCode: 0,
+            timedOut: false,
+            stdout: JSON.stringify({
+              verdict: 'APPROVE',
+              findings: [],
+              reviewed_head_sha: HEAD_A,
+              review_coverage: 'exhaustive',
+            }),
+          };
+        },
+      })
+    );
+    expect(seen).toContain(`Your earlier review of this pull request was at head ${HEAD_B}.`);
+    expect(seen).toContain('[blocker] src/old.ts:10: earlier finding');
+    expect(seen).toContain('- src/changed.ts');
+    expect(seen).toContain('newly_relevant');
+    expect(result.verdict).toBe('APPROVE');
+    expect(result.review_coverage).toBe('exhaustive');
+    expect(result.prior_review_head_sha).toBe(HEAD_B);
+    expect(result.incremental_rule_violation).toBeUndefined();
+  });
+
+  test('7347-4 a new blocker on an unchanged file with no newly_relevant reason stays blocking and is recorded as a violation', async () => {
+    const result = await evaluatePullRequest(
+      input,
+      deps({
+        fetchPriorReview: async () => prior,
+        invokeModel: async () => ({
+          exitCode: 0,
+          timedOut: false,
+          stdout: JSON.stringify({
+            verdict: 'REQUEST_CHANGES',
+            findings: [
+              { scope: 'src/untouched.ts:5', severity: 'blocker', summary: 'old bug' },
+              { scope: 'src/changed.ts:7', severity: 'major', summary: 'new bug' },
+              {
+                scope: 'src/other.ts:9',
+                severity: 'major',
+                summary: 'old code now reachable',
+                newly_relevant: 'the change calls it',
+              },
+              { scope: 'src/untouched.ts:8', severity: 'minor', summary: 'nit' },
+            ],
+            reviewed_head_sha: HEAD_A,
+            review_coverage: 'exhaustive',
+          }),
+        }),
+      })
+    );
+    expect(result.verdict).toBe('REQUEST_CHANGES');
+    expect(result.findings.map(f => [f.scope, f.severity])).toEqual([
+      ['src/untouched.ts:5', 'blocker'],
+      ['src/changed.ts:7', 'major'],
+      ['src/other.ts:9', 'major'],
+      ['src/untouched.ts:8', 'minor'],
+    ]);
+    expect(result.findings[2].summary).toBe(
+      'old code now reachable (newly relevant: the change calls it)'
+    );
+    expect(result.incremental_rule_violation).toEqual(['src/untouched.ts:5']);
+    expect(Object.keys(result)).not.toContain('newly_relevant');
+  });
+
+  test('7347-5 a first review (no prior row) builds the same prompt as today plus the coverage rule', async () => {
+    const prompts: string[] = [];
+    const capture: PrReviewDeps['invokeModel'] = async (_binary, prompt) => {
+      prompts.push(prompt);
+      return { exitCode: 0, timedOut: false, stdout: output('APPROVE') };
+    };
+    const none = await evaluatePullRequest(input, deps({ invokeModel: capture }));
+    const nullPrior = await evaluatePullRequest(
+      input,
+      deps({ invokeModel: capture, fetchPriorReview: async () => null })
+    );
+    const failedPrior = await evaluatePullRequest(
+      input,
+      deps({
+        invokeModel: capture,
+        fetchPriorReview: async () => {
+          throw new Error('github down');
+        },
+      })
+    );
+    const sameHead = await evaluatePullRequest(
+      input,
+      deps({ invokeModel: capture, fetchPriorReview: async () => ({ ...prior, head_sha: HEAD_A }) })
+    );
+    expect(new Set(prompts).size).toBe(1);
+    expect(prompts[0]).not.toContain('This is a re-review.');
+    expect(prompts[0]).toContain('Report every blocking issue you can find at this head');
+    for (const result of [none, nullPrior, failedPrior, sameHead]) {
+      expect(result.verdict).toBe('APPROVE');
+      expect(result.review_coverage).toBe('unstated');
+      expect(result.prior_review_head_sha).toBeUndefined();
+    }
+  });
+
+  function blockers(...scopes: string[]): PrReviewDeps['invokeModel'] {
+    return async () => ({
+      exitCode: 0,
+      timedOut: false,
+      stdout: JSON.stringify({
+        verdict: 'REQUEST_CHANGES',
+        findings: scopes.map(scope => ({ scope, severity: 'blocker', summary: 'bug' })),
+        reviewed_head_sha: HEAD_A,
+        review_coverage: 'exhaustive',
+      }),
+    });
+  }
+
+  test('7347-12 an unchanged line inside a changed file is not a changed line', async () => {
+    const result = await evaluatePullRequest(
+      input,
+      deps({
+        fetchPriorReview: async () => ({
+          ...prior,
+          changed_lines: { 'src/changed.ts': [[5, 5]] },
+        }),
+        invokeModel: blockers('src/changed.ts:900', 'src/changed.ts:5', 'src/changed.ts'),
+      })
+    );
+    expect(result.verdict).toBe('REQUEST_CHANGES');
+    expect(result.incremental_rule_violation).toEqual(['src/changed.ts:900']);
+    const prompt = buildReviewPrompt({
+      ...basePromptInput,
+      priorReview: {
+        ...prior,
+        changed_lines: {
+          'src/changed.ts': [
+            [5, 5],
+            [8, 12],
+          ],
+        },
+      },
+    });
+    expect(prompt).toContain('- src/changed.ts (lines 5, 8-12)');
+  });
+
+  test('7347-13 re-raising an unfixed earlier finding is not a violation', async () => {
+    const result = await evaluatePullRequest(
+      input,
+      deps({
+        fetchPriorReview: async () => prior,
+        invokeModel: blockers('src/old.ts:10', 'src/old.ts:11'),
+      })
+    );
+    expect(result.findings.map(f => f.scope)).toEqual(['src/old.ts:10', 'src/old.ts:11']);
+    expect(result.incremental_rule_violation).toEqual(['src/old.ts:11']);
+  });
+
+  test('7347-14 rewritten history: whole diff is new and nothing is a violation', async () => {
+    let seen = '';
+    const result = await evaluatePullRequest(
+      input,
+      deps({
+        fetchPriorReview: async () => ({ ...prior, changed_files: [], history_rewritten: true }),
+        invokeModel: async (binary, prompt, context) => {
+          seen = prompt;
+          return blockers('src/untouched.ts:5')(binary, prompt, context);
+        },
+      })
+    );
+    expect(seen).toContain('The branch history was rewritten since that head');
+    expect(seen).toContain('Changed lines since that head: not used; treat every line as changed.');
+    expect(result.verdict).toBe('REQUEST_CHANGES');
+    expect(result.incremental_rule_violation).toBeUndefined();
+    expect(result.prior_review_head_sha).toBe(HEAD_B);
+  });
+
+  test('7347-15 scope forms respect path boundaries and line ranges overlap', async () => {
+    const result = await evaluatePullRequest(
+      input,
+      deps({
+        fetchPriorReview: async () => ({
+          ...prior,
+          changed_files: ['src/a.ts'],
+          changed_lines: { 'src/a.ts': [[5, 5]] },
+        }),
+        invokeModel: blockers(
+          'src/a.ts (line 900)',
+          'src/a.ts.extra:900',
+          'lib/src/a.ts:5',
+          'src/a.ts:1-10',
+          'src/a.ts (lines 4-6)',
+          'src/a.ts#L5',
+          'src/a.ts#L1-L9',
+          'src/a.ts (line 5)',
+          'see src/a.ts',
+          'src/a.ts:6'
+        ),
+      })
+    );
+    expect(result.verdict).toBe('REQUEST_CHANGES');
+    expect(result.findings).toHaveLength(10);
+    expect(result.incremental_rule_violation).toEqual([
+      'src/a.ts (line 900)',
+      'src/a.ts.extra:900',
+      'lib/src/a.ts:5',
+      'src/a.ts:6',
+    ]);
+  });
+
+  test('7347-16 only an exact earlier finding scope is a re-raise', async () => {
+    const result = await evaluatePullRequest(
+      input,
+      deps({
+        fetchPriorReview: async () => ({
+          ...prior,
+          summary:
+            '[blocker] src/old.ts:100: earlier\n[minor] src/old.ts:20: nit\nNote: see src/old.ts:30 later.\nReview coverage: exhaustive',
+        }),
+        invokeModel: blockers('src/old.ts:100', 'src/old.ts:10', 'src/old.ts:20', 'src/old.ts:30'),
+      })
+    );
+    expect(result.incremental_rule_violation).toEqual(['src/old.ts:10', 'src/old.ts:30']);
+  });
+
+  test('7347-17 an earlier review without exhaustive coverage is never used to narrow', async () => {
+    for (const summary of [
+      '[blocker] src/old.ts:10: earlier finding\nReview coverage: partial (not reviewed: src/untouched.ts)',
+      '[blocker] src/old.ts:10: earlier finding\nReview coverage: unstated',
+      '[blocker] src/old.ts:10: earlier finding',
+      'see Review coverage: exhaustive in the docs',
+    ]) {
+      let seen = '';
+      const result = await evaluatePullRequest(
+        input,
+        deps({
+          fetchPriorReview: async () => ({ ...prior, summary }),
+          invokeModel: async (binary, prompt, context) => {
+            seen = prompt;
+            return blockers('src/untouched.ts:5')(binary, prompt, context);
+          },
+        })
+      );
+      expect(seen).toContain(
+        'That earlier review did not record exhaustive coverage, so review the whole diff as new'
+      );
+      expect(seen).not.toContain('only if that older code is newly relevant');
+      expect(result.verdict).toBe('REQUEST_CHANGES');
+      expect(result.incremental_rule_violation).toBeUndefined();
+      expect(result.prior_review_head_sha).toBe(HEAD_B);
+    }
+  });
+
+  test('7347-19 an incomplete change list makes the re-review cover the whole diff', async () => {
+    let seen = '';
+    const result = await evaluatePullRequest(
+      input,
+      deps({
+        fetchPriorReview: async () => ({ ...prior, changed_files: [], changes_incomplete: true }),
+        invokeModel: async (binary, prompt, context) => {
+          seen = prompt;
+          return blockers('src/untouched.ts:5')(binary, prompt, context);
+        },
+      })
+    );
+    expect(seen).toContain(
+      'The list of changes since that head may be incomplete, so review the whole diff as new'
+    );
+    expect(seen).not.toContain('only if that older code is newly relevant');
+    expect(result.verdict).toBe('REQUEST_CHANGES');
+    expect(result.incremental_rule_violation).toBeUndefined();
+  });
+
+  test('7347-6 the prior-review fence refuses a marker the earlier review contains', () => {
+    const markers = ['MARK7347', 'MARK7347', 'CLEAN'];
+    const prompt = buildReviewPrompt({
+      ...basePromptInput,
+      priorReview: { ...prior, summary: 'text with MARK7347 inside' },
+      fenceMarker: () => markers.shift() ?? 'CLEAN',
+    });
+    expect(prompt).toContain('BEGIN PRIOR REVIEW CLEAN');
+    expect(prompt).toContain('END PRIOR REVIEW CLEAN');
+  });
+});
+
+describe('bdc-xo #7347 -- reading the earlier review and reporting coverage', () => {
+  const BOT = 'thinman-overseer[bot]';
+  function octokitWith(
+    reviews: { user: { login: string }; state: string; commit_id: string; body?: string }[],
+    calls: Record<string, unknown>[] = [],
+    status: string | null = 'ahead'
+  ): RealGitHubOctokitLike {
+    return {
+      pulls: {
+        listReviews: async (args: Record<string, unknown>) => {
+          calls.push({ listReviews: args });
+          return { data: reviews };
+        },
+      },
+      repos: {
+        compareCommits: async (args: Record<string, unknown>) => {
+          calls.push({ compareCommits: args });
+          return {
+            data: {
+              ...(status === null ? {} : { status }),
+              files: [
+                { filename: 'src/b.ts', patch: '@@ -1,2 +1,3 @@\n a\n+b\n c\n@@ -40 +41,0 @@\n-x' },
+                { filename: 'src/new-name.ts', previous_filename: 'src/old-name.ts' },
+              ],
+            },
+          };
+        },
+      },
+    } as unknown as RealGitHubOctokitLike;
+  }
+  const req = { owner: 'o', repo: 'r', prNumber: 7, headSha: HEAD_A, reviewerLogin: BOT };
+
+  test("7347-7 the earlier review is this reviewer's latest judged review at another head", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const found = await fetchPriorReviewerReview(
+      octokitWith(
+        [
+          { user: { login: BOT }, state: 'CHANGES_REQUESTED', commit_id: 'c1', body: 'first' },
+          { user: { login: BOT }, state: 'DISMISSED', commit_id: 'c2', body: 'second' },
+          { user: { login: 'someone' }, state: 'APPROVED', commit_id: 'c3', body: 'human' },
+          { user: { login: BOT }, state: 'COMMENTED', commit_id: 'c4', body: 'no verdict' },
+          { user: { login: BOT }, state: 'APPROVED', commit_id: HEAD_A, body: 'same head' },
+        ],
+        calls
+      ),
+      req
+    );
+    expect(found).toEqual({
+      head_sha: 'c2',
+      summary: 'second',
+      changed_files: ['src/b.ts', 'src/new-name.ts', 'src/old-name.ts'],
+      changed_lines: {
+        'src/b.ts': [
+          [2, 2],
+          [41, 41],
+        ],
+      },
+    });
+    expect(calls[1]).toEqual({
+      compareCommits: { owner: 'o', repo: 'r', base: 'c2', head: HEAD_A },
+    });
+  });
+
+  test('7347-8 no earlier judged review means a first review', async () => {
+    const calls: Record<string, unknown>[] = [];
+    const found = await fetchPriorReviewerReview(
+      octokitWith([{ user: { login: BOT }, state: 'APPROVED', commit_id: HEAD_A }], calls),
+      req
+    );
+    expect(found).toBeNull();
+    expect(calls.some(call => 'compareCommits' in call)).toBe(false);
+  });
+
+  test('7347-18 a compare list that may be cut off narrows nothing', async () => {
+    const withFiles = (files: unknown): RealGitHubOctokitLike =>
+      ({
+        pulls: {
+          listReviews: async () => ({
+            data: [{ user: { login: BOT }, state: 'APPROVED', commit_id: 'c1', body: 'old' }],
+          }),
+        },
+        repos: {
+          compareCommits: async () => ({
+            data: { status: 'ahead', ...(files === undefined ? {} : { files }) },
+          }),
+        },
+      }) as unknown as RealGitHubOctokitLike;
+    const many = (n: number) => Array.from({ length: n }, (_, i) => ({ filename: `f${i}.ts` }));
+    expect(COMPARE_FILE_LIMIT).toBe(300);
+    for (const files of [many(COMPARE_FILE_LIMIT), many(COMPARE_FILE_LIMIT + 5), undefined]) {
+      expect(await fetchPriorReviewerReview(withFiles(files), req)).toEqual({
+        head_sha: 'c1',
+        summary: 'old',
+        changed_files: [],
+        changes_incomplete: true,
+      });
+    }
+    const under = await fetchPriorReviewerReview(withFiles(many(COMPARE_FILE_LIMIT - 1)), req);
+    expect(under?.changes_incomplete).toBeUndefined();
+    expect(under?.changed_files).toHaveLength(COMPARE_FILE_LIMIT - 1);
+  });
+
+  test('7347-10 a head that does not descend from the earlier head narrows nothing', async () => {
+    for (const status of ['behind', 'diverged', 'identical', null]) {
+      const found = await fetchPriorReviewerReview(
+        octokitWith(
+          [{ user: { login: BOT }, state: 'CHANGES_REQUESTED', commit_id: 'c1', body: 'old' }],
+          [],
+          status
+        ),
+        req
+      );
+      expect(found).toEqual({
+        head_sha: 'c1',
+        summary: 'old',
+        changed_files: [],
+        history_rewritten: true,
+      });
+    }
+  });
+
+  test('7347-11 only added lines and deletion anchors count; no hunk means the whole file', () => {
+    // Context lines are not changes (round 2): only line 2 was added here.
+    expect(patchNewSideRanges('@@ -1,3 +1,4 @@\n a\n+b\n c\n d')).toEqual([[2, 2]]);
+    // Two hunks, consecutive additions merge, CRLF and the no-newline marker are tolerated.
+    expect(
+      patchNewSideRanges(
+        '@@ -10,4 +12,7 @@ fn\r\n x\r\n+y\r\n+z\r\n w\r\n@@ -40,2 +43,2 @@\n-a\n+b\n c\n\\ No newline at end of file'
+      )
+    ).toEqual([
+      [13, 14],
+      [43, 43],
+    ]);
+    // A pure deletion anchors at the line that now follows it.
+    expect(patchNewSideRanges('@@ -5,3 +4,0 @@\n-a\n-b\n-c')).toEqual([[4, 4]]);
+    expect(patchNewSideRanges('Binary files differ')).toBeNull();
+  });
+
+  test('7347-9 the review body states coverage, the earlier head and any violation', () => {
+    expect(reviewCoverageSummary({})).toBe('');
+    expect(
+      reviewCoverageSummary({
+        review_coverage: 'partial',
+        coverage_note: 'generated files',
+        prior_review_head_sha: HEAD_B,
+        incremental_rule_violation: ['src/x.ts:1', 'src/y.ts:2'],
+      })
+    ).toBe(
+      `\nReview coverage: partial (not reviewed: generated files)\nRe-review of earlier head ${HEAD_B}.\nIncremental rule violation (new blocking finding on code unchanged since the earlier review, no reason given; still blocking): src/x.ts:1; src/y.ts:2`
+    );
   });
 });

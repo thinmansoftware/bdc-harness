@@ -21,6 +21,11 @@ export const taskmasterStatusResponseSchema = z
     last_tick_at: z.string().nullable(),
     headroom_state: z.enum(['OK', 'LOW', 'UNKNOWN']).nullable(),
     effects_last_24h: z.number(),
+    // bdc-xo#7195: optional so older consumers and servers stay valid.
+    // last_tick_at is liveness (last completed tick); these report success.
+    last_tick_failures: z.number().nullable().optional(),
+    last_tick_ungradable: z.number().nullable().optional(),
+    last_successful_tick_at: z.string().nullable().optional(),
   })
   .openapi('TaskmasterStatusResponse');
 

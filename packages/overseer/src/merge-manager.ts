@@ -213,6 +213,59 @@ export function mergeReceiptMailboxBody(input: {
   ].join('\n');
 }
 
+const GITHUB_PR_URL =
+  /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]*)$/;
+
+/**
+ * Operator-mailbox text for a verdict whose merge retries ran out (bdc-xo#7211). It names
+ * the pull request when the evidence or the verdict row's pr_url knows it; otherwise it says
+ * in words that the pull request was not found, never "unknown".
+ */
+export function mergeRetriesExhaustedMailboxBody(input: {
+  readonly ref: PullRequestRef | undefined;
+  readonly prUrl: string | undefined;
+  readonly verdictPrUrl: string | null | undefined;
+  readonly ownerRepo: string | undefined;
+  readonly verdictId: string;
+  readonly woId: string;
+  readonly headSha: string;
+  readonly attempts: number;
+  readonly reason: string;
+}): string {
+  const fromRow = input.ref ? null : GITHUB_PR_URL.exec(input.verdictPrUrl?.trim() ?? '');
+  const ref = fromRow
+    ? { owner: fromRow[1] ?? '', repo: fromRow[2] ?? '', number: Number(fromRow[3]) }
+    : input.ref;
+  let first: string;
+  if (ref) {
+    const url =
+      (fromRow ? fromRow[0] : input.prUrl) ??
+      `https://github.com/${ref.owner}/${ref.repo}/pull/${ref.number}`;
+    first = `Merge retries exhausted: ${sanitizeNoticeField(url)} (${sanitizeNoticeField(
+      `${ref.owner}/${ref.repo}#${ref.number}`
+    )}) was not merged after ${input.attempts} attempts.`;
+  } else {
+    const missing = input.reason.endsWith('open_pr_not_found')
+      ? 'pull request not found open; it may already be merged or closed'
+      : 'pull request could not be identified';
+    const where = [
+      input.prUrl ? `last seen ${input.prUrl}` : null,
+      input.ownerRepo ? `repo ${input.ownerRepo}` : null,
+      `verdict ${input.verdictId}`,
+      input.woId ? `WO ${input.woId}` : null,
+    ]
+      .filter(Boolean)
+      .join(', ');
+    first = `Merge retries exhausted: ${missing} (${sanitizeNoticeField(where)}). It was not merged after ${input.attempts} attempts.`;
+  }
+  return [
+    first,
+    `Head: ${sanitizeNoticeField(input.headSha)}`,
+    `Last reason: ${sanitizeNoticeField(input.reason)}`,
+    'Next action: a person reads the cause in the archon-app-1 logs (merge-coordinator.merge_deferred, and overseer.github_real_deps.review_conflict_lookup_failed for a lookup failure), fixes it, and decides whether the pull request is merged by hand or reviewed again at a new head. The merge manager will not retry this verdict.',
+  ].join('\n');
+}
+
 /** One operator-mailbox message. Never throws; a failure is logged with the channel. */
 export async function sendOperatorMergeNotice(
   createMessage: OperatorMessageSender | undefined,
