@@ -2631,14 +2631,13 @@ describe('Zero-tier fence 3: one climb then stop', () => {
     const zeroWf = tiers.find(t => t.name === 'zero')?.workflowName;
     const cursorWf = tiers.find(t => t.name === 'cursor')?.workflowName;
     const codexWf = tiers.find(t => t.name === 'codex')?.workflowName;
-    const claudeWf = tiers.find(t => t.name === 'claude')?.workflowName;
     const frontierWf = tiers.find(t => t.isFrontier)?.workflowName;
 
     expect(fireCalls.length).toBe(2);
     expect(fireCalls[0]).toBe(zeroWf);
     expect(fireCalls[1]).toBe(cursorWf);
     expect(fireCalls).not.toContain(codexWf);
-    expect(fireCalls).not.toContain(claudeWf);
+    expect(record.attempts.map(attempt => attempt.tier)).toEqual(['zero', 'cursor']);
     expect(fireCalls).not.toContain(frontierWf);
 
     expect(record.status).toBe('blocked');
@@ -2688,14 +2687,13 @@ describe('Zero-tier fence 3: one climb then stop', () => {
     const zeroWf = tiers.find(t => t.name === 'zero')?.workflowName;
     const cursorWf = tiers.find(t => t.name === 'cursor')?.workflowName;
     const codexWf = tiers.find(t => t.name === 'codex')?.workflowName;
-    const claudeWf = tiers.find(t => t.name === 'claude')?.workflowName;
     const frontierWf = tiers.find(t => t.isFrontier)?.workflowName;
 
     expect(fireCalls.length).toBe(2);
     expect(fireCalls[0]).toBe(zeroWf);
     expect(fireCalls[1]).toBe(cursorWf);
     expect(fireCalls).not.toContain(codexWf);
-    expect(fireCalls).not.toContain(claudeWf);
+    expect(record.attempts.map(attempt => attempt.tier)).toEqual(['zero', 'cursor']);
     expect(fireCalls).not.toContain(frontierWf);
 
     expect(record.status).toBe('blocked');

@@ -178,10 +178,10 @@ describe('cursor empty-output guard', () => {
 describe('cursor ladder tier is live', () => {
   // Scenario 4 (edge -- ladder dark): asserted against the REAL config file,
   // not a fixture, so the shipped artifact is what is under test.
-  test('cursor tier exists and is bound to its own workflow', () => {
+  test('cursor tier exists and is bound to the admitted Phase 1 main workflow', () => {
     const tier = ladderConfig.tiers.find(t => t.name === 'cursor');
     expect(tier).toBeDefined();
-    expect(tier?.workflowName).toBe('bdc-feature-development-cursor');
+    expect(tier?.workflowName).toBe('bdc-feature-development');
     expect(tier?.isFrontier).toBe(false);
   });
 
