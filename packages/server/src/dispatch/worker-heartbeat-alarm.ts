@@ -413,6 +413,9 @@ async function runWorkerPagePath(
   }
 }
 
+const LIVENESS_LOG_INTERVAL_MS = 60 * 60 * 1000;
+let lastLivenessLogMs: number | null = null;
+
 /**
  * Evaluate every watched Dispatch worker and post DOWN / UP alarm comments on
  * the configured issue. Reads env config each call. Never throws: per-worker
@@ -445,6 +448,25 @@ export async function runWorkerHeartbeatAlarm(deps: WorkerHeartbeatAlarmDeps): P
     } catch (error) {
       log.error({ err: error }, 'worker_heartbeat_page_path_failed');
     }
+  }
+
+  // Liveness: a healthy pass is otherwise silent, so an outside log watch could
+  // not tell a running alarm from a dead one (bdc-xo #4025). One line per hour.
+  // The clock is read again here, after the page path awaited, so an older
+  // overlapping pass cannot pass for a clock rollback and log a second line.
+  // A logging failure must never stop the comment path below.
+  try {
+    const livenessMs = (deps.now?.() ?? new Date()).getTime();
+    if (
+      lastLivenessLogMs === null ||
+      livenessMs < lastLivenessLogMs ||
+      livenessMs - lastLivenessLogMs >= LIVENESS_LOG_INTERVAL_MS
+    ) {
+      lastLivenessLogMs = livenessMs;
+      log.info({ workers: config.workers.length }, 'worker_heartbeat_alarm_pass');
+    }
+  } catch {
+    // Swallowed on purpose: the alarm itself matters more than its liveness line.
   }
 
   // Comment path (existing GitHub DOWN/UP behavior, unchanged). Skipped unless
