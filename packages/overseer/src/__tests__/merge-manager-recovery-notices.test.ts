@@ -1014,11 +1014,12 @@ describe('WO-HARNESS-MERGE-MANAGER-RECOVERY-01', () => {
     }
   }, 180_000);
 
-  test('Test 7: Policy snapshot is the recovery baseline plus harness dev docs-only and desk staging', () => {
+  test('Test 7: Policy snapshot is the recovery baseline plus reviewed changes', () => {
     // Every entry as it was at bdc-harness dev 0a3c2e30, except:
     // - bdc-harness dev docsOnly (WO-HARNESS-MERGE-MANAGER-RECOVERY-01)
     // - receiving-shipping-desk staging (bdc-xo#5853; staging does not install a Workroom build)
     // - shopops-v2 staging unattended, main a hand merge (acting XO, 2026-12-07)
+    // - cgc-pool main, source merges only (cgc-pool#32, chair comment 7586602027)
     expect(JSON.parse(JSON.stringify(DEFAULT_MERGE_REPO_POLICY))).toEqual({
       'thinmansoftware/bdc-harness': {
         dev: { unattended: true, docsOnly: 'merge' },
@@ -1044,6 +1045,9 @@ describe('WO-HARNESS-MERGE-MANAGER-RECOVERY-01', () => {
       },
       'thinmansoftware/bdc-xo': {
         main: { unattended: true, docsOnly: 'merge' },
+      },
+      'thinmansoftware/cgc-pool': {
+        main: { unattended: true, docsOnly: 'skip' },
       },
       'thinmansoftware/bdc-shopify-app': {
         main: { unattended: false, docsOnly: 'skip' },
