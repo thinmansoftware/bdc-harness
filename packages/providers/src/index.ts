@@ -40,6 +40,9 @@ export {
   OPENROUTER_XAI_REFUSED_REASON,
   OPENROUTER_BACKED_PROVIDER_IDS,
   getOpenRouterXaiRefusal,
+  getOpenRouterMinimaxRefusal,
+  OPENROUTER_MINIMAX_REFUSED_CODE,
+  OPENROUTER_PROVIDER_IGNORE,
   setOpenRouterProviderIdResolver,
 } from './openrouter-guard';
 
