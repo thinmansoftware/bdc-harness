@@ -83,6 +83,7 @@ export interface WorktreeSweepOptions {
   updateEnvStatus?: (envId: string, status: 'active' | 'destroyed') => Promise<void>;
   getLastCommitDateFn?: (worktreePath: string) => Promise<Date | null>;
   hasUncommittedWorkFn?: (worktreePath: string) => Promise<boolean>;
+  pushedStateFn?: (worktreePath: string) => Promise<PushedState>;
   getCanonicalRepoPathFn?: (worktreePath: string) => Promise<string>;
   moveDir?: (from: string, to: string) => Promise<void>;
   pruneWorktree?: (repoPath: string) => Promise<void>;
@@ -346,6 +347,86 @@ async function deleteExpiredQuarantineDirs(params: {
   }
 }
 
+/**
+ * Where a worktree's HEAD stands against the remote copy of its branch
+ * (bdc-xo#6372). `head` and `remoteHead` are full commit ids; `remoteHead` is
+ * null when the branch does not exist on origin. `branch` is null for a
+ * detached HEAD.
+ */
+export interface PushedState {
+  branch: string | null;
+  head: string;
+  remoteHead: string | null;
+}
+
+const FULL_SHA = /^[0-9a-f]{40}$/;
+
+async function defaultPushedState(worktreePath: string): Promise<PushedState> {
+  const { stdout: headOut } = await execFileAsync(
+    'git',
+    ['-C', worktreePath, 'rev-parse', 'HEAD'],
+    {
+      timeout: 30000,
+    }
+  );
+  const head = headOut.trim();
+  let branch: string | null = null;
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['-C', worktreePath, 'symbolic-ref', '--quiet', '--short', 'HEAD'],
+      { timeout: 30000 }
+    );
+    branch = stdout.trim() || null;
+  } catch {
+    branch = null; // detached HEAD
+  }
+  if (!branch) return { branch: null, head, remoteHead: null };
+  // Ask the remote itself, not the local tracking ref: a tracking ref can be stale.
+  const { stdout: remoteOut } = await execFileAsync(
+    'git',
+    ['-C', worktreePath, 'ls-remote', 'origin', `refs/heads/${branch}`],
+    { timeout: 30000 }
+  );
+  const remoteHead = remoteOut.trim().split(/\s+/)[0] || null;
+  return { branch, head, remoteHead };
+}
+
+type EarlyReleaseVerdict =
+  | { release: true; branch: string; head: string }
+  | { release: false; reason: string; error?: string };
+
+/**
+ * Early release inside the grace period (bdc-xo#6372). A terminal run's worktree
+ * keeps holding its branch for the whole grace period, which blocks a repair run
+ * that needs that branch (REPAIR-02 on lspro-react PR 951). Releasing it early
+ * loses nothing only when the tree is clean AND its HEAD is exactly the commit
+ * on origin. Any doubt -- dirty, detached, unpushed, ahead, behind, branch
+ * missing on origin, or a git failure -- keeps the worktree for the grace period.
+ */
+async function checkEarlyRelease(
+  worktreePath: string,
+  hasUncommittedWorkFn: (worktreePath: string) => Promise<boolean>,
+  pushedStateFn: (worktreePath: string) => Promise<PushedState>
+): Promise<EarlyReleaseVerdict> {
+  const workVerdict = await checkUncommittedWork(worktreePath, hasUncommittedWorkFn);
+  if (workVerdict.preserve) {
+    return { release: false, reason: workVerdict.reason, error: workVerdict.error };
+  }
+  let state: PushedState;
+  try {
+    state = await pushedStateFn(worktreePath);
+  } catch (error) {
+    return { release: false, reason: 'push_check_failed', error: (error as Error).message };
+  }
+  if (!FULL_SHA.test(state.head)) return { release: false, reason: 'head_unreadable' };
+  if (!state.branch) return { release: false, reason: 'detached_head' };
+  if (!state.remoteHead) return { release: false, reason: 'branch_not_on_origin' };
+  if (state.remoteHead !== state.head)
+    return { release: false, reason: 'head_differs_from_origin' };
+  return { release: true, branch: state.branch, head: state.head };
+}
+
 function isTerminalStatus(status: WorkflowRunStatus): boolean {
   return TERMINAL_WORKFLOW_STATUSES.includes(status);
 }
@@ -384,6 +465,7 @@ export async function sweepTerminalWorkflowWorktrees(
     opts.getLastCommitDateFn ??
     ((path: string): Promise<Date | null> => getLastCommitDate(toWorktreePath(path)));
   const hasUncommittedWorkFn = opts.hasUncommittedWorkFn ?? defaultHasUncommittedWork;
+  const pushedStateFn = opts.pushedStateFn ?? defaultPushedState;
   const getCanonicalRepoPathFn =
     opts.getCanonicalRepoPathFn ??
     ((path: string): Promise<string> => getCanonicalRepoPath(toWorktreePath(path)));
@@ -644,9 +726,22 @@ export async function sweepTerminalWorkflowWorktrees(
       report.skipped.push({ path: worktreeDir, runId: run.id, reason: 'missing_terminal_at' });
       continue;
     }
+    let earlyRelease = false;
     if (ageMs < gracePeriodMs) {
-      report.skipped.push({ path: worktreeDir, runId: run.id, reason: 'inside_grace_period' });
-      continue;
+      const early = await checkEarlyRelease(worktreeDir, hasUncommittedWorkFn, pushedStateFn);
+      if (!early.release) {
+        report.skipped.push({ path: worktreeDir, runId: run.id, reason: 'inside_grace_period' });
+        getLog().debug(
+          { worktreePath: worktreeDir, runId: run.id, reason: early.reason, error: early.error },
+          'worktree_sweep_early_release_declined'
+        );
+        continue;
+      }
+      earlyRelease = true;
+      getLog().info(
+        { worktreePath: worktreeDir, runId: run.id, branch: early.branch, head: early.head },
+        'worktree_sweep_early_release'
+      );
     }
 
     try {
@@ -655,7 +750,7 @@ export async function sweepTerminalWorkflowWorktrees(
       report.removed.push(worktreeDir);
       report.bytesFreed += bytes;
       getLog().info(
-        { worktreePath: worktreeDir, runId: run.id, bytesFreed: bytes },
+        { worktreePath: worktreeDir, runId: run.id, bytesFreed: bytes, earlyRelease },
         'worktree_sweep_removed'
       );
     } catch (error) {
