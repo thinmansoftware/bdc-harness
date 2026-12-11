@@ -1,3 +1,5 @@
+import { assertCheckoutGitHubBoundary } from '@archon/git';
+import { assertGitHubWriteAdmission } from './reliability/github-write-admission';
 /**
  * Workflow Executor - runs DAG-based workflows
  */
@@ -31,6 +33,7 @@ import {
   decodeGitHubContentsJson,
   parseRepairBaseStdout,
   parseRepairTarget,
+  parseDeclaredTargetRepo,
   PROJECT_MAP_API_PATH,
   repairBaseCommandArgs,
   resolveRunBranchIdentity,
@@ -168,6 +171,12 @@ async function captureRunAuthorityInput(
 ): Promise<RunAuthorityInput> {
   if (!codebaseId) throw new Error('scope_authority_missing: codebaseId');
   if (!baseBranch) throw new Error('scope_authority_missing: baseBranch');
+  if (workflow.name === 'bdc-feature-development') {
+    const target = parseDeclaredTargetRepo(source.specBytes);
+    if (!target) throw new Error('scope_authority_missing: declared target repository');
+    // Repair the legacy origin before serializing authority into any artifact.
+    await assertCheckoutGitHubBoundary(cwd, `https://github.com/${target}.git`);
+  }
   const canonicalRemote = await getRemoteUrl(toRepoPath(cwd));
   if (!canonicalRemote) throw new Error('scope_authority_missing: canonicalRemote');
   const { stdout: branchOutput } = await execFileAsync(
@@ -802,6 +811,11 @@ export async function executeWorkflow(
     activate: () => Promise<WorkflowRun>;
   }
 ): Promise<WorkflowExecutionResult> {
+  try {
+    await assertGitHubWriteAdmission(workflow);
+  } catch (error) {
+    return { success: false, error: (error as Error).message };
+  }
   // Never strip a persisted restriction through a generic provider-wait/recovery entry.
   let isProviderWait = false;
   let preCreatedRunId = '';
@@ -829,6 +843,11 @@ export async function executeWorkflow(
     ...fileConfig,
     envVars: { ...fileConfig.envVars, ...dbEnvVars },
   };
+  try {
+    await assertGitHubWriteAdmission(workflow, config.envVars);
+  } catch (error) {
+    return { success: false, error: (error as Error).message };
+  }
   const configuredCommandFolder = config.commands.folder;
 
   // Auto-detect base branch when not configured. Config takes priority.
@@ -1387,6 +1406,12 @@ export async function executeWorkflow(
     // covers a spec that was only frozen above. Fetch misses stay misses.
     const stampedIdentity = await loadRunBranchIdentity(workflow, cwd, identitySpec, true);
     const stampedMetadata: Record<string, unknown> = { ...stampedIdentity };
+    if (workflow.name === 'bdc-feature-development') {
+      const authority = await deps.store.getRunAuthority(workflowRun.id);
+      if (!authority) throw new Error('github_write_authority_missing');
+      await assertCheckoutGitHubBoundary(cwd, authority.canonicalRemote);
+      stampedMetadata.github_write_boundary_phase = 1;
+    }
     if (workflowRun && Object.keys(stampedMetadata).length > 0) {
       const currentMetadata = workflowRun.metadata ?? {};
       const identityChanged = Object.entries(stampedMetadata).some(

@@ -1,3 +1,4 @@
+import { readRepairHolderRefusal, assertRepairHolderSource } from './repair-holder-refusal';
 import { createLogger } from '@archon/paths';
 import { createAuthenticatedMessage } from '@archon/core/db/dispatch';
 import {
@@ -430,7 +431,23 @@ export async function handleRecord(
     actor,
   });
   let operatorCardId: string | null = null;
-  if (escalation.accepted) {
+  const holderRefusal = readRepairHolderRefusal(record.metadata, record.runId);
+  if (
+    !holderRefusal &&
+    /prior_holder_backup_required|resumed_holder_multiple_terminal_runs/.test(
+      (typeof record.metadata?.error === 'string' ? record.metadata.error : '') + record.reason
+    )
+  ) {
+    throw new Error('repair_holder_handoff_missing');
+  }
+  if (holderRefusal) {
+    const events = await deps.listRunEvents(record.runId);
+    assertRepairHolderSource(
+      holderRefusal,
+      events.find(event => event.id === holderRefusal.source_event_id)
+    );
+  }
+  if (escalation.accepted && !holderRefusal) {
     if (!record.lastEvent?.id || !record.lastEvent.created_at) {
       throw new Error('operator_card_source_event_identity_missing');
     }

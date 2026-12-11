@@ -10,6 +10,15 @@ const personal = {
 };
 
 describe('lane environment (bdc-xo#5464)', () => {
+  test('request environment wins before the credential scrub, including Windows key casing', () => {
+    const env = laneEnv({ PATH: 'from-process' }, { PATH: 'from-request', GH_TOKEN: 'synthetic' });
+    expect(env.PATH).toBe('from-request');
+    expect(env.GH_TOKEN).toBeUndefined();
+    if (process.platform === 'win32') {
+      expect(laneEnv({ Path: 'old' }, { PATH: 'new' }).PATH).toBe('new');
+      expect(laneEnv({ PATH: 'old' }, { Path: 'new' }).PATH).toBe('new');
+    }
+  });
   test('the list names all five personal-token variables', () => {
     expect([...PERSONAL_TOKEN_ENV_NAMES].sort()).toEqual(Object.keys(personal).sort());
   });
@@ -18,8 +27,7 @@ describe('lane environment (bdc-xo#5464)', () => {
     const env = laneEnv({ ...personal, PATH: '/usr/bin', GITHUB_APP_RUN_NODES_ID: '5407122' });
     for (const name of PERSONAL_TOKEN_ENV_NAMES) expect(name in env).toBe(false);
     expect(env.PATH).toBe('/usr/bin');
-    // the builder App identity (not a personal token) must stay for the gh shim
-    expect(env.GITHUB_APP_RUN_NODES_ID).toBe('5407122');
+    expect(env.GITHUB_APP_RUN_NODES_ID).toBeUndefined();
   });
 
   test('laneEnv switches the GitHub permission fallback off', () => {

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Phase 1 retains checkpoint/final/recovery/adoption publication controls; checkout asserts no backup writer.
 # june-shape-lane.sh -- tests for the rebuilt bdc-feature-development lane
 # (WO-HARNESS-JUNE-SHAPE-LANE-REBUILD-01, bdc-xo#6687).
 #
@@ -13,7 +14,7 @@
 # with no code returns to its author). Test 9 lives in manifest-evidence-check.sh and
 # Test 11 in fallback-pr-suppressed.sh.
 # Slice 2 (the guarded publication core, pubg_push): Test 4 and Test 13 (every publication path:
-# checkpoint wip/, checkout-repair-target backup/, commit-and-push plain and lease, open-pr
+# checkpoint wip/, commit-and-push plain and lease, open-pr
 # recovery re-push and adopt push, each with a planted secret, a secret only local tracking refs
 # claim is on the remote, gitleaks absent, a bad ref, a stale lease where the path carries one,
 # and a secret only in a merge result), Test 14 (prompt and doc; the Overseer lookup is a bun test
@@ -181,7 +182,7 @@ structural() {
   assert_eq "outside the pubg core, the only git push is the preflight dry run" 'if ! git push --dry-run origin "HEAD:refs/heads/preflight-auth-probe-$(date +%s)" 2>&1; then' "$(printf '%s\n' "$pushes" | sed 's/^[[:space:]]*//')"
   assert_eq "exactly one PR creation call" "1" "$(printf '%s\n' "$core_free" | grep -cF '$(gh pr create --repo' || true)"
   local id blk
-  for id in checkout-repair-target checkpoint-push commit-and-push open-pr-if-needed; do
+  for id in checkpoint-push commit-and-push open-pr-if-needed; do
     blk=$(node_block "$id")
     assert_eq "$id loads the saved pubg core only after its sha256 check" "1" "$(count_in 'pf=$preflight-github-auth.output' "$blk")"
     assert_eq "$id never sources the saved pubg core file directly" "0" "$(printf '%s\n' "$blk" | grep -cE '^[[:space:]]*(\.|source) .*pubg\.core' || true)"
@@ -189,7 +190,7 @@ structural() {
     if [ "$(count_in 'pubg_push ' "$blk")" -ge 1 ]; then ok "$id publishes through pubg_push"; else bad "$id publishes through pubg_push"; fi
   done
   blk=$(node_block checkout-repair-target)
-  assert_eq "both rtw backup pushes go through pubg_push" "2" "$(printf '%s\n' "$blk" | grep -cE 'pubg_push "\$(commit|holder_sha)" "\$\{(ref|backup_ref)#refs/heads/\}"' || true)"
+  assert_eq "checkout has zero executable backup publishers" "0" "$(printf '%s\n' "$blk" | grep -v '^[[:space:]]*#' | grep -cE 'pubg_push|git push|commit-tree|read-tree' || true)"
   blk=$(node_block checkpoint-push)
   assert_eq "a refused checkpoint push ends the run (abort_run_on_failure)" "1" "$(count_in 'abort_run_on_failure: true' "$blk")"
   blk=$(node_block commit-and-push)
@@ -252,13 +253,26 @@ structural() {
     bad "dev 58251246 not reachable; cannot prove record-wo-completion-candidate unchanged"
   fi
 
-  echo "--- Test 12 (parity): the other 12 lane files are byte-identical to dev 58251246 ---"
-  if git -C "$REPO_ROOT" cat-file -e 58251246^{commit} 2>/dev/null; then
+  echo "--- Test 12 (parity): the other 12 lanes change only by the Phase 1 first-step refusal ---"
+  # The admitted build starts after #1670, which already changed two variants.
+  # Compare against that actual merged source, not the older June pin.
+  if git -C "$REPO_ROOT" cat-file -e 0f3f134c^{commit} 2>/dev/null; then
     for lane in $OTHER_LANES; do
-      if git -C "$REPO_ROOT" diff --quiet 58251246 -- ".archon/workflows/defaults/$lane"; then ok "$lane unchanged"; else bad "$lane changed since 58251246"; fi
+      if python3 - "$REPO_ROOT" "$lane" <<'PHASE1_PARITY'
+import pathlib, subprocess, sys
+root, lane = sys.argv[1:]
+path = '.archon/workflows/defaults/' + lane
+before = subprocess.check_output(['git', '-C', root, 'show', '0f3f134c:' + path]).decode().replace('\r', '')
+after = (pathlib.Path(root) / path).read_text().replace('\r', '')
+guard = '      echo "lane_unbound_phase1: retired until bound by a later WO" >&2\n      exit 1\n'
+assert after.count(guard) == 1
+assert after.index(guard) == after.index('    bash: |\n') + len('    bash: |\n')
+assert after.replace(guard, '', 1) == before
+PHASE1_PARITY
+      then ok "$lane has only the exact first-step refusal"; else bad "$lane changed beyond the Phase 1 guard"; fi
     done
   else
-    bad "dev 58251246 not reachable in this checkout; cannot prove the other lanes are unchanged"
+    bad "admitted dev 0f3f134c not reachable; cannot prove the variant delta"
   fi
 
   echo "--- ASCII only ---"

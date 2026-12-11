@@ -6,7 +6,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 
 const REPO_ROOT = join(import.meta.dir, '..', '..', '..');
-const CODEX_LANE = join(REPO_ROOT, '.archon/workflows/defaults/bdc-feature-development-codex.yaml');
+const CODEX_LANE = join(REPO_ROOT, '.archon/workflows/defaults/bdc-feature-development.yaml');
 
 function extractRtwCore(yaml: string): string {
   const begin = '# ---- BEGIN rtw core';
@@ -195,6 +195,8 @@ function runCheckout(fixture: Fixture, dbPath: string): RunResult {
   git(['fetch', 'origin', 'refs/heads/feat/x'], fixture.caller);
   const script = `set -euo pipefail\n${RTW_CORE}\nrtw_checkout_repair_branch "$1"\n`;
   return bash(script, fixture.caller, ['feat/x'], {
+    RTW_TEST_HARNESS: '1',
+    WORKFLOW_ID: 'receiving-fixture',
     RTW_RUNS_DB: dbPath,
     RTW_PROC_ROOT: fixture.procRoot,
     RTW_HOLDER_WAIT_SECONDS: '0',
@@ -338,7 +340,7 @@ describe('repair-target worktree reclaim', () => {
     expect(worktrees(fixture.caller)).toContain(holder);
   }, 30000);
 
-  it('Test 8d: an unpushed commit is backed up before reclaim', () => {
+  it('Test 8d: an unpushed holder commit refuses without backup or reclaim', () => {
     const fixture = makeFixture({ hold: true, withOther: false });
     roots.push(fixture.root);
     const holder = holderPath(fixture.holder);
@@ -355,17 +357,13 @@ describe('repair-target worktree reclaim', () => {
       },
     ]);
     const result = runCheckout(fixture, fixture.dbPath);
-    if (result.exitCode !== 0) throw new Error(show(result));
-    expect(result.stdout).toContain('backup_branch:');
-    expect(worktrees(fixture.caller)).not.toContain(holder);
-    const refs = git(['show-ref'], fixture.origin);
-    const sha7 = holderSha.slice(0, 7);
-    const matched = refs
-      .split('\n')
-      .find(line =>
-        new RegExp(`^${holderSha} refs/heads/backup/feat/x-${sha7}-[0-9]{8}T[0-9]{6}Z$`).test(line)
-      );
-    expect(matched, refs).toBeTruthy();
+    expect(result.exitCode, show(result)).toBe(1);
+    expect(result.stdout).toContain('prior_holder_backup_required');
+    expect(result.stderr).toContain('prior_holder_backup_required');
+    expect(result.stdout).toContain('BDC_REPAIR_HOLDER_HANDOFF ');
+    expect(worktrees(fixture.caller)).toContain(holder);
+    expect(git(['rev-parse', 'HEAD'], holder).trim()).toBe(holderSha);
+    expect(git(['show-ref'], fixture.origin)).not.toContain('refs/heads/backup/');
   }, 30000);
 
   it('Test 9: idempotent checkout does not reclaim and leaves the other worktree', () => {
@@ -405,10 +403,11 @@ describe('repair-target worktree reclaim', () => {
       },
     ]);
     const result = runCheckout(fixture, fixture.dbPath);
-    if (result.exitCode !== 0) throw new Error(show(result));
-    expect(result.stdout).toContain('repair_target_worktree_reclaimed:');
-    expect(result.stdout).not.toContain('completed_at is only');
-    expect(worktrees(fixture.caller)).not.toContain(holder);
+    expect(result.exitCode, show(result)).toBe(1);
+    expect(result.stdout).toContain('resumed_holder_multiple_terminal_runs');
+    expect(result.stdout).toContain('older-completed-row');
+    expect(result.stdout).toContain('abcd1234ef567890');
+    expect(worktrees(fixture.caller)).toContain(holder);
   }, 30000);
 
   it('Test 4: a completed holder 15s old stays age-gated and prints the reason on STDERR', () => {
@@ -466,7 +465,7 @@ describe('repair-target worktree reclaim', () => {
     ]);
     const result = runCheckout(fixture, fixture.dbPath);
     expect(result.exitCode, show(result)).toBe(1);
-    expect(result.stderr).toContain('worktree is dirty');
+    expect(result.stderr).toContain('prior_holder_backup_required');
     expect(worktrees(fixture.caller)).toContain(holder);
   }, 30000);
 });

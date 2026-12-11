@@ -1,3 +1,4 @@
+import { createCredentialFreeBashRunner } from './credential-free-bash';
 /**
  * WorkflowStore adapter -- bridges @archon/core DB modules to the
  * IWorkflowStore trait defined in @archon/workflows.
@@ -113,8 +114,10 @@ export function createWorkflowStore(): IWorkflowStore {
  * Single construction point -- avoids duplicating the wiring across callers.
  */
 export function createWorkflowDeps(): WorkflowDeps {
+  const store = createWorkflowStore();
   return {
-    store: createWorkflowStore(),
+    store,
+    runCredentialFreeBashNode: createCredentialFreeBashRunner(store),
     getAgentProvider,
     loadConfig: loadMergedConfig,
     // bdc-xo#7161: a run the executor freezes itself (no dispatch-time source)

@@ -28,9 +28,32 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Verified bundle producer
         run: /usr/bin/python3 -I scripts/ci/verified-bundle-proof.py
+
+      - name: Install pinned gitleaks for credential-boundary proofs
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gitleaks.tar.gz" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          chmod 755 "$RUNNER_TEMP/gitleaks"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/gitleaks" version
+
+      - name: Phase 1 credential-boundary stops
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$BASE_SHA" ]; then
+            git fetch --no-tags origin "$BASE_SHA"
+            count=$(git show "$BASE_SHA:packages/workflows/package.json" | grep -c 'build-github-write-boundary.test.ts' || true)
+            echo "Baseline suite registration: $count (initial WO baseline was 0; absence is RED, not a passing case)"
+          fi
+          bash -c 'unset CLAUDECODE AGENT REPL_ID; exec bun test --timeout 30000 --test-name-pattern=phase1_ ./packages/workflows/src/build-github-write-boundary.test.ts'
+          bash -c 'unset CLAUDECODE AGENT REPL_ID; exec bun test --timeout 60000 ./packages/workflows/src/repair-target-worktree-reclaim.test.ts ./packages/workflows/src/repair-holder-teardown.test.ts'
+          bash .archon/workflows/defaults/__tests__/june-shape-lane.sh
 
       - name: Check bundled defaults (ordinary CI only)
         run: bun run check:bundled
@@ -125,6 +148,16 @@ jobs:
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
+
+      - name: Install pinned gitleaks for Windows credential-boundary proofs
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'gitleaks-phase1.zip'
+          $destination = Join-Path $env:RUNNER_TEMP 'gitleaks-phase1'
+          Invoke-WebRequest -Uri 'https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip' -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'd29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e') { throw 'gitleaks archive digest mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $destination
+          $destination | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & (Join-Path $destination 'gitleaks.exe') version
 
       - name: Check bundled defaults
         run: bun run check:bundled

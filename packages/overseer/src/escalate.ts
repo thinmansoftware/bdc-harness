@@ -35,6 +35,7 @@ import { UNOWNED_RESPONSIBLE_ACTOR } from '@archon/core/db/dispatch-routing';
 import { createLogger } from '@archon/paths';
 import {
   buildOperatorCard,
+  deriveOperatorCardId,
   OPERATOR_CARD_IDENTITY_VERSION,
   type ActionableEventIdentity,
   type OperatorCardPayload,
@@ -118,6 +119,58 @@ export async function runEscalation(
   deps: EscalationDeps = {}
 ): Promise<OperatorCardRecord> {
   if (!context.woId) throw new Error('operator_card_identity_invalid:wo_id');
+  const holderRefusal =
+    context.errorClass === 'worktree_collision' &&
+    /not reclaimed: (prior_holder_backup_required|resumed_holder_multiple_terminal_runs)/.test(
+      decision.reason
+    );
+  if (holderRefusal) {
+    const identity: ActionableEventIdentity = {
+      identity_version: OPERATOR_CARD_IDENTITY_VERSION,
+      source_event_id: source.sourceEventId,
+      run_id: runId,
+      wo_id: context.woId,
+      event_type: source.eventType,
+      step_name: source.stepName,
+      event_created_at: source.eventCreatedAt,
+      error_class: context.errorClass,
+    };
+    const previous = await getOperatorCard(deriveOperatorCardId(identity));
+    if (previous) {
+      const priorPayload = previous.card.payload as unknown as OperatorCardPayload;
+      const replay = buildOperatorCard(identity, {
+        ...priorPayload,
+        repository: textValue(context.repository) ?? 'thinmansoftware/bdc-harness',
+        branch: textValue(context.branch),
+        pr_url: textValue(context.prUrl),
+        pr_number: numberValue(context.prNumber),
+        head_sha: textValue(context.headSha),
+        base_branch: textValue(context.baseBranch),
+        base_sha: textValue(context.baseSha),
+        checks: objectValue(context.checks),
+        mergeability: textValue(context.mergeability) ?? 'unknown',
+        blocker: decision.reason,
+        mechanical_evidence: {
+          node_id: context.nodeId ?? null,
+          validator_output: context.validatorOutput ?? null,
+        },
+        recovery_attempted: objectValue(context.recoveryAttempted),
+        proposed_remediation: { steps: context.remediation ?? [] },
+        required_ruling: textValue(context.requiredRuling),
+        evidence_links: objectValue(context.evidenceLinks),
+        lifecycle_classification: textValue(context.lifecycleClassification) ?? 'recovery',
+        governance_classification:
+          textValue(context.governanceClassification) ?? 'information-only',
+        next_permitted_action:
+          textValue(context.nextPermittedAction) ?? priorPayload.next_permitted_action,
+        responsible_actor: textValue(context.responsibleActor) ?? priorPayload.responsible_actor,
+      });
+      if (replay.payload_digest !== previous.card.payload_digest) {
+        throw new Error('operator_card_digest_conflict');
+      }
+      return previous.card;
+    }
+  }
   // WO-HARNESS-OVERSEER-OWNER-ROUTING-01: off (default) never calls the
   // resolver and leaves the payload byte-identical; shadow records the
   // resolution only; on also derives the actor and next action from it.
