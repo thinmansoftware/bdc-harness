@@ -23,6 +23,7 @@ import {
   githubNudgeEnabled,
   githubToken,
   isTaskmasterBlockerReport,
+  parseCoordinatorRoutes,
   isTaskmasterMailbox,
   isTaskmasterSelfPause,
   postGithubIssueComment,
@@ -1500,6 +1501,141 @@ describe('duty officer clock', () => {
       deps.postResult as unknown as { mock: { calls: unknown[][] } }
     ).mock.calls.find(c => (c[0] as { id: string }).id === 'br-2')![0] as { result_body: string };
     expect(JSON.parse(br2Finish.result_body).disposition).toBe('taskmaster_blocker_report_relayed');
+  });
+});
+
+describe('blocker report coordinator routing (bdc-xo#7261)', () => {
+  const ENV = 'DUTY_OFFICER_COORDINATOR_ROUTES_JSON';
+  let saved: string | undefined;
+  beforeEach(() => {
+    saved = process.env[ENV];
+  });
+  afterEach(() => {
+    if (saved === undefined) delete process.env[ENV];
+    else process.env[ENV] = saved;
+  });
+
+  function blockerReport(id: string, issueNumber: number): DispatchMessage {
+    return message({
+      id,
+      sender: 'taskmaster',
+      sender_principal_id: 'system:taskmaster',
+      task_type: 'agent_message',
+      idempotency_key: `tm:blocker_report:gh:thinmansoftware/bdc-xo#${issueNumber}:7`,
+      subject_key: `gh:thinmansoftware/bdc-xo#${issueNumber}`,
+      body:
+        'Blocker report (P1): "WO-Z-01 fix" -- owner: UNASSIGNED. Blocked: no named blocker. ' +
+        `State: labelled blocked for 3h. https://github.com/thinmansoftware/bdc-xo/issues/${issueNumber}`,
+    });
+  }
+
+  function relayCalls(
+    deps: DutyOfficerClockDeps
+  ): { recipient: string; idempotency_key: string }[] {
+    return (
+      deps.createAuthenticatedMessage as unknown as { mock: { calls: unknown[][] } }
+    ).mock.calls.map(c => c[1] as { recipient: string; idempotency_key: string });
+  }
+
+  function finishBody(deps: DutyOfficerClockDeps, id: string): Record<string, unknown> {
+    const call = (deps.postResult as unknown as { mock: { calls: unknown[][] } }).mock.calls.find(
+      c => (c[0] as { id: string }).id === id
+    );
+    return JSON.parse((call![0] as { result_body: string }).result_body) as Record<string, unknown>;
+  }
+
+  test('a report whose WO carries one routed label goes to that coordinator mailbox, once', async () => {
+    process.env[ENV] = '{"repo:shopops":"coord-shopops"}';
+    const deps = fakeDeps([blockerReport('rt-1', 3001)]);
+    const reads: unknown[] = [];
+    deps.getIssueLabels = mock(async issue => {
+      reads.push(issue);
+      return ['wo', 'Repo:ShopOps', 'status:blocked'];
+    });
+
+    await tickDutyOfficerClock(deps);
+    await tickDutyOfficerClock(deps);
+
+    expect(relayCalls(deps)).toHaveLength(1);
+    expect(relayCalls(deps)[0].recipient).toBe('coord-shopops');
+    expect(relayCalls(deps)[0].idempotency_key).toBe('do-clock-escalation:rt-1');
+    expect(reads[0]).toEqual({ owner: 'thinmansoftware', repo: 'bdc-xo', number: 3001 });
+    const result = finishBody(deps, 'rt-1');
+    expect(result.disposition).toBe('taskmaster_blocker_report_relayed');
+    expect(result.routed_to).toBe('coord-shopops');
+    expect(result.matched_label).toBe('repo:shopops');
+    expect(result.fallback_reason).toBeNull();
+  });
+
+  test('no matching label, a failed label read, or no table each fall back to the XO', async () => {
+    const cases: {
+      env: string | undefined;
+      labels: () => Promise<string[]>;
+      reason: string;
+    }[] = [
+      {
+        env: '{"repo:shopops":"coord-shopops"}',
+        labels: async () => ['wo', 'repo:lspro-react'],
+        reason: 'no_matching_label',
+      },
+      {
+        env: '{"repo:shopops":"coord-shopops"}',
+        labels: async () => {
+          throw new Error('duty_officer_github_http_502');
+        },
+        reason: 'labels_unreadable',
+      },
+      { env: undefined, labels: async () => ['repo:shopops'], reason: 'no_routes' },
+    ];
+    for (const [index, item] of cases.entries()) {
+      if (item.env === undefined) delete process.env[ENV];
+      else process.env[ENV] = item.env;
+      const id = `fb-${index}`;
+      const deps = fakeDeps([blockerReport(id, 3100 + index)]);
+      deps.getIssueLabels = mock(item.labels);
+      await tickDutyOfficerClock(deps);
+      expect(relayCalls(deps)).toHaveLength(1);
+      expect(relayCalls(deps)[0].recipient).toBe('xo');
+      expect(finishBody(deps, id).fallback_reason).toBe(item.reason);
+    }
+  });
+
+  test('labels matching two coordinators go to the XO as ambiguous', async () => {
+    process.env[ENV] = '{"repo:shopops":"coord-shopops","repo:lspro-react":"coord-lspro"}';
+    const deps = fakeDeps([blockerReport('amb-1', 3200)]);
+    deps.getIssueLabels = mock(async () => ['repo:shopops', 'repo:lspro-react']);
+    await tickDutyOfficerClock(deps);
+    expect(relayCalls(deps)[0].recipient).toBe('xo');
+    expect(finishBody(deps, 'amb-1').fallback_reason).toBe('ambiguous_labels');
+  });
+
+  test('the route table fails closed as a whole', () => {
+    expect(parseCoordinatorRoutes(undefined).size).toBe(0);
+    expect(parseCoordinatorRoutes('  ').size).toBe(0);
+    expect(parseCoordinatorRoutes('{"repo:shopops":"coord-shopops"}').get('repo:shopops')).toBe(
+      'coord-shopops'
+    );
+    // Each of these rejects the WHOLE table, including the valid entry.
+    for (const raw of [
+      'not json',
+      '["coord-shopops"]',
+      '{"repo:shopops":"coord-shopops","repo:x":"major-build"}',
+      '{"repo:shopops":"coord-shopops","repo:x":"xo"}',
+      '{"repo:shopops":"coord-shopops"," ":"coord-x"}',
+      '{"repo:shopops":"coord-shopops","Repo:ShopOps":"coord-other"}',
+      '{"repo:shopops":"coord-shopops","repo:x":7}',
+    ]) {
+      expect(parseCoordinatorRoutes(raw).size).toBe(0);
+    }
+  });
+
+  test('a report without a label reader keeps going to the XO', async () => {
+    process.env[ENV] = '{"repo:shopops":"coord-shopops"}';
+    const deps = fakeDeps([blockerReport('nr-1', 3300)]);
+    delete deps.getIssueLabels;
+    await tickDutyOfficerClock(deps);
+    expect(relayCalls(deps)[0].recipient).toBe('xo');
+    expect(finishBody(deps, 'nr-1').fallback_reason).toBe('no_label_reader');
   });
 });
 
