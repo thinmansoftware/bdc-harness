@@ -33,6 +33,17 @@ describe('default merge repo policy -- staging lineages', () => {
     expect(unattendedBasesForRepo(desk, policy)).toEqual(['staging']);
   });
 
+  test('shopops-v2 merges unattended only on staging; main stays a hand merge', () => {
+    const v2 = 'thinmansoftware/shopops-v2';
+    expect(getRepoBasePolicy(v2, 'staging', policy)).toEqual({
+      unattended: true,
+      docsOnly: 'skip',
+    });
+    expect(getRepoBasePolicy(v2, 'main', policy)).toEqual({ unattended: false, docsOnly: 'skip' });
+    expect(getRepoBasePolicy(v2, 'feat/req-01-foundation', policy)).toBeUndefined();
+    expect(unattendedBasesForRepo(v2, policy)).toEqual(['staging']);
+  });
+
   test('lspro-react keeps dev unattended and shopops-storefront is a known repo', () => {
     expect(getRepoBasePolicy('thinmansoftware/lspro-react', 'dev', policy)?.unattended).toBe(true);
     expect(hasRepoPolicyEntry('thinmansoftware/shopops-storefront', policy)).toBe(true);
@@ -108,6 +119,7 @@ describe('provisioner main and the additive environment value', () => {
         'thinmansoftware/receiving-shipping-desk',
         'thinmansoftware/shopops',
         'thinmansoftware/shopops-storefront',
+        'thinmansoftware/shopops-v2',
       ].sort()
     );
   });
@@ -167,14 +179,15 @@ const LIVE_ENV_2026_11_12 =
 describe('additive environment policy admits only the intended additional bases', () => {
   const PROV = 'thinmansoftware/comicstoreos-provisioner';
   const DESK = 'thinmansoftware/receiving-shipping-desk';
+  const V2 = 'thinmansoftware/shopops-v2';
   const liveValue = JSON.parse(LIVE_ENV_2026_11_12) as Record<string, Record<string, unknown>>;
   const effective = resolveMergeRepoPolicy({ rawPolicy: LIVE_ENV_2026_11_12 });
 
-  test('the default adds only provisioner main and desk staging to the historical environment', () => {
+  test('the default adds only provisioner main, desk staging and shopops-v2 to the historical environment', () => {
     const missing = Object.keys(DEFAULT_MERGE_REPO_POLICY)
       .filter(repo => !Object.hasOwn(liveValue, repo))
       .sort();
-    expect(missing).toEqual([PROV, DESK]);
+    expect(missing).toEqual([PROV, DESK, V2]);
     expect(Object.keys(DEFAULT_MERGE_REPO_POLICY[PROV] ?? {})).toEqual(['main']);
     expect(DEFAULT_MERGE_REPO_POLICY[PROV]?.main).toEqual({ unattended: true, docsOnly: 'skip' });
   });
@@ -183,6 +196,7 @@ describe('additive environment policy admits only the intended additional bases'
     const asLive = JSON.parse(JSON.stringify(effective)) as Record<string, unknown>;
     delete asLive[PROV];
     delete asLive[DESK];
+    delete asLive[V2];
     // Re-express the live value in the parsed shape (docs_only -> docsOnly) and compare repo by repo.
     for (const [repo, bases] of Object.entries(liveValue)) {
       const expected = Object.fromEntries(
@@ -204,10 +218,11 @@ describe('additive environment policy admits only the intended additional bases'
       ['thinmansoftware/lspro-react', 'release/ce'],
       ['thinmansoftware/bdc-harness', 'main'],
       ['thinmansoftware/bdc-shopify-app', 'main'],
+      [V2, 'main'],
     ];
     for (const [repo, base] of production)
       expect(getRepoBasePolicy(repo, base, effective)?.unattended ?? false).toBe(false);
-    // Only provisioner main and desk staging gain unattended coverage.
+    // Only provisioner main, desk staging and shopops-v2 staging gain unattended coverage.
     const unattended = (policyToCheck: typeof effective): string[] =>
       Object.entries(policyToCheck)
         .flatMap(([repo, bases]) =>
@@ -220,6 +235,7 @@ describe('additive environment policy admits only the intended additional bases'
     expect(unattended(effective).filter(entry => !live.includes(entry))).toEqual([
       `${PROV}:main`,
       `${DESK}:staging`,
+      `${V2}:staging`,
     ]);
   });
 });

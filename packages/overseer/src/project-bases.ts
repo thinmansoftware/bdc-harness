@@ -24,6 +24,7 @@ export const PROJECT_BASES: Readonly<Record<string, string>> = {
   'thinmansoftware/scout-service': 'staging',
   'thinmansoftware/receiving-shipping-desk': 'staging',
   'thinmansoftware/whats-that-tee-time': 'staging',
+  'thinmansoftware/shopops-v2': 'staging',
   'thinmansoftware/bdc-harness': 'dev',
   'thinmansoftware/bdc-xo': 'main',
   'thinmansoftware/bdc-ci': 'main',

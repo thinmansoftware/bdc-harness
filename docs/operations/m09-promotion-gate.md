@@ -4,7 +4,7 @@ Motion M-09 (docs/board/motions/M-20260710-09-deploy-governance-staging-free-boa
 
 ## Which repositories and bases
 
-`COVERED_PRODUCTION_BASES`: shopops-storefront `master`, shopops `master`, lspro-react `main` and `release/ce`, bdc-harness `main`, bdc-shopify-app `main`. The guard test `production_bases_match_merge_policy` keeps this table and `DEFAULT_MERGE_REPO_POLICY` (every base the merge manager never merges unattended) identical.
+`COVERED_PRODUCTION_BASES`: shopops-storefront `master`, shopops `master`, lspro-react `main` and `release/ce`, bdc-harness `main`, bdc-shopify-app `main`, shopops-v2 `main`. The guard test `production_bases_match_merge_policy` keeps this table and `DEFAULT_MERGE_REPO_POLICY` (every base the merge manager never merges unattended) identical.
 
 ## When it runs
 

@@ -96,6 +96,38 @@ function assertWriteRepo(repo: string): void {
   }
 }
 
+const ISSUE_PAGE_SIZE = 100;
+const ISSUE_PAGE_LIMIT = 10;
+
+// Reads every page of one label-scoped issue query. More than ISSUE_PAGE_LIMIT full
+// pages is an observation error rather than a silently partial list. A page that
+// repeats an issue number already read (the list shifted between page reads) is
+// also an observation error, so a shifted list can never hide the open alarm.
+async function listIssuesPaged(
+  deps: SecurityDetectorDeps,
+  repo: string,
+  token: string,
+  query: string
+): Promise<Issue[]> {
+  const all: Issue[] = [];
+  const seen = new Set<number>();
+  for (let page = 1; page <= ISSUE_PAGE_LIMIT; page += 1) {
+    const rows = await request<Issue[]>(
+      deps,
+      repo,
+      `/repos/${repo}/issues?${query}&per_page=${ISSUE_PAGE_SIZE}&page=${page}`,
+      token
+    );
+    for (const row of rows) {
+      if (seen.has(row.number)) throw new Error('duty_officer_issue_list_overlap');
+      seen.add(row.number);
+    }
+    all.push(...rows);
+    if (rows.length < ISSUE_PAGE_SIZE) return all;
+  }
+  throw new Error('duty_officer_issue_list_truncated');
+}
+
 async function request<T>(
   deps: SecurityDetectorDeps,
   repo: string,
@@ -349,7 +381,6 @@ export async function runSecurityDetector(
     return result;
   }
 
-  let issues: Issue[] = [];
   let detector: Issue | undefined;
   let reports: Issue[] = [];
   const comments = new Map<number, Comment[]>();
@@ -385,22 +416,33 @@ export async function runSecurityDetector(
         }
       }
     }
-    issues = await request<Issue[]>(
-      deps,
-      repo,
-      `/repos/${repo}/issues?state=all&per_page=100`,
-      token
-    );
-    reports = issues
+    // Detector lookup first, report lookup second: a truncated report lookup still
+    // leaves the open alarm as the marker home (WO-HARNESS-SECURITY-DETECTOR-ALARM-LOOKUP-01).
+    const findAlarm = (rows: Issue[]): Issue | undefined =>
+      rows.find(
+        issue =>
+          issue.state !== 'closed' &&
+          issueLabels(issue).includes('security-detector') &&
+          issue.body?.includes(DETECTOR_MARKER)
+      );
+    const detectorQuery = 'labels=security-detector&state=open';
+    const detectorIssues = await listIssuesPaged(deps, repo, token, detectorQuery);
+    detector = findAlarm(detectorIssues);
+    // A list that shrinks between page reads can move the alarm back onto a page
+    // already read, with no repeated number to show it, and two reads can miss it
+    // the same way. So a multipage lookup that found no alarm is read once more: an
+    // alarm found on the repeat is used, and otherwise no new alarm is opened from
+    // a multipage list at all -- it is an observation error.
+    if (!detector && detectorIssues.length >= ISSUE_PAGE_SIZE) {
+      const repeat = await listIssuesPaged(deps, repo, token, detectorQuery);
+      detector = findAlarm(repeat);
+      if (!detector) throw new Error('duty_officer_issue_list_shifted');
+    }
+    const reportIssues = await listIssuesPaged(deps, repo, token, 'labels=security-scan&state=all');
+    reports = reportIssues
       .filter(issue => REPORT_TITLE.test(issue.title) && !issue.body?.includes(DETECTOR_MARKER))
       .filter(issue => issueLabels(issue).includes('security-scan'))
       .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
-    detector = issues.find(
-      issue =>
-        issue.state !== 'closed' &&
-        issueLabels(issue).includes('security-detector') &&
-        issue.body?.includes(DETECTOR_MARKER)
-    );
     const currentWeek = isoWeekUtc(now);
     if (now >= mondaySixUtc(now) && !reports.some(issue => issue.title.endsWith(currentWeek))) {
       result.reasons.push({ code: 'report_missing', detail: currentWeek });
