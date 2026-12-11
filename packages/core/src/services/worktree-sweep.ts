@@ -88,7 +88,11 @@ export interface WorktreeSweepOptions {
   moveDir?: (from: string, to: string) => Promise<void>;
   pruneWorktree?: (repoPath: string) => Promise<void>;
   removeQuarantineDir?: (path: string) => Promise<void>;
-  destroyWorktree?: (worktreePath: string) => Promise<void>;
+  /**
+   * `force: false` is used for an early release: git then refuses to remove a
+   * worktree that became dirty after the release check, instead of deleting it.
+   */
+  destroyWorktree?: (worktreePath: string, options: { force: boolean }) => Promise<void>;
 }
 
 function defaultWorkspacesRoot(): string {
@@ -439,8 +443,11 @@ function completedAtAgeMs(completedAt: string | Date | null, now: Date): number 
   return now.getTime() - timestamp;
 }
 
-async function defaultDestroyWorktree(worktreePath: string): Promise<void> {
-  await getIsolationProvider().destroy(worktreePath, { force: true });
+async function defaultDestroyWorktree(
+  worktreePath: string,
+  options: { force: boolean }
+): Promise<void> {
+  await getIsolationProvider().destroy(worktreePath, { force: options.force });
 }
 
 async function defaultPruneWorktree(repoPath: string): Promise<void> {
@@ -502,7 +509,13 @@ export async function sweepTerminalWorkflowWorktrees(
   const [runs, environments] = await Promise.all([listRuns(), listActiveEnvironments()]);
   const runsByPath = new Map<string, WorktreeSweepRun>();
   for (const run of runs) {
-    if (run.working_path) runsByPath.set(resolve(run.working_path), run);
+    if (!run.working_path) continue;
+    const key = resolve(run.working_path);
+    // Several runs can share one path, and listRuns has no ordering. A nonterminal
+    // run owns the path, so it must never be hidden behind a terminal row for it.
+    const existing = runsByPath.get(key);
+    if (existing && !isTerminalStatus(existing.status) && isTerminalStatus(run.status)) continue;
+    runsByPath.set(key, run);
   }
   const envsByPath = new Map<string, WorktreeSweepEnvironment>();
   for (const env of environments) {
@@ -727,8 +740,14 @@ export async function sweepTerminalWorkflowWorktrees(
       continue;
     }
     let earlyRelease = false;
+    let earlyHead: string | null = null;
     if (ageMs < gracePeriodMs) {
-      const early = await checkEarlyRelease(worktreeDir, hasUncommittedWorkFn, pushedStateFn);
+      const env = envsByPath.get(normalizedPath);
+      const early: EarlyReleaseVerdict =
+        env &&
+        (await hasActiveSessionForEnvironment(env.id, getConversationsUsingEnv, getActiveSession))
+          ? { release: false, reason: 'env_has_active_session' }
+          : await checkEarlyRelease(worktreeDir, hasUncommittedWorkFn, pushedStateFn);
       if (!early.release) {
         report.skipped.push({ path: worktreeDir, runId: run.id, reason: 'inside_grace_period' });
         getLog().debug(
@@ -738,6 +757,7 @@ export async function sweepTerminalWorkflowWorktrees(
         continue;
       }
       earlyRelease = true;
+      earlyHead = early.head;
       getLog().info(
         { worktreePath: worktreeDir, runId: run.id, branch: early.branch, head: early.head },
         'worktree_sweep_early_release'
@@ -746,7 +766,30 @@ export async function sweepTerminalWorkflowWorktrees(
 
     try {
       const bytes = await directorySize(worktreeDir);
-      await destroyWorktree(worktreeDir);
+      if (earlyRelease) {
+        // The first check ran before a network call and the size walk; revalidate
+        // right before removal so work written in between is never deleted.
+        const recheck = await checkEarlyRelease(worktreeDir, hasUncommittedWorkFn, pushedStateFn);
+        if (!recheck.release || recheck.head !== earlyHead) {
+          report.skipped.push({
+            path: worktreeDir,
+            runId: run.id,
+            reason: 'early_release_revalidation_failed',
+          });
+          getLog().info(
+            {
+              worktreePath: worktreeDir,
+              runId: run.id,
+              reason: recheck.release ? 'head_moved' : recheck.reason,
+            },
+            'worktree_sweep_early_release_revalidation_failed'
+          );
+          continue;
+        }
+      }
+      // Past the grace period the long-standing forced removal stands; an early
+      // release never forces, so git refuses a tree that turned dirty after the recheck.
+      await destroyWorktree(worktreeDir, { force: !earlyRelease });
       report.removed.push(worktreeDir);
       report.bytesFreed += bytes;
       getLog().info(
