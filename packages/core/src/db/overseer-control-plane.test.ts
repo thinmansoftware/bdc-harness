@@ -1,7 +1,10 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
-import { existsSync, unlinkSync } from 'fs';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { existsSync, mkdtempSync, rmdirSync, unlinkSync } from 'fs';
 import { join } from 'path';
+import { tmpdir } from 'os';
 import { SqliteAdapter } from './adapters/sqlite';
+import { closeDatabase, getDatabase } from './connection';
 import {
   installOverseerControlPlaneSqlite,
   withOverseerControlPlaneImmediateTransaction,
@@ -9,7 +12,9 @@ import {
 
 let database: SqliteAdapter;
 let databasePath = '';
-mock.module('./connection', () => ({ getDatabase: () => database }));
+let fixtureHome = '';
+let previousHome: string | undefined;
+let previousDatabaseUrl: string | undefined;
 
 import {
   admitOverseerParent,
@@ -28,20 +33,262 @@ import {
   releaseRepositoryMutationLease,
   reserveFusionBudget,
   transitionOverseerChildState,
+  submitStagingRequest,
+  readStagingRequest,
+  startStagingTurn,
+  renewStagingTurn,
+  releaseStagingTurn,
+  completeStagingOperation,
+  withSerializedTransaction,
 } from './overseer-control-plane';
 
 beforeEach(async () => {
-  databasePath = join(process.cwd(), `.overseer-control-plane-${crypto.randomUUID()}.db`);
-  database = new SqliteAdapter(databasePath);
+  await closeDatabase();
+  fixtureHome = mkdtempSync(join(tmpdir(), 'overseer-control-plane-'));
+  previousHome = process.env.ARCHON_HOME;
+  previousDatabaseUrl = process.env.DATABASE_URL;
+  process.env.ARCHON_HOME = fixtureHome;
+  delete process.env.DATABASE_URL;
+  databasePath = join(fixtureHome, 'archon.db');
+  const fixture = getDatabase();
+  if (!(fixture instanceof SqliteAdapter)) throw new Error('Expected isolated SQLite fixture');
+  database = fixture;
   await installOverseerControlPlaneSqlite(database);
 });
 
 afterEach(async () => {
-  await database.close();
+  await closeDatabase();
+  if (previousHome === undefined) delete process.env.ARCHON_HOME;
+  else process.env.ARCHON_HOME = previousHome;
+  if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = previousDatabaseUrl;
   for (const suffix of ['', '-wal', '-shm']) {
     const path = `${databasePath}${suffix}`;
     if (existsSync(path)) unlinkSync(path);
   }
+  rmdirSync(fixtureHome);
+});
+
+describe('staging turn arbitration', () => {
+  const shop = { principal: 'fixture-shop', product_issue: 6277 } as const;
+  const ce = { principal: 'fixture-ce', product_issue: 6803 } as const;
+  const pro = { principal: 'fixture-pro', product_issue: 1501 } as const;
+  const arc = { principal: 'fixture-arc', product_issue: 6436 } as const;
+  const executor = 'fixture-executor';
+
+  test('a legacy SQLite audit stream upgrades without changing a digest', async () => {
+    await admitOverseerParent({
+      parent_id: 'pre-staging',
+      owner_id: 'fixture',
+      correlation_id: 'existing-event',
+      state: 'BUILDING',
+    });
+    const prior = await database.query('SELECT * FROM overseer_control_events ORDER BY event_id');
+    const definition = (
+      await database.query<{ sql: string }>(
+        "SELECT sql FROM sqlite_master WHERE name='overseer_control_events'"
+      )
+    ).rows[0]?.sql;
+    if (!definition) throw new Error('Missing fixture table definition');
+    await closeDatabase();
+
+    const oldFile = new Database(databasePath);
+    try {
+      oldFile.exec('ALTER TABLE overseer_control_events RENAME TO fixture_modern_audit');
+      oldFile.exec(definition.replace(",'STAGING_TURN'", ''));
+      oldFile.exec('INSERT INTO overseer_control_events SELECT * FROM fixture_modern_audit');
+      oldFile.exec('DROP TABLE fixture_modern_audit');
+    } finally {
+      oldFile.close();
+    }
+
+    const reopened = getDatabase();
+    expect(await reopened.query('SELECT * FROM overseer_control_events ORDER BY event_id')).toEqual(
+      prior
+    );
+    await submitStagingRequest(
+      shop,
+      {
+        keys: ['shopops-api-staging'],
+        intent: 'proof',
+        idempotency_key: 'after-upgrade',
+      },
+      reopened
+    );
+    expect(
+      (
+        await reopened.query(
+          "SELECT * FROM overseer_control_events WHERE resource_kind='STAGING_TURN'"
+        )
+      ).rowCount
+    ).toBe(1);
+    await expect(
+      reopened.query("UPDATE overseer_control_events SET actor='forged'")
+    ).rejects.toThrow('append-only');
+  });
+
+  test('atomic order, independent service grant and idempotent persisted readback', async () => {
+    const input = {
+      keys: ['shopops-api-staging'],
+      intent: 'proof',
+      idempotency_key: 'shop',
+    } as const;
+    const [shopRequest, headOfQueue] = await Promise.all([
+      submitStagingRequest(shop, input),
+      submitStagingRequest(ce, {
+        keys: ['shopops-api-staging', 'lspro-ce-staging'],
+        intent: 'proof',
+        idempotency_key: 'ce',
+      }),
+    ]);
+    expect(shopRequest.state).toBe('granted');
+    expect(headOfQueue.state).toBe('queued');
+    expect(headOfQueue.blockers).toEqual([
+      {
+        key: 'shopops-api-staging',
+        kind: 'active',
+        request_id: shopRequest.id,
+        product_issue: 6277,
+        expires_at: shopRequest.expires_at,
+      },
+    ]);
+    expect(
+      (
+        await database.query(
+          'SELECT service_key FROM overseer_staging_turns WHERE request_id = $1',
+          [headOfQueue.id]
+        )
+      ).rows
+    ).toEqual([]);
+
+    const trailing = await submitStagingRequest(arc, {
+      keys: ['lspro-ce-staging'],
+      intent: 'proof',
+      idempotency_key: 'arc',
+    });
+    expect(trailing.state).toBe('queued');
+    expect(trailing.blockers[0]).toMatchObject({ kind: 'queued', product_issue: 6803 });
+    expect(
+      (
+        await submitStagingRequest(pro, {
+          keys: ['lspro-staging'],
+          intent: 'proof',
+          idempotency_key: 'pro',
+        })
+      ).state
+    ).toBe('granted');
+
+    expect(await submitStagingRequest(shop, input)).toEqual(shopRequest);
+    await expect(submitStagingRequest(shop, { ...input, intent: 'restart' })).rejects.toThrow(
+      'staging_request_replay_mismatch'
+    );
+    expect(await readStagingRequest(shop, shopRequest.id)).toEqual(shopRequest);
+    await expect(readStagingRequest(ce, shopRequest.id)).rejects.toThrow(
+      'staging_request_not_found'
+    );
+
+    await releaseStagingTurn(shop, shopRequest.id, shopRequest.fence!);
+    expect((await readStagingRequest(shop, shopRequest.id)).state).toBe('released');
+    expect((await readStagingRequest(ce, headOfQueue.id)).state).toBe('granted');
+    expect((await readStagingRequest(arc, trailing.id)).blockers[0]).toMatchObject({
+      kind: 'active',
+      request_id: headOfQueue.id,
+    });
+  });
+
+  test('expired queue entries lose order and exact replay cannot revive them', async () => {
+    const shopRequest = await submitStagingRequest(shop, {
+      keys: ['shopops-api-staging'],
+      intent: 'proof',
+      idempotency_key: 'initial',
+    });
+    const waitingInput = {
+      keys: ['shopops-api-staging', 'lspro-ce-staging'],
+      intent: 'proof',
+      idempotency_key: 'waiting',
+    } as const;
+    const waiting = await submitStagingRequest(ce, waitingInput);
+    await database.query('UPDATE overseer_staging_requests SET expires_at=$1 WHERE id=$2', [
+      '2020-01-01T00:00:00.000Z',
+      waiting.id,
+    ]);
+    expect((await submitStagingRequest(ce, waitingInput)).state).toBe('expired');
+    expect((await readStagingRequest(shop, shopRequest.id)).state).toBe('granted');
+    expect(
+      (
+        await submitStagingRequest(arc, {
+          keys: ['lspro-ce-staging'],
+          intent: 'proof',
+          idempotency_key: 'clear',
+        })
+      ).state
+    ).toBe('granted');
+  });
+
+  test('start and expiry serialize; an uncertain operation retains its keys', async () => {
+    const key = ['shopops-api-staging'] as const;
+    const first = await submitStagingRequest(shop, {
+      keys: key,
+      intent: 'restart',
+      idempotency_key: 'first',
+    });
+    const contender = await submitStagingRequest(ce, {
+      keys: key,
+      intent: 'proof',
+      idempotency_key: 'next',
+    });
+    const start = { request_id: first.id, fence: first.fence!, executor, operation_id: 'run-1' };
+    const expire = async (id: string): Promise<void> => {
+      await database.query('UPDATE overseer_staging_requests SET expires_at=$1 WHERE id=$2', [
+        '2020-01-01T00:00:00.000Z',
+        id,
+      ]);
+    };
+    await expect(startStagingTurn(shop, start)).rejects.toThrow(
+      'staging_restart_announcement_required'
+    );
+    await expect(startStagingTurn(ce, { ...start, announcement_id: 17 })).rejects.toThrow(
+      'staging_turn_stale'
+    );
+    await startStagingTurn(shop, { ...start, announcement_id: 17 });
+    await expect(startStagingTurn(shop, { ...start, announcement_id: 17 })).rejects.toThrow(
+      'staging_operation_already_started'
+    );
+    await expire(first.id);
+    await expect(renewStagingTurn(shop, first.id, first.fence!)).rejects.toThrow(
+      'staging_turn_stale'
+    );
+    await expect(releaseStagingTurn(shop, first.id, first.fence!)).rejects.toThrow(
+      'staging_turn_stale'
+    );
+    expect((await readStagingRequest(ce, contender.id)).state).toBe('queued');
+    await expect(completeStagingOperation({ ...start, operation_id: 'mismatch' })).rejects.toThrow(
+      'staging_operation_receipt_mismatch'
+    );
+    expect((await readStagingRequest(ce, contender.id)).state).toBe('queued');
+    await completeStagingOperation(start);
+    const admitted = await readStagingRequest(ce, contender.id);
+    expect(admitted.state).toBe('granted');
+    await expire(admitted.id);
+    await expect(
+      startStagingTurn(ce, {
+        request_id: admitted.id,
+        fence: admitted.fence!,
+        executor,
+        operation_id: 'run-2',
+      })
+    ).rejects.toThrow('staging_turn_stale');
+    expect((await readStagingRequest(ce, contender.id)).start_count).toBe(0);
+    expect(
+      (
+        await submitStagingRequest(arc, {
+          keys: key,
+          intent: 'proof',
+          idempotency_key: 'fresh',
+        })
+      ).state
+    ).toBe('granted');
+  });
 });
 
 describe('Overseer control-plane persistence', () => {
@@ -708,7 +955,7 @@ describe('Overseer control-plane persistence', () => {
     const serializationFailure = Object.assign(new Error('serialization failure'), {
       code: '40001',
     });
-    database = {
+    const postgres = {
       dialect: 'postgres',
       sql: original.sql,
       query: async () => {
@@ -720,19 +967,17 @@ describe('Overseer control-plane persistence', () => {
       },
       close: async () => undefined,
     } as unknown as SqliteAdapter;
-    try {
-      await expect(
-        admitOverseerParent({
+    await expect(
+      withSerializedTransaction(postgres, 'retry-fixture', async () => {
+        await admitOverseerParent({
           parent_id: 'retry-parent',
           owner_id: 'retry-owner',
           correlation_id: 'retry-correlation',
           state: 'BUILDING',
-        })
-      ).rejects.toThrow('overseer_control_plane_serialization_retry_exhausted');
-      expect(attempts).toBe(5);
-    } finally {
-      database = original;
-    }
+        });
+      })
+    ).rejects.toThrow('overseer_control_plane_serialization_retry_exhausted');
+    expect(attempts).toBe(5);
     const rows = await original.query<{ n: number }>(
       "SELECT COUNT(*) AS n FROM overseer_parent_commitments WHERE parent_id='retry-parent'"
     );
