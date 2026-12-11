@@ -22,6 +22,7 @@ export interface DispatchPrincipalCredential {
   readonly status: DispatchPrincipalStatus;
   readonly send_as: readonly string[];
   readonly receive_as: readonly string[];
+  readonly send_to?: readonly string[];
   readonly roles: readonly DispatchPrincipalRole[];
   readonly expires_at?: string;
 }
@@ -37,7 +38,8 @@ export type DispatchPrincipalAuthErrorCode =
   | 'dispatch_principal_forbidden'
   | 'dispatch_principal_config_invalid'
   | 'dispatch_sender_auth_mode_invalid'
-  | 'dispatch_sender_selector_forbidden';
+  | 'dispatch_sender_selector_forbidden'
+  | 'dispatch_recipient_selector_forbidden';
 
 export class DispatchPrincipalAuthError extends Error {
   readonly code: DispatchPrincipalAuthErrorCode;
@@ -67,6 +69,7 @@ export type BoardDispatchPurpose = 'motion_notification' | 'petition';
 interface BoundDispatchSender {
   readonly sender: string;
   readonly sender_principal_id: string | null;
+  readonly send_to?: readonly string[];
 }
 
 export interface DispatchHttpCapabilityResult {
@@ -93,7 +96,13 @@ export class DispatchNonSystemCapability {
       throw new Error('dispatch_sender_capability_invalid');
     }
     if (!this.#brand) throw new Error('dispatch_sender_capability_invalid');
-    dispatchCapabilityState.set(this, Object.freeze({ ...bound }));
+    dispatchCapabilityState.set(
+      this,
+      Object.freeze({
+        ...bound,
+        ...(bound.send_to === undefined ? {} : { send_to: Object.freeze([...bound.send_to]) }),
+      })
+    );
     Object.freeze(this);
   }
 
@@ -138,6 +147,7 @@ export class DispatchNonSystemCapability {
           requested_sender: input.requested_sender,
         }),
         sender_principal_id: credential.principal_id,
+        ...(credential.send_to === undefined ? {} : { send_to: credential.send_to }),
       }),
       mode,
       warnLegacy: false,
@@ -164,6 +174,7 @@ export class DispatchNonSystemCapability {
         requested_sender: input.requested_sender,
       }),
       sender_principal_id: credential.principal_id,
+      ...(credential.send_to === undefined ? {} : { send_to: credential.send_to }),
     });
   }
 
@@ -332,6 +343,18 @@ export function parseDispatchPrincipalsRegistry(
     const sendAs = canonicalizeAddressList(record.send_as, 'send_as', false);
     const receiveAs = canonicalizeAddressList(record.receive_as, 'receive_as', true);
     const roles = canonicalizeRoles(record.roles);
+    const configuredSendTo = record.send_to;
+    if (configuredSendTo !== undefined && !Array.isArray(configuredSendTo)) {
+      throw new DispatchPrincipalAuthError(
+        'dispatch_principal_config_invalid',
+        500,
+        'dispatch_principal_config_invalid_send_to'
+      );
+    }
+    const sendTo =
+      configuredSendTo === undefined
+        ? undefined
+        : canonicalizeAddressList(configuredSendTo, 'send_to', true);
 
     const scopeKey = {
       send_as: JSON.stringify(sendAs),
@@ -362,6 +385,7 @@ export function parseDispatchPrincipalsRegistry(
       status,
       send_as: sendAs,
       receive_as: receiveAs,
+      ...(sendTo === undefined ? {} : { send_to: sendTo }),
       roles,
       ...(expiresAt === undefined ? {} : { expires_at: expiresAt }),
     });
@@ -473,6 +497,7 @@ export function authenticateDispatchPrincipal(input: {
     status: matched.status,
     send_as: matched.send_as,
     receive_as: matched.receive_as,
+    ...(matched.send_to === undefined ? {} : { send_to: matched.send_to }),
     roles: matched.roles,
     ...(matched.expires_at === undefined ? {} : { expires_at: matched.expires_at }),
   };
