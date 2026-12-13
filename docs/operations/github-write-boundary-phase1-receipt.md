@@ -185,3 +185,25 @@ Latest follow-through source working-file SHA256s (historical tables above apply
 - packages/providers/src/community/pi/options-translator.ts: fff39275c8b89613044f9813b35df18498bd326fb5dbdd0a5064a66efc905d9b
 - packages/server/src/watch-recovery-wiring.test.ts: a737b83e486a7c29acb0737a5a444ac57e57d75fcee558329f832b8e679a355d
 - packages/workflows/src/repair-target-lane-wiring.test.ts: 189b50c280eca694430eb6c517c7ac7c8be2c1907ce5af56bb89c5d11ca15c5d
+
+## Fence362 producer/review-input repair (2026-12-13)
+
+Before pin: harness 07e077ffc5193bade2d781042fcfe59f02171b56; companion c8280d6698044a08bf9618069eec7f5de4c27e5b unchanged. Authority: bdc-xo#4108 comment7671678921; same incumbent writer. Harness returned from ready to draft before edits; merge-hold retained. Prior chair dispositions7622882104 remain intact. Existing independent round2 gets a source delta only; no review/model call here.
+
+Exact hosted RED: https://github.com/thinmansoftware/bdc-harness/actions/runs/48873034878/job/150294319921 failed at verified-bundle-proof.py:215, tested_merge_parents_mismatch, after successful deterministic bundle check. Checkout e1c0ea927299e51f7b1c1ccde8f7553d2bc1f8d0 has parents c9ab17ac48ea45e935e31c556b4e0112e97fb6d8 and 07e077ff..., while the event/run and PR API base is 0f3f134c9f1536ba0652f60ea16e92d4d86737e6. This refusal is correct and is preserved. No historical-run, local output or fabricated receipt can replace a fresh matching event.
+
+A second, independent source defect prevented trusted exclusion even with a receipt: Phase1 modified the frozen .github/workflows/test.yml. Restored that file to merged #1670/baseline blob8d5eccbfc460706da2b3fef8836022e876022aa4. The producer helper remains blobacae3ad4055bb10188f442e05e94479037b9a82b. No producer/consumer admission, proof rule, flag, cap or source selection is changed. All authored source remains in the review input.
+
+Moved the identical two official Gitleaks8.30.1 archive pins and the original Phase1/legacy/June stops into scripts/phase1-ci.ts, registered at the start of the existing workflows workspace test command (after the producer receipt and install). Hosted CI extracts only digest-verified bytes in a fresh RUNNER_TEMP directory and supplies the scanner to children only. Local execution installs nothing. Both Ubuntu and Windows retain the 13 cases and legacy suites; Linux retains the complete June shell suite. Windows classifier includes the new runner inputs. Existing remaining workspace tests are retained.
+
+Self-attested local receipts, Windows / Bun1.3.13 / Python3.12, before this commit:
+
+- RED: bun test ./scripts/phase1-ci.test.ts on original workflow: 0 pass,1 fail at producerClosureMatches; C:/Users/pcmed/6691-proof-red.txt.
+- GREEN: same regression with restored workflow plus scanner/refusal/registration controls:4 pass,0 fail,20 assertions; C:/Users/pcmed/6691-proof-green.txt.
+- python scripts/ci/verified-bundle-proof.test.py:16/16 PASS, unchanged existing suite (includes real depth-one Git clone).
+- python scripts/phase1-producer-pins.test.py:PASS; all3 stale-base/wrong-head/third-parent controls refuse tested_merge_parents_mismatch through the existing full preinstall fixture.
+- bun test --timeout30000 ./packages/overseer/src/__tests__/bundle-review-proof.test.ts ./packages/overseer/src/__tests__/bundle-change-review.test.ts:66/66 PASS,356 assertions; C:/Users/pcmed/6691-proof-consumer-green.txt. Includes complete authored hunks with oversized generated bundle, binary/diff reconciliation, untrusted-proof fallback and unchanged cap.
+- scripts TypeScript check, scoped ESLint, Prettier, bundle equality and git diff --check:PASS. No local scanner was installed or claimed passed.
+- Optional windows-paths suite:7 pass,2 fail outside this delta: existing production win32 paths missing from classifier (packages/core/src/handlers/clone.ts, packages/core/src/workflows/credential-free-bash.ts, packages/core/src/workflows/trusted-github-publication.ts, packages/workflows/src/executor.ts) and an obsolete exact trigger expectation lacking the already-landed ready_for_review types. Baseline/source evidence is in C:/Users/pcmed/6691-proof-coverage-tests.txt. No weakening or unrelated fix included. Repo Manager owns a separate classifier/expectation correction if desired.
+
+Fresh naturally triggered exact-head Ubuntu/Windows CI and determinate App review remain required. A fresh push is the proposed event refresh; whether GitHub now supplies consistent base/merge pins is UNVERIFIED until that producer runs. No App approval inferred from the local tests. No companion edit, runtime/host/settings/credential/rebuild/manual dispatch/merge action.

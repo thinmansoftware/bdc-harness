@@ -40,6 +40,11 @@ packages/workflows/src/dag-executor.ts
 # The classifier and skip helper are the Windows CI gate.
 scripts/windows-ci/**
 
+# Post-receipt Phase1 scanner and acceptance runner must exercise Windows too.
+scripts/phase1-ci.ts
+scripts/phase1-ci.test.ts
+scripts/phase1-producer-pins.test.py
+
 # The root package manifest changes what the Windows job installs and runs.
 package.json
 
