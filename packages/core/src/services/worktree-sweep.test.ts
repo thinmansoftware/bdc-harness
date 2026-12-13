@@ -180,6 +180,322 @@ describe('sweepTerminalWorkflowWorktrees', () => {
     ]);
   });
 
+  describe('early release inside the grace period (bdc-xo#6372)', () => {
+    const SHA_A = 'a'.repeat(40);
+    const SHA_B = 'b'.repeat(40);
+    const NOW = new Date('2026-07-13T00:00:00Z');
+    const GRACE = 24 * 60 * 60 * 1000;
+
+    async function sweepRecentTerminal(
+      thread: string,
+      opts: Partial<Parameters<typeof sweepTerminalWorkflowWorktrees>[0]> = {},
+      status: WorktreeSweepRun['status'] = 'failed'
+    ) {
+      const worktreePath = await createWorktree(workspacesRoot, 'owner', 'repo', thread);
+      mockListWorkflowRunsWithWorkingPath.mockResolvedValueOnce([
+        {
+          id: `run-${thread}`,
+          status,
+          working_path: worktreePath,
+          completed_at: '2026-07-12T23:00:00Z',
+        },
+      ]);
+      mockDestroy.mockImplementationOnce(async path => {
+        await rm(path as string, { recursive: true, force: true });
+      });
+      const report = await sweepTerminalWorkflowWorktrees({
+        workspacesRoot,
+        quarantineRoot,
+        now: NOW,
+        gracePeriodMs: GRACE,
+        ...opts,
+      });
+      return { worktreePath, report };
+    }
+
+    test('releases a clean terminal worktree whose HEAD equals origin, an hour after the run ended', async () => {
+      const { worktreePath, report } = await sweepRecentTerminal('clean-pushed', {
+        hasUncommittedWorkFn: async () => false,
+        pushedStateFn: async () => ({ branch: 'fix/pr-951', head: SHA_A, remoteHead: SHA_A }),
+      });
+
+      expect(existsSync(worktreePath)).toBe(false);
+      // An early release never forces: git refuses a tree that turned dirty late.
+      expect(mockDestroy).toHaveBeenCalledWith(worktreePath, { force: false });
+      expect(report.removed).toEqual([worktreePath]);
+      expect(report.skipped).toEqual([]);
+      expect(mockLogger.info).toHaveBeenCalledWith(
+        expect.objectContaining({ worktreePath, branch: 'fix/pr-951', head: SHA_A }),
+        'worktree_sweep_early_release'
+      );
+      expect(mockLogger.info).toHaveBeenCalledWith(
+        expect.objectContaining({ worktreePath, earlyRelease: true }),
+        'worktree_sweep_removed'
+      );
+    });
+
+    const declines: [
+      string,
+      Partial<Parameters<typeof sweepTerminalWorkflowWorktrees>[0]>,
+      string,
+    ][] = [
+      [
+        'dirty tree',
+        {
+          hasUncommittedWorkFn: async () => true,
+          pushedStateFn: async () => ({ branch: 'b', head: SHA_A, remoteHead: SHA_A }),
+        },
+        'has_uncommitted_work',
+      ],
+      [
+        'dirty check fails',
+        {
+          hasUncommittedWorkFn: async () => {
+            throw new Error('git status timed out');
+          },
+          pushedStateFn: async () => ({ branch: 'b', head: SHA_A, remoteHead: SHA_A }),
+        },
+        'dirty_check_failed',
+      ],
+      [
+        'HEAD differs from origin (unpushed commit)',
+        {
+          hasUncommittedWorkFn: async () => false,
+          pushedStateFn: async () => ({ branch: 'b', head: SHA_A, remoteHead: SHA_B }),
+        },
+        'head_differs_from_origin',
+      ],
+      [
+        'branch missing on origin',
+        {
+          hasUncommittedWorkFn: async () => false,
+          pushedStateFn: async () => ({ branch: 'b', head: SHA_A, remoteHead: null }),
+        },
+        'branch_not_on_origin',
+      ],
+      [
+        'detached HEAD',
+        {
+          hasUncommittedWorkFn: async () => false,
+          pushedStateFn: async () => ({ branch: null, head: SHA_A, remoteHead: null }),
+        },
+        'detached_head',
+      ],
+      [
+        'push check fails (network)',
+        {
+          hasUncommittedWorkFn: async () => false,
+          pushedStateFn: async () => {
+            throw new Error('ls-remote: could not resolve host');
+          },
+        },
+        'push_check_failed',
+      ],
+    ];
+
+    for (const [label, opts, reason] of declines) {
+      test(`keeps the worktree for the grace period when: ${label}`, async () => {
+        const { worktreePath, report } = await sweepRecentTerminal(`decline-${reason}`, opts);
+
+        expect(existsSync(worktreePath)).toBe(true);
+        expect(mockDestroy).not.toHaveBeenCalled();
+        expect(report.removed).toEqual([]);
+        expect(report.skipped).toEqual([
+          { path: worktreePath, runId: `run-decline-${reason}`, reason: 'inside_grace_period' },
+        ]);
+        expect(mockLogger.debug).toHaveBeenCalledWith(
+          expect.objectContaining({ worktreePath, reason }),
+          'worktree_sweep_early_release_declined'
+        );
+      });
+    }
+
+    test('never early-releases a running run, even when clean and pushed', async () => {
+      const pushedStateFn = mock(async () => ({ branch: 'b', head: SHA_A, remoteHead: SHA_A }));
+      const { worktreePath, report } = await sweepRecentTerminal(
+        'running-pushed',
+        { hasUncommittedWorkFn: async () => false, pushedStateFn },
+        'running'
+      );
+
+      expect(existsSync(worktreePath)).toBe(true);
+      expect(mockDestroy).not.toHaveBeenCalled();
+      expect(pushedStateFn).not.toHaveBeenCalled();
+      expect(report.skipped).toEqual([
+        { path: worktreePath, runId: 'run-running-pushed', reason: 'status:running' },
+      ]);
+    });
+
+    for (const order of ['terminal first', 'running first'] as const) {
+      test(`a running run sharing the path keeps it (${order}), whatever the row order`, async () => {
+        const worktreePath = await createWorktree(
+          workspacesRoot,
+          'owner',
+          'repo',
+          `shared-${order}`
+        );
+        const terminal: WorktreeSweepRun = {
+          id: 'run-old',
+          status: 'failed',
+          working_path: worktreePath,
+          completed_at: '2026-07-12T23:00:00Z',
+        };
+        const running: WorktreeSweepRun = {
+          id: 'run-live',
+          status: 'running',
+          working_path: worktreePath,
+          completed_at: null,
+        };
+        mockListWorkflowRunsWithWorkingPath.mockResolvedValueOnce(
+          order === 'terminal first' ? [running, terminal] : [terminal, running]
+        );
+        const pushedStateFn = mock(async () => ({ branch: 'b', head: SHA_A, remoteHead: SHA_A }));
+        const report = await sweepTerminalWorkflowWorktrees({
+          workspacesRoot,
+          quarantineRoot,
+          now: NOW,
+          gracePeriodMs: GRACE,
+          hasUncommittedWorkFn: async () => false,
+          pushedStateFn,
+        });
+
+        expect(existsSync(worktreePath)).toBe(true);
+        expect(mockDestroy).not.toHaveBeenCalled();
+        expect(pushedStateFn).not.toHaveBeenCalled();
+        expect(report.skipped).toEqual([
+          { path: worktreePath, runId: 'run-live', reason: 'status:running' },
+        ]);
+      });
+    }
+
+    test('an environment with an active session keeps the worktree even when clean and pushed', async () => {
+      const pushedStateFn = mock(async () => ({ branch: 'b', head: SHA_A, remoteHead: SHA_A }));
+      const worktreePath = join(workspacesRoot, 'owner', 'repo', 'worktrees', 'archon', 'env-live');
+      mockListActiveEnvironmentsForSweep.mockResolvedValueOnce([
+        {
+          id: 'env-live',
+          working_path: worktreePath,
+          created_by_platform: 'web',
+          created_at: new Date('2026-07-12T00:00:00Z'),
+          branch_name: 'b',
+          codebase_id: 'cb',
+        } as WorktreeSweepEnvironment,
+      ]);
+      mockGetConversationsUsingEnv.mockResolvedValueOnce(['conv-1']);
+      mockGetActiveSession.mockResolvedValueOnce({ id: 'session-1' } as never);
+      const { report } = await sweepRecentTerminal('env-live', {
+        hasUncommittedWorkFn: async () => false,
+        pushedStateFn,
+      });
+
+      expect(existsSync(worktreePath)).toBe(true);
+      expect(mockDestroy).not.toHaveBeenCalled();
+      expect(pushedStateFn).not.toHaveBeenCalled();
+      expect(report.skipped).toEqual([
+        { path: worktreePath, runId: 'run-env-live', reason: 'inside_grace_period' },
+      ]);
+      expect(mockLogger.debug).toHaveBeenCalledWith(
+        expect.objectContaining({ worktreePath, reason: 'env_has_active_session' }),
+        'worktree_sweep_early_release_declined'
+      );
+    });
+
+    test('revalidates right before removal: a tree that turned dirty is kept', async () => {
+      let calls = 0;
+      const { worktreePath, report } = await sweepRecentTerminal('late-dirty', {
+        hasUncommittedWorkFn: async () => ++calls > 1,
+        pushedStateFn: async () => ({ branch: 'b', head: SHA_A, remoteHead: SHA_A }),
+      });
+
+      expect(calls).toBe(2);
+      expect(existsSync(worktreePath)).toBe(true);
+      expect(mockDestroy).not.toHaveBeenCalled();
+      expect(report.removed).toEqual([]);
+      expect(report.skipped).toEqual([
+        {
+          path: worktreePath,
+          runId: 'run-late-dirty',
+          reason: 'early_release_revalidation_failed',
+        },
+      ]);
+    });
+
+    test('revalidates right before removal: a HEAD that moved (even if pushed) is kept', async () => {
+      let calls = 0;
+      const { worktreePath, report } = await sweepRecentTerminal('late-commit', {
+        hasUncommittedWorkFn: async () => false,
+        pushedStateFn: async () => {
+          const head = ++calls > 1 ? SHA_B : SHA_A;
+          return { branch: 'b', head, remoteHead: head };
+        },
+      });
+
+      expect(existsSync(worktreePath)).toBe(true);
+      expect(mockDestroy).not.toHaveBeenCalled();
+      expect(report.skipped).toEqual([
+        {
+          path: worktreePath,
+          runId: 'run-late-commit',
+          reason: 'early_release_revalidation_failed',
+        },
+      ]);
+      expect(mockLogger.info).toHaveBeenCalledWith(
+        expect.objectContaining({ worktreePath, reason: 'head_moved' }),
+        'worktree_sweep_early_release_revalidation_failed'
+      );
+    });
+
+    test('default pushed-state check asks origin with ls-remote and releases on an exact match', async () => {
+      const { execFileAsync } = await import('@archon/git');
+      const mockedExec = execFileAsync as unknown as ReturnType<typeof mock>;
+      mockedExec.mockClear();
+      mockedExec.mockImplementation(async (_cmd: string, args: string[]) => {
+        if (args.includes('status')) return { stdout: '', stderr: '' };
+        if (args.includes('rev-parse')) return { stdout: `${SHA_A}\n`, stderr: '' };
+        if (args.includes('symbolic-ref')) return { stdout: 'fix/pr-951\n', stderr: '' };
+        if (args.includes('ls-remote'))
+          return { stdout: `${SHA_A}\trefs/heads/fix/pr-951\n`, stderr: '' };
+        return { stdout: '', stderr: '' };
+      });
+      try {
+        const { worktreePath, report } = await sweepRecentTerminal('default-pushed');
+
+        expect(mockedExec).toHaveBeenCalledWith(
+          'git',
+          ['-C', worktreePath, 'ls-remote', 'origin', 'refs/heads/fix/pr-951'],
+          expect.anything()
+        );
+        expect(report.removed).toEqual([worktreePath]);
+      } finally {
+        mockedExec.mockImplementation(async () => ({ stdout: '', stderr: '' }));
+      }
+    });
+
+    test('default pushed-state check keeps the worktree when origin has a different commit', async () => {
+      const { execFileAsync } = await import('@archon/git');
+      const mockedExec = execFileAsync as unknown as ReturnType<typeof mock>;
+      mockedExec.mockImplementation(async (_cmd: string, args: string[]) => {
+        if (args.includes('status')) return { stdout: '', stderr: '' };
+        if (args.includes('rev-parse')) return { stdout: `${SHA_A}\n`, stderr: '' };
+        if (args.includes('symbolic-ref')) return { stdout: 'fix/pr-951\n', stderr: '' };
+        if (args.includes('ls-remote'))
+          return { stdout: `${SHA_B}\trefs/heads/fix/pr-951\n`, stderr: '' };
+        return { stdout: '', stderr: '' };
+      });
+      try {
+        const { worktreePath, report } = await sweepRecentTerminal('default-ahead');
+
+        expect(existsSync(worktreePath)).toBe(true);
+        expect(report.removed).toEqual([]);
+        expect(report.skipped).toEqual([
+          { path: worktreePath, runId: 'run-default-ahead', reason: 'inside_grace_period' },
+        ]);
+      } finally {
+        mockedExec.mockImplementation(async () => ({ stdout: '', stderr: '' }));
+      }
+    });
+  });
+
   test('quarantines unmatched worktrees older than the orphan age without deleting them', async () => {
     const worktreePath = await createWorktree(workspacesRoot, 'owner', 'repo', 'thread-old');
     await setMtime(worktreePath, '2026-07-01T00:00:00Z');
