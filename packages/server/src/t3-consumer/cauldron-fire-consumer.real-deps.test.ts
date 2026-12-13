@@ -42,6 +42,7 @@ import {
   createRealCauldronFireConsumerDeps,
   findLiveRunForWo,
   mapPullRequest,
+  parseUtcTimestamp,
   processCommand,
   NON_TERMINAL_RUN_STATUSES,
   type CauldronFireConsumerDeps,
@@ -152,18 +153,43 @@ describe('Test 23 / 33: live-run query on the real store', () => {
 describe('Test 30 / 33: recovery proofs on the real store (second-resolution UTC)', () => {
   test('approve and cancel proofs hold for events in the same second as the marker', async () => {
     const deps = realDeps();
-    const runId = await makeRun('WO-PROOF-01', 'failed');
-    const marker = new Date().toISOString(); // millisecond ISO, written just before
-    await workflowEventsDb.createWorkflowEvent({
-      workflow_run_id: runId,
-      event_type: 'approval_received',
-      step_name: 'gate',
-      data: {},
-    });
-    expect(await deps.proveApprove(runId, marker)).toBe(true);
-    expect(await deps.proveApprove(runId, new Date(Date.now() + 3_600_000).toISOString())).toBe(
-      false
-    );
+    // Declare the UTC inputs independently of the JS and SQLite default clocks.
+    const marker = '2030-01-02T03:04:05.900Z';
+    const futureMarker = '2030-01-02T04:04:05.900Z';
+    for (const fixture of [
+      { woId: 'WO-PROOF-01', createdAt: '2030-01-02 03:04:05', approves: true },
+      { woId: 'WO-PROOF-PRIOR-01', createdAt: '2030-01-02 03:04:04', approves: false },
+    ]) {
+      const runId = await makeRun(fixture.woId, 'failed');
+      expect(await workflowEventsDb.listWorkflowEvents(runId)).toEqual([]);
+      expect(await deps.proveApprove(runId, marker)).toBe(false);
+      const eventId = randomUUID();
+      await db.query(
+        `INSERT INTO remote_agent_workflow_events
+           (id, workflow_run_id, event_type, step_name, data, created_at)
+         VALUES ($1, $2, 'approval_received', 'gate', '{}', $3)`,
+        [eventId, runId, fixture.createdAt]
+      );
+      const persisted = await db.query(
+        `SELECT id, workflow_run_id, event_type, step_name, created_at
+         FROM remote_agent_workflow_events WHERE workflow_run_id = $1`,
+        [runId]
+      );
+      expect(persisted.rows).toEqual([
+        {
+          id: eventId,
+          workflow_run_id: runId,
+          event_type: 'approval_received',
+          step_name: 'gate',
+          created_at: fixture.createdAt,
+        },
+      ]);
+      const visible = await workflowEventsDb.listWorkflowEvents(runId);
+      expect(visible).toHaveLength(1);
+      expect(visible[0]).toMatchObject({ ...persisted.rows[0], data: {} });
+      expect(await deps.proveApprove(runId, marker)).toBe(fixture.approves);
+      expect(await deps.proveApprove(runId, futureMarker)).toBe(false);
+    }
 
     const cancelled = await makeRun('WO-PROOF-02', 'cancelled');
     await workflowEventsDb.createWorkflowEvent({
@@ -175,6 +201,33 @@ describe('Test 30 / 33: recovery proofs on the real store (second-resolution UTC
     expect(await deps.proveCancel(cancelled, 'p2')).toBe(false);
     const stillRunning = await makeRun('WO-PROOF-03', 'running');
     expect(await deps.proveCancel(stillRunning, 't3-bridge')).toBe(false);
+  });
+
+  test('the default event writer persists visible identity and a UTC timestamp', async () => {
+    const runId = await makeRun('WO-PROOF-DEFAULT-01', 'failed');
+    await workflowEventsDb.createWorkflowEvent({
+      workflow_run_id: runId,
+      event_type: 'approval_received',
+      step_name: 'gate',
+      data: { fixture: 'default-persistence' },
+    });
+    const persisted = await db.query<{ id: string; created_at: string }>(
+      'SELECT id, created_at FROM remote_agent_workflow_events WHERE workflow_run_id = $1',
+      [runId]
+    );
+    expect(persisted.rows).toHaveLength(1);
+    expect(persisted.rows[0].id).not.toBe('');
+    expect(persisted.rows[0].created_at).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+    expect(Number.isFinite(parseUtcTimestamp(persisted.rows[0].created_at))).toBe(true);
+    const visible = await workflowEventsDb.listWorkflowEvents(runId);
+    expect(visible).toHaveLength(1);
+    expect(visible[0]).toMatchObject({
+      ...persisted.rows[0],
+      workflow_run_id: runId,
+      event_type: 'approval_received',
+      step_name: 'gate',
+      data: { fixture: 'default-persistence' },
+    });
   });
 
   test('fire custody proof reads the cascade record and checks the run names the WO', async () => {
