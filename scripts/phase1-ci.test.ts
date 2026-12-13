@@ -66,7 +66,9 @@ test('archive digest is checked before extraction or execution', async () => {
   ).not.toThrow();
   const previous = globalThis.fetch;
   try {
-    globalThis.fetch = (async () => new Response(bytes)) as typeof fetch;
+    globalThis.fetch = Object.assign(async () => new Response(bytes), {
+      preconnect: previous.preconnect,
+    });
     // A nonexistent temp root would fail at mkdtemp if the digest gate were skipped.
     // The real install path must stop on the corrupt bytes before touching disk/tar.
     await expect(
