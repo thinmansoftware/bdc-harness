@@ -86,7 +86,20 @@ export function phase1Commands(platform: NodeJS.Platform): string[][] {
       './packages/workflows/src/repair-holder-teardown.test.ts',
     ],
     ...(platform === 'linux'
-      ? [['bash', '.archon/workflows/defaults/__tests__/june-shape-lane.sh']]
+      ? [
+          // The admitted producer deliberately checks out depth one. These two
+          // reviewed dev ancestors are needed only by the later June comparisons.
+          [
+            'git',
+            'fetch',
+            '--no-tags',
+            '--depth=1',
+            'https://github.com/thinmansoftware/bdc-harness.git',
+            '582512468df87070d5a141dfcab0cf78a49c826f',
+            '0f3f134c9f1536ba0652f60ea16e92d4d86737e6',
+          ],
+          ['bash', '.archon/workflows/defaults/__tests__/june-shape-lane.sh'],
+        ]
       : []),
   ];
 }

@@ -1,7 +1,10 @@
 import { expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { delimiter, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
+import { removeTempDirWithRetry } from '../packages/core/src/test/temp-dir';
 import { assertArchiveDigest, phase1Commands, scannerEnvironment } from './phase1-ci';
 import {
   producerClosureMatches,
@@ -97,3 +100,84 @@ test('post-receipt workspace entry preserves all Phase1 and legacy stops plus Li
   const pkg = JSON.parse(readFileSync(resolve(root, 'packages/workflows/package.json'), 'utf8'));
   expect(pkg.scripts.test).toStartWith('bun run ../../scripts/phase1-ci.ts && ');
 });
+
+test('depth-one checkout runs both original June history comparisons after trusted fetch', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'phase1-history-'));
+  const checkout = join(directory, 'checkout');
+  const run = (args: string[], cwd = checkout, env = process.env) =>
+    Bun.spawnSync(args, { cwd, env, stdout: 'pipe', stderr: 'pipe' });
+  try {
+    const clone = run(
+      [
+        'git',
+        '-c',
+        'core.autocrlf=false',
+        'clone',
+        '--quiet',
+        '--depth=1',
+        '--single-branch',
+        pathToFileURL(root).href,
+        checkout,
+      ],
+      directory
+    );
+    expect(clone.exitCode).toBe(0);
+    expect(run(['git', 'rev-parse', '--is-shallow-repository']).stdout.toString().trim()).toBe(
+      'true'
+    );
+    const head = run(['git', 'rev-parse', 'HEAD']).stdout.toString();
+    for (const sha of ['58251246', '0f3f134c']) {
+      expect(run(['git', 'cat-file', '-e', `${sha}^{commit}`]).exitCode).not.toBe(0);
+    }
+    const fetch = phase1Commands('linux').find(command => command[0] === 'git');
+    if (fetch) {
+      expect(fetch).toEqual([
+        'git',
+        'fetch',
+        '--no-tags',
+        '--depth=1',
+        'https://github.com/thinmansoftware/bdc-harness.git',
+        '582512468df87070d5a141dfcab0cf78a49c826f',
+        '0f3f134c9f1536ba0652f60ea16e92d4d86737e6',
+      ]);
+      const fetched = run(fetch);
+      if (fetched.exitCode !== 0) throw new Error(fetched.stderr.toString());
+    }
+    expect(run(['git', 'rev-parse', 'HEAD']).stdout.toString()).toBe(head);
+    const env: NodeJS.ProcessEnv = { ...process.env, JUNE_SHAPE_ONLY: 'structural' };
+    if (process.platform === 'win32') {
+      // Git Bash is the existing Windows shell-test convention. Use installed Python,
+      // with a private python3 spelling shim; no install or host setting change.
+      const python = Bun.which('python');
+      if (!python) throw new Error('existing Python required for June structural checks');
+      const bin = join(directory, 'bin');
+      mkdirSync(bin);
+      writeFileSync(
+        join(bin, 'python3'),
+        `#!/bin/sh\nexec '${python.replaceAll('\\', '/').replaceAll("'", "'\\''")}' "$@"\n`
+      );
+      env.PATH = bin + delimiter + (process.env.PATH ?? '');
+    }
+    const bash =
+      process.platform === 'win32'
+        ? join(process.env.ProgramFiles ?? 'C:/Program Files', 'Git/bin/bash.exe')
+        : 'bash';
+    const result = run(
+      [bash, '.archon/workflows/defaults/__tests__/june-shape-lane.sh'],
+      checkout,
+      env
+    );
+    const out = result.stdout.toString();
+    if (result.exitCode !== 0) throw new Error(out + result.stderr.toString());
+    expect(out).toContain(
+      'PASS: record-wo-completion-candidate ledger write is byte-identical to dev 58251246'
+    );
+    expect(
+      out.match(/PASS: bdc-feature-development[^\n]+ has only the exact first-step refusal/g)
+    ).toHaveLength(12);
+    expect(out).not.toContain('FAIL:');
+    console.log(out.split(/\r?\n/).find(line => line.startsWith('june-shape-lane.sh:')));
+  } finally {
+    removeTempDirWithRetry(directory);
+  }
+}, 120000);
