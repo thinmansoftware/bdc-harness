@@ -140,6 +140,8 @@ async function fenceScan(
     const scan = await (deps.scan ?? scanDiffForOpenRouter)(text, {
       mode,
       tenantSlugs: parseFenceTenantSlugs(env),
+      // Rev 4: a slug anywhere (any source path, or the prompt text) blocks the send.
+      tenantSlugsEverywhere: true,
     });
     if (scan.verdict === 'clean') return null;
     if (scan.verdict === 'hit') {
@@ -287,18 +289,40 @@ export async function readOpenRouterCredits(
 }
 
 /**
- * Every family named by `Builder-Family:` trailers in `text`, lowercased. A trailer is a comma
- * list of every contributing family (the sol-loop rule); an empty result means no trailer.
+ * Every value named by `Builder-Family:` trailers in `text`, lowercased and trimmed, empty values
+ * kept (so `Builder-Family:` alone gives ['']). A trailer is a comma list of every contributing
+ * family (the sol-loop rule); an empty result means no trailer.
  */
 export function parseBuilderFamilies(text: string): string[] {
-  const families = new Set<string>();
-  for (const match of text.matchAll(/^[ \t]*builder-family:[ \t]*(.+)$/gim)) {
-    for (const family of (match[1] ?? '').split(',')) {
-      const value = family.trim().toLowerCase();
-      if (value) families.add(value);
-    }
+  const families: string[] = [];
+  for (const match of text.matchAll(/^[ \t]*builder-family:[ \t]*(.*)$/gim)) {
+    for (const family of (match[1] ?? '').split(',')) families.push(family.trim().toLowerCase());
   }
-  return [...families];
+  return families;
+}
+
+/** The builder families opr may judge (spec rev 4). Kimi is family `open`, so never `open`. */
+export const OPR_JUDGEABLE_BUILDER_FAMILIES: ReadonlySet<string> = new Set([
+  'claude',
+  'openai',
+  'google',
+  'xai',
+]);
+
+/**
+ * Fail closed: null only when the PR body has a `Builder-Family:` line, every value on every
+ * such line is in OPR_JUDGEABLE_BUILDER_FAMILIES, and the body names no `moonshotai/` model.
+ * Otherwise the refusal code.
+ */
+export function oprBuilderFamilyRefusal(body: string): string | null {
+  const families = parseBuilderFamilies(body);
+  if (families.length === 0) return 'opr_builder_family_missing';
+  if (families.some(family => family === '')) return 'opr_builder_family_empty';
+  if (families.some(family => !OPR_JUDGEABLE_BUILDER_FAMILIES.has(family))) {
+    return 'opr_builder_family_not_judgeable';
+  }
+  if (namesMoonshotModel(body)) return 'opr_builder_model_moonshotai';
+  return null;
 }
 
 /**

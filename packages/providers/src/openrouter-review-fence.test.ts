@@ -171,6 +171,32 @@ describe('scanDiffForOpenRouter patterns', () => {
     });
     expect(notSlug.hits.some(h => h.kind === 'tenant_slug')).toBe(false);
 
+    // bdc-xo #7539: the opr-only tenantSlugsEverywhere option matches the same slug in the
+    // non-fixture path, and in prompt text, which the default leaves unmatched.
+    const everywhereDiff = await scanDiffForOpenRouter(appDiff, {
+      mode: 'diff',
+      tenantSlugs: SLUGS,
+      tenantSlugsEverywhere: true,
+      gitleaksRunner: cleanGitleaks,
+    });
+    expect(everywhereDiff.hits).toEqual([{ kind: 'tenant_slug', file: 'src/app.ts', line: 1 }]);
+    const promptText = 'Acceptance: the mutant-market storefront loads.';
+    const promptDefault = await scanDiffForOpenRouter(promptText, {
+      mode: 'prompt',
+      tenantSlugs: SLUGS,
+      gitleaksRunner: cleanGitleaks,
+    });
+    expect(promptDefault.verdict).toBe('clean');
+    const promptEverywhere = await scanDiffForOpenRouter(promptText, {
+      mode: 'prompt',
+      tenantSlugs: SLUGS,
+      tenantSlugsEverywhere: true,
+      gitleaksRunner: cleanGitleaks,
+    });
+    expect(promptEverywhere.hits).toEqual([
+      { kind: 'tenant_slug', file: 'prompt', line: promptText.indexOf('mutant-market') },
+    ]);
+
     // Ignored addresses/domains are not email hits.
     const ignored = await scanDiffForOpenRouter(
       '+ noreply@anthropic.com and a@example.com and b@example.org',

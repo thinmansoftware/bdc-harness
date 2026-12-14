@@ -810,12 +810,12 @@ describe('Judge line (bdc-xo #7539)', () => {
       judge: {
         rung: 'opr',
         model: 'moonshotai/kimi-k3.1-pro',
-        codexUnavailable: 'model_unavailable',
+        codexUnavailable: 'codex_model_not_in_plan',
       },
     });
     expect(judgeLines(codex)).toEqual(['Judge: codex / gpt-6.1-sol']);
     expect(judgeLines(opr)).toEqual([
-      'Judge: opr / moonshotai/kimi-k3.1-pro (Codex unavailable: model_unavailable)',
+      'Judge: opr / moonshotai/kimi-k3.1-pro (Codex unavailable: codex_model_not_in_plan)',
     ]);
   });
 
@@ -865,30 +865,49 @@ describe('Judge line (bdc-xo #7539)', () => {
 });
 
 /**
- * bdc-xo #7539 (spec rev 3, Contract Amendment bullet 3): an opr refusal parks the head. Nothing
- * is posted, never REQUEST_CHANGES, and the item ends terminal (review_incomplete maps to blocked).
+ * bdc-xo #7539 (spec rev 4): an opr refusal posts a COMMENT naming why, beside the evidence_error
+ * branch, never REQUEST_CHANGES, and parks the head: review_incomplete is terminal (the worker maps
+ * it to blocked) and keeps no summary, so the COMMENT cannot authorize a same-head recheck.
  */
-describe('opr refusal parks the head (bdc-xo #7539)', () => {
-  test('a refused opr verdict posts nothing and records the refusal code', async () => {
-    const { deps, rec } = makeDeps({
-      runReviewer: async () => ({
-        approved: false,
-        summary: 'Independent review INDETERMINATE.',
-        reviewedHeadSha: HEAD,
-        reasonCode: 'opr_spend_cap',
-        oprRefused: true,
-        oprRefusalCode: 'opr_spend_cap:min_balance',
-      }),
-    });
+describe('opr refusal posts a COMMENT and parks the head (bdc-xo #7539)', () => {
+  const refused = async () => ({
+    approved: false,
+    summary: 'Independent review INDETERMINATE.\nopr refused: opr_spend_cap:min_balance',
+    reviewedHeadSha: HEAD,
+    reasonCode: 'opr_spend_cap',
+    oprRefused: true,
+    oprRefusalCode: 'opr_spend_cap:min_balance',
+  });
+
+  test('a refused opr verdict posts one COMMENT naming the refusal code, never REQUEST_CHANGES', async () => {
+    const { deps, rec } = makeDeps({ runReviewer: refused });
     const outcome = await runAndSubmitReview(WORK, deps);
-    expect(rec.submitted).toHaveLength(0);
+    expect(rec.submitted.map(review => review.event)).toEqual(['COMMENT']);
+    expect(rec.submitted[0]?.commitId).toBe(HEAD);
+    expect(rec.submitted[0]?.body).toContain('opr refused: opr_spend_cap:min_balance');
     expect(outcome.disposition).toBe('review_incomplete');
-    expect(outcome.reason).toBe('opr_parked:opr_spend_cap:min_balance');
-    expect(outcome.event).toBeUndefined();
+    expect(outcome.reason).toBe('indeterminate:opr_refused:opr_spend_cap:min_balance');
+    expect(outcome.event).toBe('COMMENT');
     expect(outcome.summary).toBeUndefined();
     expect(rec.receipts.map(receipt => receipt.reason)).toEqual([
-      'opr_parked:opr_spend_cap:min_balance',
+      'indeterminate:opr_refused:opr_spend_cap:min_balance',
     ]);
+  });
+
+  test('a refusal COMMENT that fails to post is submission_failed, still never REQUEST_CHANGES', async () => {
+    const { deps, rec } = makeDeps({
+      runReviewer: refused,
+      submitReview: async input => {
+        rec.submitted.push(input);
+        return { submitted: false, message: 'http_502' };
+      },
+    });
+    const outcome = await runAndSubmitReview(WORK, deps);
+    expect(rec.submitted.map(review => review.event)).toEqual(['COMMENT']);
+    expect(outcome.disposition).toBe('submission_failed');
+    expect(outcome.reason).toBe(
+      'indeterminate:opr_refused:opr_spend_cap:min_balance:comment_failed:http_502'
+    );
   });
 
   test('without the refusal flag the same INDETERMINATE still posts REQUEST_CHANGES (unchanged)', async () => {
@@ -897,7 +916,7 @@ describe('opr refusal parks the head (bdc-xo #7539)', () => {
         approved: false,
         summary: 'Independent review INDETERMINATE.',
         reviewedHeadSha: HEAD,
-        reasonCode: 'model_unavailable',
+        reasonCode: 'codex_model_not_in_plan',
       }),
     });
     const outcome = await runAndSubmitReview(WORK, deps);

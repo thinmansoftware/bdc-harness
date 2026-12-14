@@ -31,6 +31,7 @@ import { checkGitHubWebhookSignature } from '@archon/adapters/forge/github/webho
 import type { MergeHoldReleaseSubject } from '@archon/core/db/overseer';
 import { createLogger } from '@archon/paths';
 import type { JudgeLadderBreaker } from './judge-ladder-health';
+import { isOprFailoverEnabled } from './openrouter-review-rung';
 import { MERGE_HOLD_LABEL } from './merge-holds';
 
 const log = createLogger('overseer/pr-review-ingest');
@@ -496,6 +497,12 @@ export interface IngestDeps {
    * when absent the breaker is simply not consulted (pre-#847 behaviour).
    */
   judgeLadderBreaker?: JudgeLadderBreaker;
+  /**
+   * bdc-xo #7539: the opr failover flag. While it is on, an open breaker does
+   * not park the head: it is queued, so the evaluator can reach opr. Absent
+   * means read OVERSEER_PR_REVIEW_OPR_FAILOVER from the environment.
+   */
+  oprFailover?: boolean;
   /** Persist a correlated audit receipt. Never throws the ingest path open. */
   recordReceipt(input: {
     correlationId: string;
@@ -801,7 +808,23 @@ export async function ingestPullRequestEvent(
   // `isHeadCiGreen` lookup is a GitHub read the parked head does not need.
   const breaker = deps.judgeLadderBreaker;
   const exhaustion = breaker?.check() ?? null;
-  if (breaker && exhaustion) {
+  // bdc-xo #7539: with the opr failover on, an open breaker queues the head so
+  // the evaluator refuses codex and opr judges; with it off, today's parking.
+  const oprFailover = deps.oprFailover ?? isOprFailoverEnabled();
+  if (breaker && exhaustion && oprFailover) {
+    log.info(
+      {
+        owner,
+        repo,
+        prNumber,
+        headSha,
+        until: exhaustion.until,
+        rungs: exhaustion.rungs.map(rung => `${rung.binary}=${rung.code}`),
+      },
+      'overseer.pr_review.judge_ladder_exhausted_queued_for_opr'
+    );
+  }
+  if (breaker && exhaustion && !oprFailover) {
     breaker.park({
       correlationId,
       idempotencyKey: reviewIdempotencyKey({ owner, repo, prNumber, headSha }),

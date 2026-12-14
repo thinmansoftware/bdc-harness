@@ -1500,6 +1500,9 @@ export function createRealSubmitDeps(
       if (result.bundleProofUnavailable)
         summary +=
           '\nBundle exclusion unavailable: producer proof missing or untrusted; full diff retained.';
+      // bdc-xo #7539: the refusal COMMENT names the full fixed opr code (fence reason, cap, family).
+      if (result.verdict === 'INDETERMINATE' && result.opr_refused)
+        summary += `\nCodex was unavailable and the opr failover refused: ${oprRefusalCode(result.error)}.`;
       summary += reviewCoverageSummary(result);
       // #847: the INDETERMINATE reason code travels to the submit receipt as
       // well as the PR body, so the event store says WHY (usage_limit_until,
@@ -1534,7 +1537,8 @@ export function createRealSubmitDeps(
               },
             }
           : {}),
-        // bdc-xo #7539: an opr refusal parks the head. The receipt keeps the full fixed code.
+        // bdc-xo #7539: an opr refusal posts a COMMENT and parks the head. The receipt keeps the
+        // full fixed code.
         ...(result.opr_refused
           ? { oprRefused: true, oprRefusalCode: oprRefusalCode(result.error) }
           : {}),
@@ -1542,6 +1546,8 @@ export function createRealSubmitDeps(
         // bdc-xo #7539: the codex_bubblewrap proof is codex's. An opr verdict never carries it,
         // so an opr APPROVE cannot qualify as an execution-backed approval.
         ...(executionProof && result.judge?.rung !== OPR_RUNG_BINARY ? { executionProof } : {}),
+        // bdc-xo #7539: an opr approval is recorded under the opr model, not the codex reviewer.
+        ...(result.judge?.rung === OPR_RUNG_BINARY ? { approvalModel: result.reviewer.model } : {}),
       };
     },
     submitReview: createRealSubmitPullRequestReview(octokit),
@@ -1640,7 +1646,7 @@ export function createRealSubmitDeps(
       // Merge-ready state is last: both execution proof and the actual GitHub
       // response identity are durable in receipts before this can run.
       await maybeRecordReviewApprovalVerdict(
-        { ...input, model: modelReviewer.model },
+        { ...input, model: input.approvalModel ?? modelReviewer.model },
         {
           record: overrides.recordApprovalVerdict,
           onError: error => {

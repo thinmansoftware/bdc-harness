@@ -429,6 +429,34 @@ describe('unreviewed-head reconcile', () => {
     expect(queue.enqueueCalls).toHaveLength(0);
   });
 
+  test('Test 14 (bdc-xo #7539): an open breaker queues the head with the opr flag set and defers it with the flag unset', async () => {
+    const breaker = {
+      check: () => ({ until: '2026-12-14T17:00:00.000Z', rungs: [] }),
+      park: () => {},
+      notify: async () => false,
+    } as unknown as UnreviewedHeadReconcileDeps['judgeLadderBreaker'];
+    const { logger } = captureLogger();
+    const head = sha('6');
+
+    const offQueue = fakeQueue();
+    const off = await runUnreviewedHeadReconcilePass(
+      { ...deps(offQueue, [pr(43, head)]), judgeLadderBreaker: breaker, oprFailover: false },
+      { repos: REPOS, dryRun: false, logger, now: () => NOW_MS }
+    );
+    expect(off.breaker_deferred).toBe(1);
+    expect(off.enqueued).toBe(0);
+    expect(offQueue.enqueueCalls).toHaveLength(0);
+
+    const onQueue = fakeQueue();
+    const on = await runUnreviewedHeadReconcilePass(
+      { ...deps(onQueue, [pr(43, head)]), judgeLadderBreaker: breaker, oprFailover: true },
+      { repos: REPOS, dryRun: false, logger, now: () => NOW_MS }
+    );
+    expect(on.breaker_deferred).toBe(0);
+    expect(on.enqueued).toBe(1);
+    expect(onQueue.enqueueCalls[0]?.idempotencyKey).toBe(`pr-review:${OWNER}/${REPO}#43@${head}`);
+  });
+
   test('a failing repo listing is logged and the other repos still run', async () => {
     const queue = fakeQueue();
     const { logger, lines } = captureLogger();

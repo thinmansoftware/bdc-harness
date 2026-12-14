@@ -50,6 +50,7 @@ import {
   recordOprSpend,
   resetOprDailySpend,
   resolveOprSpendLimits,
+  trustedProcessOutage,
   wholeDiffReason,
   type PrReviewDeps,
   type PrReviewInput,
@@ -2068,6 +2069,9 @@ describe('opr failover (bdc-xo #7539)', () => {
   const catalogLost = (): PrReviewModelResult =>
     brokerCodex(1, '', 'error: model_not_in_accessible_catalog: gpt-6.1-sol');
 
+  /** Spec Tests 1 and 8: codex's login expired. */
+  const authExpired = (): PrReviewModelResult => brokerCodex(1, '', 'error: token_revoked');
+
   interface OprCalls {
     codex: string[];
     opr: OprRungRequest[];
@@ -2181,12 +2185,18 @@ describe('opr failover (bdc-xo #7539)', () => {
     resetJudgeLadderHealth();
   });
 
-  test('Test 1: a codex model_unavailable exit, then opr judges with the exact codex prompt', async () => {
+  test('Test 1: a codex auth_expired exit, then opr judges with the exact codex prompt', async () => {
     const calls = newCalls();
     const outages: (string | null)[] = [];
     const result = await evaluatePullRequest(
       harnessPr,
-      oprDeps(calls, { recordRungOutage: (_binary, outage) => outages.push(outage?.code ?? null) })
+      oprDeps(calls, {
+        invokeModel: async (_binary, prompt) => {
+          calls.codex.push(prompt);
+          return authExpired();
+        },
+        recordRungOutage: (_binary, outage) => outages.push(outage?.code ?? null),
+      })
     );
     expect(calls.codex).toHaveLength(1);
     expect(calls.opr).toHaveLength(1);
@@ -2196,12 +2206,38 @@ describe('opr failover (bdc-xo #7539)', () => {
     expect(result.judge).toEqual({
       rung: 'opr',
       model: 'moonshotai/kimi-k3.1-pro',
-      codex_unavailable: 'model_unavailable',
+      codex_unavailable: 'auth_expired',
     });
     expect(result.reviewer.model).toBe('opr:moonshotai/kimi-k3.1-pro');
     expect(result.opr_refused).toBeUndefined();
-    // The new classification reaches the breaker for codex.
-    expect(outages).toEqual(['model_unavailable']);
+    // The codex outage still reaches the breaker.
+    expect(outages).toEqual(['auth_expired']);
+  });
+
+  test('Test 1: the catalog-lost codex exit is codex_model_not_in_plan, reaches the breaker, and opr judges', async () => {
+    const calls = newCalls();
+    const outages: (string | null)[] = [];
+    const result = await evaluatePullRequest(
+      harnessPr,
+      oprDeps(calls, { recordRungOutage: (_binary, outage) => outages.push(outage?.code ?? null) })
+    );
+    expect(calls.opr).toHaveLength(1);
+    expect(result.judge?.codex_unavailable).toBe('codex_model_not_in_plan');
+    expect(outages).toEqual(['codex_model_not_in_plan']);
+  });
+
+  test('Test 15: the broker classifies a catalog-lost codex as codex_model_not_in_plan, and trustedProcessOutage returns it', () => {
+    for (const stderr of [
+      'error: model_not_in_accessible_catalog: gpt-6.1-sol',
+      '{"error":"model_not_found"}',
+    ]) {
+      const result = brokerCodex(1, '', stderr);
+      expect(result.diagnostic?.terminationClass).toBe('codex_model_not_in_plan');
+      expect(trustedProcessOutage(result)).toEqual({
+        kind: 'codex_model_not_in_plan',
+        code: 'codex_model_not_in_plan',
+      });
+    }
   });
 
   test('Test 1: every classified codex outage engages opr and is named', async () => {
@@ -2209,7 +2245,7 @@ describe('opr failover (bdc-xo #7539)', () => {
       ['token_revoked', 'auth_expired'],
       ["You've hit your usage limit.", 'usage_limit'],
       ['insufficient credits', 'provider_credits_exhausted'],
-      ['{"error":"model_not_found"}', 'model_unavailable'],
+      ['{"error":"model_not_found"}', 'codex_model_not_in_plan'],
     ];
     for (const [stderr, code] of cases) {
       const calls = newCalls();
@@ -2253,50 +2289,50 @@ describe('opr failover (bdc-xo #7539)', () => {
     expect(isCustomerRepo('thinmansoftware/bdc-harness')).toBe(false);
   });
 
-  const fixtureSlugDiff = (path: string): string =>
-    `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -0,0 +1 @@\n+{"tenant":"acme-comics"}`;
+  /** A non-fixture source file (rev 4: slugs match in every path for opr). */
+  const sourceSlugDiff =
+    "diff --git a/src/tenant.ts b/src/tenant.ts\n--- a/src/tenant.ts\n+++ b/src/tenant.ts\n@@ -0,0 +1 @@\n+export const TENANT = 'acme-comics';";
 
-  const fenceCases: {
+  const fenceReasons: {
     name: string;
-    repo: string;
     env: Record<string, string | undefined>;
     fenceDiff: string;
     criteria: string | null;
     error: string;
   }[] = [
     {
-      name: 'an email in the prompt (shopops)',
-      repo: 'shopops',
+      name: 'an email in the prompt',
       env: oprEnv,
       fenceDiff: cleanDiff,
       criteria: 'Contact jane.doe@gmail.com before release.',
       error: 'opr_fence_blocked:hit:email',
     },
     {
-      name: 'a tenant slug in a shopops diff',
-      repo: 'shopops',
+      // The prompt's diff stays clean, so only the diff-mode scan can see this slug.
+      name: 'a tenant slug in a non-fixture source file',
       env: oprEnv,
-      fenceDiff: fixtureSlugDiff('test/fixtures/tenants.json'),
+      fenceDiff: sourceSlugDiff,
       criteria: null,
       error: 'opr_fence_blocked:hit:tenant_slug',
     },
     {
-      name: 'a tenant slug in the prompt (shopops-v2, seed file)',
-      repo: 'shopops-v2',
+      name: 'a tenant slug in the prompt',
       env: oprEnv,
-      fenceDiff: fixtureSlugDiff('db/seed/tenants.sql'),
-      criteria: null,
+      fenceDiff: cleanDiff,
+      criteria: 'Ship the acme-comics storefront banner.',
       error: 'opr_fence_blocked:hit:tenant_slug',
     },
     {
-      name: 'slugs unset (shopops-v2)',
-      repo: 'shopops-v2',
+      name: 'slugs unset',
       env: { OPENROUTER_API_KEY: OPR_SECRET },
       fenceDiff: cleanDiff,
       criteria: null,
       error: 'opr_fence_blocked:scan_unavailable:tenant_slugs_unset',
     },
   ];
+  const fenceCases = ['shopops', 'shopops-v2'].flatMap(repo =>
+    fenceReasons.map(reason => ({ ...reason, repo, name: `${reason.name} (${repo})` }))
+  );
   for (const fence of fenceCases) {
     test(`Test 3: the fence blocks ${fence.name}, with zero calls`, async () => {
       const api = openRouterFetch(() => kimiReply(reviewJson('APPROVE')));
@@ -2307,7 +2343,7 @@ describe('opr failover (bdc-xo #7539)', () => {
           ...realOpenRouter(api.fetchImpl, fence.env),
           fetchAcceptanceCriteria: async () => fence.criteria,
           fetchEvidence: async () => ({
-            diff: fence.fenceDiff,
+            diff: '+ const safe = true;',
             fenceDiff: fence.fenceDiff,
             pullRequestBody: 'Builder-Family: claude',
             checks: passing,
@@ -2451,7 +2487,7 @@ describe('opr failover (bdc-xo #7539)', () => {
       for (const value of [undefined, '', 'true', '0']) {
         if (value === undefined) delete process.env.OVERSEER_PR_REVIEW_OPR_FAILOVER;
         else process.env.OVERSEER_PR_REVIEW_OPR_FAILOVER = value;
-        for (const ending of [catalogLost, () => brokerCodex(1, '', 'segfault')]) {
+        for (const ending of [authExpired, catalogLost, () => brokerCodex(1, '', 'segfault')]) {
           resetJudgeLadderHealth();
           const calls = newCalls();
           const deps = oprDeps(calls, { invokeModel: async () => ending() });
@@ -2665,7 +2701,7 @@ describe('opr failover (bdc-xo #7539)', () => {
       summary:
         'Independent review by the Overseer App at head `' +
         HEAD_B +
-        '`.\nReview depth: CI only\nJudge: opr / moonshotai/kimi-k3.1-pro (Codex unavailable: model_unavailable)\n\n[blocker] src/old.ts:10: earlier finding\nReview coverage: exhaustive',
+        '`.\nReview depth: CI only\nJudge: opr / moonshotai/kimi-k3.1-pro (Codex unavailable: codex_model_not_in_plan)\n\n[blocker] src/old.ts:10: earlier finding\nReview coverage: exhaustive',
       changed_files: ['src/changed.ts'],
     };
     expect(wholeDiffReason(oprPrior)).toBe('That earlier review was judged by the opr failover');

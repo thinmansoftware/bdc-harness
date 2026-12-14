@@ -28,8 +28,7 @@ import {
   OPR_RUNG_MODEL_FAMILY,
   invokeOpenRouterReviewRung,
   isOprFailoverEnabled,
-  namesMoonshotModel,
-  parseBuilderFamilies,
+  oprBuilderFamilyRefusal,
   readOpenRouterCredits,
   type OprCreditsRead,
   type OprRungOutcome,
@@ -209,7 +208,8 @@ export interface PrReviewResult {
   judge?: { rung: string; model: string; codex_unavailable?: string };
   /**
    * bdc-xo #7539: the opr failover engaged and refused or failed (fence, family, spend, error).
-   * The submit path parks the head: it posts nothing, never REQUEST_CHANGES.
+   * The submit path posts one COMMENT naming the refusal and parks the head, never
+   * REQUEST_CHANGES.
    */
   opr_refused?: boolean;
 }
@@ -838,7 +838,7 @@ function safeEvidenceLabel(error: unknown): string {
   return 'unknown';
 }
 
-function trustedProcessOutage(result: PrReviewModelResult): JudgeOutage | null {
+export function trustedProcessOutage(result: PrReviewModelResult): JudgeOutage | null {
   const diagnostic = result.diagnostic;
   if (!isTrustedProcessTermination(diagnostic) || diagnostic.exitCode !== result.exitCode)
     return null;
@@ -847,7 +847,7 @@ function trustedProcessOutage(result: PrReviewModelResult): JudgeOutage | null {
     case 'usage_limit':
     case 'usage_limit_until':
     case 'provider_credits_exhausted':
-    case 'model_unavailable':
+    case 'codex_model_not_in_plan':
       // The public projection has no raw provider date. Use the existing bounded TTL.
       return { kind: diagnostic.terminationClass, code: diagnostic.terminationClass };
     default:
@@ -1208,9 +1208,7 @@ export async function evaluatePullRequest(
     if (!nonEmpty(binary)) continue;
     if (!supported.includes(binary)) {
       diagnostics.push(terminationDiagnostic('unsupported_binary', null));
-      // `model_unavailable` is also a codex outage code (#7539); a rung that ran keeps its code.
-      if (lastError === 'model_unavailable' && !reachedAnyRung && !nonTransportFailure)
-        lastError = 'unsupported_binary';
+      if (lastError === 'model_unavailable') lastError = 'unsupported_binary';
       continue;
     }
     if (binary === 'codex') codexUnavailable = null;
@@ -1329,8 +1327,7 @@ export async function evaluatePullRequest(
             (isTransportError(error) ? 'transport_error' : 'unknown_error'));
       diagnostics.push(known ?? terminationDiagnostic(kind, null, invocationId));
       if (kind === 'unsupported_binary') {
-        if (lastError === 'model_unavailable' && !reachedAnyRung && !nonTransportFailure)
-          lastError = 'unsupported_binary';
+        if (lastError === 'model_unavailable') lastError = 'unsupported_binary';
         continue;
       }
       // A rate limit raised by the model seam (the judge CLIs read GitHub too)
@@ -1390,7 +1387,8 @@ export async function evaluatePullRequest(
   }
   // bdc-xo #7539: the opr failover. It runs only with the flag on and codex unavailable (a
   // classified outage or an open breaker); every other ending of the loop falls through to the
-  // classification below, unchanged. Any refusal or failure parks the head (opr_refused).
+  // classification below, unchanged. Any refusal or failure is opr_refused: submit posts one
+  // COMMENT naming it and parks the head.
   if (oprFailover && codexUnavailable) {
     const oprStartedAt = Date.now();
     const refused = (code: string): PrReviewResult => ({
@@ -1555,13 +1553,8 @@ async function runOprRung(
   prompt: string,
   evidence: { pullRequestBody?: string | null; fenceDiff?: string | null }
 ): Promise<OprRungOutcome> {
-  const body = evidence.pullRequestBody ?? '';
-  const families = parseBuilderFamilies(body);
-  if (families.length === 0) return { kind: 'failed', code: 'opr_builder_family_unknown' };
-  if (families.includes(OPR_RUNG_MODEL_FAMILY)) {
-    return { kind: 'failed', code: 'opr_builder_family_open' };
-  }
-  if (namesMoonshotModel(body)) return { kind: 'failed', code: 'opr_builder_model_moonshotai' };
+  const familyRefusal = oprBuilderFamilyRefusal(evidence.pullRequestBody ?? '');
+  if (familyRefusal) return { kind: 'failed', code: familyRefusal };
 
   const limits = resolveOprSpendLimits();
   if (prompt.length > limits.maxPromptChars) return spendCap('prompt_chars');

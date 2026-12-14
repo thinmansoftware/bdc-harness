@@ -87,6 +87,10 @@ export interface ScanOptions {
    *  fail-closed condition (scan_unavailable) -- the caller cannot prove the
    *  change is free of a real tenant slug without them. */
   tenantSlugs?: readonly string[];
+  /** bdc-xo #7539, the opr review failover only: match tenant slugs in every
+   *  diff path and in prompt mode, not only in fixture paths. Default false
+   *  keeps the Cauldron node failover's fixture-path gating. */
+  tenantSlugsEverywhere?: boolean;
   /** Worktree path -- used to honor .gitleaks.toml / .gitleaksignore. */
   cwd?: string;
   /** Injectable gitleaks runner (tests stub it). Default runs the real binary. */
@@ -456,10 +460,13 @@ export async function scanDiffForOpenRouter(text: string, opts: ScanOptions): Pr
     // text (no fixture path context); email/phone/stripe do. Each hit records
     // the match's actual character offset (prompt:<offset>), not the text
     // length -- useMatchOffset=true derives the offset per match.
-    hits.push(...scanLineForPatterns(text, 'prompt', 0, tenantSlugs, false, true));
+    // tenantSlugsEverywhere (opr only) matches slugs in the prompt text too.
+    const everywhere = opts.tenantSlugsEverywhere === true;
+    hits.push(...scanLineForPatterns(text, 'prompt', 0, tenantSlugs, everywhere, true));
   } else {
+    const everywhere = opts.tenantSlugsEverywhere === true;
     for (const dl of flattenUnifiedDiff(text)) {
-      const allowTenantSlug = FIXTURE_PATH_RE.test(dl.file);
+      const allowTenantSlug = everywhere || FIXTURE_PATH_RE.test(dl.file);
       hits.push(...scanLineForPatterns(dl.content, dl.file, dl.line, tenantSlugs, allowTenantSlug));
     }
   }

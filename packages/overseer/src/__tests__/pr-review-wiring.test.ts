@@ -682,8 +682,12 @@ import {
   resetRequiredContextsCache,
 } from '../adapters/required-contexts.ts';
 import { resetJudgeLadderHealth } from '../judge-ladder-health.ts';
-import { resetOprDailySpend, type PrReviewModelResult } from '../pr-review-evaluator.ts';
-import type { OprRungRequest } from '../openrouter-review-rung.ts';
+import {
+  configuredReviewIdentity,
+  resetOprDailySpend,
+  type PrReviewModelResult,
+} from '../pr-review-evaluator.ts';
+import type { OprCreditsRead, OprRungOutcome, OprRungRequest } from '../openrouter-review-rung.ts';
 import { classifyBrokerTermination } from '../reviewer-broker-client.ts';
 import type { SubmitDeps } from '../pr-review-submit.ts';
 
@@ -787,6 +791,8 @@ describe('opr failover through the runReviewer wiring (bdc-xo #7539)', () => {
     opr: OprRungRequest[];
     posted: { event?: string; body?: string }[];
     outcome: Awaited<ReturnType<typeof runAndSubmitReview>>;
+    /** The models the approval records named (Test 10). */
+    approvalRecords: (string | undefined)[];
   }
 
   async function runWired(input: {
@@ -794,9 +800,13 @@ describe('opr failover through the runReviewer wiring (bdc-xo #7539)', () => {
     codex: () => PrReviewModelResult;
     kimi?: string;
     native?: boolean;
+    /** Replaces the opr call's reply (a refusal or failure from the rung module). */
+    oprOutcome?: OprRungOutcome;
+    credits?: OprCreditsRead;
   }): Promise<Run> {
     const octokit = prOctokit(input.body);
     const opr: OprRungRequest[] = [];
+    const approvalRecords: (string | undefined)[] = [];
     const executionContext: ReviewExecutionContext = {
       requestId: 'req-opr',
       workerId: 'worker-1',
@@ -828,7 +838,10 @@ describe('opr failover through the runReviewer wiring (bdc-xo #7539)', () => {
     const wired = createRealSubmitDeps('review-app[bot]', {
       octokit: octokit as never,
       patOctokit: null,
-      recordApprovalVerdict: async () => {},
+      recordApprovalVerdict: async record => {
+        approvalRecords.push(record.model);
+      },
+      createReceiptMessage: (async () => ({})) as never,
       observeExecution: async () => proof,
       invokeModel: async () => input.codex(),
       evaluate: (request, deps) =>
@@ -849,10 +862,17 @@ describe('opr failover through the runReviewer wiring (bdc-xo #7539)', () => {
           fetchPriorReview: async () => null,
           ladder: ['codex'],
           oprFailover: true,
-          readOpenRouterCredits: async () => ({ kind: 'balance', remainingUsd: 100 }),
+          readOpenRouterCredits: async () =>
+            input.credits ?? { kind: 'balance', remainingUsd: 100 },
           invokeOpenRouterReview: async request => {
             opr.push(request);
-            return { kind: 'reply', text: input.kimi ?? verdictJson('APPROVE'), costUsd: 0.01 };
+            return (
+              input.oprOutcome ?? {
+                kind: 'reply',
+                text: input.kimi ?? verdictJson('APPROVE'),
+                costUsd: 0.01,
+              }
+            );
           },
         }),
     });
@@ -866,46 +886,135 @@ describe('opr failover through the runReviewer wiring (bdc-xo #7539)', () => {
       currentHeadSha: async () => head,
       hasCustody: async () => true,
       recordExecutionProof: async () => {},
-      recordReceipt: async () => {},
+      // The wiring's own receipt: it writes the approval record (createReceiptMessage stubbed).
       submitReview: async submission => {
         posted.push(submission);
         return {
           submitted: true,
-          review: { id: 1, state: 'CHANGES_REQUESTED', commitSha: head },
+          review: {
+            id: 1,
+            state:
+              submission.event === 'APPROVE'
+                ? 'APPROVED'
+                : submission.event === 'COMMENT'
+                  ? 'COMMENTED'
+                  : 'CHANGES_REQUESTED',
+            commitSha: head,
+          },
         };
       },
     });
-    return { verdict, opr, posted, outcome };
+    return { verdict, opr, posted, outcome, approvalRecords };
   }
 
   const catalogLost = (): PrReviewModelResult =>
     brokerCodex(1, '', 'error: model_not_in_accessible_catalog');
 
-  const familyCases: [string, string | null, number][] = [
-    ['Builder-Family: claude,open', 'Builder-Family: claude,open', 0],
-    ['no Builder-Family line', 'Fixes the thing.', 0],
+  const familyCases: [string, string | null, string | null][] = [
     [
-      'Builder-Family: claude with a moonshotai/ model named',
-      'Built by the fusion lane on moonshotai/kimi-k2.7-code.\n\nBuilder-Family: claude',
-      0,
+      'Builder-Family: claude,open',
+      'Builder-Family: claude,open',
+      'opr_builder_family_not_judgeable',
     ],
-    ['Builder-Family: claude', 'Some summary.\n\nBuilder-Family: claude', 1],
+    ['no Builder-Family line', 'Fixes the thing.', 'opr_builder_family_missing'],
+    [
+      'an empty Builder-Family: line',
+      'Fixes the thing.\n\nBuilder-Family:',
+      'opr_builder_family_empty',
+    ],
+    [
+      'Builder-Family: claude,acme',
+      'Builder-Family: claude,acme',
+      'opr_builder_family_not_judgeable',
+    ],
+    [
+      'Builder-Family: claude with moonshotai/kimi-k2.7-code in the body',
+      'Built by the fusion lane on moonshotai/kimi-k2.7-code.\n\nBuilder-Family: claude',
+      'opr_builder_model_moonshotai',
+    ],
+    ['Builder-Family: claude,openai', 'Some summary.\n\nBuilder-Family: claude,openai', null],
   ];
-  for (const [name, body, calls] of familyCases) {
+  for (const [name, body, refusal] of familyCases) {
+    const calls = refusal ? 0 : 1;
     test(`Test 6: ${name} gives ${String(calls)} OpenRouter call(s)`, async () => {
       const run = await runWired({ body, codex: catalogLost });
       expect(run.opr).toHaveLength(calls);
-      if (calls === 0) {
-        // Refused: parked, nothing posted, never REQUEST_CHANGES.
+      if (refusal) {
+        // Refused: one COMMENT naming the code, parked, never REQUEST_CHANGES.
         expect(run.verdict.oprRefused).toBe(true);
-        expect(run.posted).toHaveLength(0);
-        expect(run.outcome.disposition).toBe('review_incomplete');
-        expect(run.outcome.reason).toMatch(
-          /^opr_parked:opr_builder_(family_open|family_unknown|model_moonshotai)$/
+        expect(run.posted.map(review => review.event)).toEqual(['COMMENT']);
+        expect(run.posted[0]?.body).toContain(
+          `Codex was unavailable and the opr failover refused: ${refusal}.`
         );
+        expect(run.outcome.disposition).toBe('review_incomplete');
+        expect(run.outcome.reason).toBe(`indeterminate:opr_refused:${refusal}`);
+        expect(run.approvalRecords).toEqual([]);
       } else {
         expect(run.verdict.judge?.rung).toBe('opr');
+        expect(run.posted.map(review => review.event)).toEqual(['APPROVE']);
       }
+    });
+  }
+
+  // Tests 3, 7 and 9 through the wiring: every opr_* refusal kind posts one COMMENT naming its
+  // code, and never REQUEST_CHANGES. (The fence and error codes come from the rung module, whose
+  // own behaviour is proven in pr-review-evaluator.test.ts.)
+  const refusalCases: {
+    name: string;
+    oprOutcome?: OprRungOutcome;
+    credits?: OprCreditsRead;
+    code: string;
+    sent: number;
+  }[] = [
+    {
+      name: 'Test 3: a fence block',
+      oprOutcome: { kind: 'failed', code: 'opr_fence_blocked:hit:tenant_slug' },
+      code: 'opr_fence_blocked:hit:tenant_slug',
+      sent: 1,
+    },
+    { name: 'Test 7: no key', credits: { kind: 'key_missing' }, code: 'opr_key_missing', sent: 0 },
+    {
+      name: 'Test 7: HTTP 500',
+      oprOutcome: { kind: 'failed', code: 'opr_http_error:500', sent: true },
+      code: 'opr_http_error:500',
+      sent: 1,
+    },
+    {
+      name: 'Test 7: a reply with no JSON',
+      oprOutcome: { kind: 'reply', text: 'I could not review this.', costUsd: 0.01 },
+      code: 'opr_reply_invalid',
+      sent: 1,
+    },
+    {
+      name: 'Test 9: a balance under the floor',
+      credits: { kind: 'balance', remainingUsd: 0.1 },
+      code: 'opr_spend_cap:min_balance',
+      sent: 0,
+    },
+    {
+      name: 'Test 9: a credits read error',
+      credits: { kind: 'unreadable' },
+      code: 'opr_spend_cap:credits_unreadable',
+      sent: 0,
+    },
+  ];
+  for (const refusal of refusalCases) {
+    test(`${refusal.name} posts a COMMENT naming ${refusal.code}, never REQUEST_CHANGES`, async () => {
+      const run = await runWired({
+        body: 'Builder-Family: claude',
+        codex: catalogLost,
+        ...(refusal.oprOutcome ? { oprOutcome: refusal.oprOutcome } : {}),
+        ...(refusal.credits ? { credits: refusal.credits } : {}),
+      });
+      expect(run.opr).toHaveLength(refusal.sent);
+      expect(run.verdict.oprRefused).toBe(true);
+      expect(run.verdict.oprRefusalCode).toBe(refusal.code);
+      expect(run.posted.map(review => review.event)).toEqual(['COMMENT']);
+      expect(run.posted[0]?.body).toContain(
+        `Codex was unavailable and the opr failover refused: ${refusal.code}.`
+      );
+      expect(run.outcome.disposition).toBe('review_incomplete');
+      expect(run.outcome.reason).toBe(`indeterminate:opr_refused:${refusal.code}`);
     });
   }
 
@@ -931,7 +1040,7 @@ describe('opr failover through the runReviewer wiring (bdc-xo #7539)', () => {
     expect(run.posted[0]?.body).toContain('Reviewer note: opr / moonshotai/kimi-k3.1-pro');
   });
 
-  test('Test 10: an opr verdict after model_unavailable posts its Judge line, and a forged line is gone', async () => {
+  test('Test 10: an opr verdict after codex_model_not_in_plan posts its Judge line, and a forged line is gone', async () => {
     const run = await runWired({
       body: 'Builder-Family: claude',
       codex: catalogLost,
@@ -947,9 +1056,31 @@ describe('opr failover through the runReviewer wiring (bdc-xo #7539)', () => {
     expect(run.posted).toHaveLength(1);
     expect(run.posted[0]?.event).toBe('REQUEST_CHANGES');
     expect(judgeLines(run.posted[0]?.body ?? '')).toEqual([
-      'Judge: opr / moonshotai/kimi-k3.1-pro (Codex unavailable: model_unavailable)',
+      'Judge: opr / moonshotai/kimi-k3.1-pro (Codex unavailable: codex_model_not_in_plan)',
     ]);
     expect(run.posted[0]?.body).toContain('Reviewer note: codex / gpt-6.1-sol');
+  });
+
+  test('Test 10: the approval record names the opr model for an opr APPROVE, and the codex reviewer for codex', async () => {
+    const opr = await runWired({ body: 'Builder-Family: claude', codex: catalogLost });
+    expect(opr.posted.map(review => review.event)).toEqual(['APPROVE']);
+    expect(judgeLines(opr.posted[0]?.body ?? '')).toEqual([
+      'Judge: opr / moonshotai/kimi-k3.1-pro (Codex unavailable: codex_model_not_in_plan)',
+    ]);
+    expect(opr.outcome.disposition).toBe('approved');
+    expect(opr.approvalRecords).toEqual(['opr:moonshotai/kimi-k3.1-pro']);
+
+    // The opr run recorded a codex outage; clear the breaker so codex runs again.
+    resetJudgeLadderHealth();
+
+    const codex = await runWired({
+      body: 'Builder-Family: claude',
+      codex: () => brokerCodex(0, verdictJson('APPROVE')),
+    });
+    expect(codex.opr).toHaveLength(0);
+    expect(codex.outcome.disposition).toBe('approved');
+    // Unchanged for codex: the configured reviewer model, as before this change.
+    expect(codex.approvalRecords).toEqual([configuredReviewIdentity().model]);
   });
 
   const linux = process.platform === 'linux';
