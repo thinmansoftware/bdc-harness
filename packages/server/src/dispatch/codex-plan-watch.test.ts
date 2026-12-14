@@ -104,7 +104,10 @@ describe('codex plan watch (bdc-xo#7538)', () => {
     await h.run();
     expect(h.posted).toHaveLength(1);
     expect(h.posted[0].issue).toEqual({ owner: 'thinmansoftware', repo: 'bdc-xo', number: 4108 });
-    const visible = h.posted[0].body.replace(/<!--[^>]*-->\n?/g, '');
+    const visible = h.posted[0].body
+      .split('\n')
+      .filter(line => !line.startsWith('<!-- codex-plan-watch:'))
+      .join('\n');
     expect(visible).toBe('Codex plan claim reads free (was pro)');
 
     await h.run();
