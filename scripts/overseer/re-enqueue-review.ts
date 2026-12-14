@@ -25,8 +25,16 @@
 export const REVIEW_RECIPIENT = 'overseer-reviewer';
 export const OPERATOR_SENDER = 'operator';
 export const REREVIEW_REASON_PREFIX = 'operator_request:rereview_failed:';
-/** A done row whose verdict was indeterminate prompt_too_large (WO-HARNESS-BUNDLE-REVIEW-PROOF-REPAIR-01 D2b). */
+/**
+ * A done row whose verdict was indeterminate prompt_too_large (WO-HARNESS-BUNDLE-REVIEW-PROOF-REPAIR-01
+ * D2b) or indeterminate auth_expired (bdc-xo#7534).
+ */
 export const REREVIEW_INDETERMINATE_PREFIX = 'operator_request:rereview_indeterminate:';
+/** The exact indeterminate reasons a done row may be re-enqueued for; nothing else, no prefix match. */
+const RE_ENQUEUEABLE_INDETERMINATE = new Set([
+  'indeterminate:prompt_too_large',
+  'indeterminate:auth_expired',
+]);
 const HEX40 = /^[a-f0-9]{40}$/i;
 
 function verdictOf(row: ReviewRow): { disposition?: unknown; reason?: unknown } {
@@ -38,13 +46,14 @@ function verdictOf(row: ReviewRow): { disposition?: unknown; reason?: unknown } 
   }
 }
 
-/** Exactly the indeterminate prompt_too_large verdict, posted as changes_requested and mapped to done. */
+/** Exactly an accepted indeterminate verdict, posted as changes_requested and mapped to done. */
 function isDoneIndeterminate(row: ReviewRow): boolean {
   const verdict = verdictOf(row);
   return (
     row.status === 'done' &&
     verdict.disposition === 'changes_requested' &&
-    verdict.reason === 'indeterminate:prompt_too_large'
+    typeof verdict.reason === 'string' &&
+    RE_ENQUEUEABLE_INDETERMINATE.has(verdict.reason)
   );
 }
 
@@ -114,8 +123,8 @@ function order(a: ReviewRow, b: ReviewRow): number {
 
 /**
  * Pure decision: refuse with one plain line, or build the exact message to send. A newest row that
- * is done with the indeterminate prompt_too_large verdict also qualifies, unless `failedOnly` (the
- * rebuild-edge sweep re-runs failed rows only).
+ * is done with the indeterminate prompt_too_large or auth_expired verdict also qualifies, unless
+ * `failedOnly` (the rebuild-edge sweep re-runs failed rows only).
  */
 export function decide(
   rows: ReviewRow[],

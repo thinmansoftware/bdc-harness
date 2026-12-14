@@ -212,6 +212,96 @@ describe('decision', () => {
     ).toContain('is done');
   });
 
+  const authExpired = JSON.stringify({
+    disposition: 'changes_requested',
+    reason: 'indeterminate:auth_expired',
+  });
+
+  test('RER-4 a done row with indeterminate auth_expired is re-enqueued like prompt_too_large (bdc-xo#7534)', async () => {
+    const older = row('failed');
+    const prior = row('done', head, { result_body: authExpired });
+    const rows = [older, prior, row('cancelled')];
+    const d = decide(rows, input);
+    expect(d.ok).toBe(true);
+    if (!d.ok) return;
+    expect(d.prior.id).toBe(prior.id);
+    expect(d.message.repeat_reason).toBe(
+      `operator_request:rereview_indeterminate:${head} ${reason}`
+    );
+    expect(isAutoRereviewReason(d.message.repeat_reason)).toBe(false);
+    expect(d.message.idempotency_key).toBe(`pr-rereview:${repository}#${pr}@${head}:4`);
+    expect(d.message.body).toBe(prior.body);
+    expect(d.message.correlation_id).toBe(`pr-review:${repository}#${pr}@${head}`);
+
+    const sent: OutgoingMessage[] = [];
+    const port: DispatchPort = {
+      list: async () => rows,
+      send: async message => {
+        sent.push(message);
+        return { id: 'new-row', status: 'queued' };
+      },
+    };
+    const result = await reEnqueue(port, input);
+    expect(result.code).toBe(0);
+    expect(result.lines[0]).toBe(
+      `REENQUEUED row=new-row head=${head} prior=${prior.id}:done-indeterminate sender=operator`
+    );
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.idempotency_key).toBe(`pr-rereview:${repository}#${pr}@${head}:4`);
+  });
+
+  test('RER-5 guards: only prompt_too_large and auth_expired qualify; the edge sweep path still refuses both', () => {
+    const verdicts: [string, string][] = [
+      [
+        JSON.stringify({
+          disposition: 'changes_requested',
+          reason: 'indeterminate:some_other_reason',
+        }),
+        'changes_requested/indeterminate:some_other_reason',
+      ],
+      [JSON.stringify({ disposition: 'approved' }), 'approved'],
+      [
+        JSON.stringify({
+          disposition: 'changes_requested',
+          findings: [{ file: 'a.ts', line: 1, note: 'real finding' }],
+        }),
+        'changes_requested',
+      ],
+      [
+        JSON.stringify({ disposition: 'approved', reason: 'indeterminate:auth_expired' }),
+        'approved/indeterminate:auth_expired',
+      ],
+      [
+        JSON.stringify({
+          disposition: 'changes_requested',
+          reason: 'indeterminate:auth_expired:x',
+        }),
+        'changes_requested/indeterminate:auth_expired:x',
+      ],
+      [
+        JSON.stringify({ disposition: 'changes_requested', reason: 'auth_expired' }),
+        'changes_requested/auth_expired',
+      ],
+    ];
+    for (const [resultBody, verdict] of verdicts) {
+      const done = row('done', head, { result_body: resultBody });
+      const line = refusal([done]);
+      expect(line).toContain(`row ${done.id}`);
+      expect(line).toContain('is done, not failed');
+      expect(line).toContain(`verdict ${verdict}`);
+    }
+    // prompt_too_large is still accepted.
+    expect(refusal([row('done', head, { result_body: indeterminate })])).toBeNull();
+    // The rebuild-edge sweep (failedOnly) never re-runs a done row, whichever reason.
+    for (const resultBody of [indeterminate, authExpired]) {
+      const d = decide([row('done', head, { result_body: resultBody })], input, {
+        failedOnly: true,
+      });
+      expect(d.ok).toBe(false);
+      if (!d.ok) expect(d.refusal).toContain('is done, not failed');
+    }
+  });
+
   test('RER-3 failed-row outcomes are unchanged and the edge sweep never re-runs a done row', async () => {
     const failed = row('failed');
     const d = decide([failed], input);

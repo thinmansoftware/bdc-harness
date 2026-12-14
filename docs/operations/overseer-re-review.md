@@ -1,4 +1,4 @@
-# Re-enqueue one Overseer review for a head whose newest review FAILED or ended indeterminate prompt_too_large
+# Re-enqueue one Overseer review for a head whose newest review FAILED or ended indeterminate prompt_too_large or auth_expired
 
 Work order WO-HARNESS-OVERSEER-REREVIEW-FAILED-HEAD-COMMAND-01 (bdc-xo#5564), extended by WO-HARNESS-BUNDLE-REVIEW-PROOF-REPAIR-01 (bdc-xo#6398). Script: `scripts/overseer/re-enqueue-review.ts`, copied into the image at `/app/scripts/overseer/re-enqueue-review.ts`.
 
@@ -19,6 +19,8 @@ Timing and re-runs (#6398 D2). When a pull request changes the bundle and its ne
 The consumer authenticates the Actions run/attempt/suite/check/job/step and complete Git tree inventory, reconciles every text hunk against base/head blobs, preserves genuine binary markers, and requires raw LF-only bundle bytes. Untrusted/missing producer proof retains the entire authenticated diff; incomplete source coverage prevents review. A protected notice names any exact-file exclusion and proof identities independently of model findings. Both live head and base must still match immediately before publication. Exclusion does not relax required-check or prompt-cap gates.
 
 A review row at a head ended `done` with result `changes_requested` / `indeterminate:prompt_too_large` (done-indeterminate), for example a bundle review that started before its Test Suite run finished, and the cause is now fixed (#6398 D2b). The same command re-enqueues it.
+
+A review row at a head ended `done` with result `changes_requested` / `indeterminate:auth_expired` (also done-indeterminate): the reviewer's Codex sign-in had expired, and the sign-in is now good again (bdc-xo#7534). The same command re-enqueues it, the same way.
 
 A review row at a head ended `failed` (for example `review_incomplete` / `review_body_credential_leak`), the cause is now fixed, and the pull request has not changed. Nothing else will start a review of that head:
 
@@ -55,7 +57,7 @@ One `run_review` message to `overseer-reviewer`:
 - body: the prior row's body, unchanged (the same owner, repo, pull request number, head, base and author the failed review used); the command reads nothing from GitHub and cannot move a head;
 - subject key `gh:<owner>/<repo>#<n>`, correlation id `pr-review:<owner>/<repo>#<n>@<head>` (as the push path writes them);
 - idempotency key `pr-rereview:<owner>/<repo>#<n>@<head>:<k>`, where k is the number of rows already at that head plus one: a second run from the same state computes the same key and Dispatch returns the same row, so two runs at once create one row;
-- `repeat_reason` `operator_request:rereview_failed:<head> <your reason>` (Dispatch requires a reason once a failed row exists), or `operator_request:rereview_indeterminate:<head> <your reason>` for a done-indeterminate row. The prefix is not the automatic-re-review prefix, so it is not counted as an automatic re-review;
+- `repeat_reason` `operator_request:rereview_failed:<head> <your reason>` (Dispatch requires a reason once a failed row exists), or `operator_request:rereview_indeterminate:<head> <your reason>` for a done-indeterminate row (`prompt_too_large` or `auth_expired`). The prefix is not the automatic-re-review prefix, so it is not counted as an automatic re-review;
 - sender `operator`, through `POST /api/dispatch/messages` with the container's operator token header (the same route a hand-enqueue uses). With `DISPATCH_SENDER_AUTH_MODE` unset the route takes the requested sender as a legacy sender with no principal, so the row carries sender `operator` and no principal id. The command never uses the system sender `overseer`; if the route refuses `operator` (HTTP 401 or 403, for example if sender auth is switched to `enforce`) it stops with a plain line. It does not widen the route.
 
 ## When it refuses (exit 2, one plain line)
@@ -63,7 +65,7 @@ One `run_review` message to `overseer-reviewer`:
 - the head is not 40 hex characters, or the reason is shorter than 10 characters;
 - there is no review row at that head;
 - a review is already `queued` or `claimed` at that head (the line names the row);
-- the newest NON-cancelled row at that head (highest `seq`) is neither `failed` nor done-indeterminate (`done` with exactly `changes_requested` / `indeterminate:prompt_too_large`); the line names the row, its status and its verdict (use the push, recheck or reconcile path instead). Every other `done` row is refused. Cancelled rows are skipped on purpose: when a claim wins, Dispatch cancels the other deliveries of the same head as `superseded_by_claim`, and those can be created AFTER the row that failed (PR 101, 2026-11-12: row 97be1431 failed, then six duplicates were cancelled; the first version of this command refused with "the newest row is cancelled, not failed").
+- the newest NON-cancelled row at that head (highest `seq`) is neither `failed` nor done-indeterminate (`done` with exactly `changes_requested` / `indeterminate:prompt_too_large` or exactly `changes_requested` / `indeterminate:auth_expired`); the line names the row, its status and its verdict (use the push, recheck or reconcile path instead). Every other `done` row is refused. Cancelled rows are skipped on purpose: when a claim wins, Dispatch cancels the other deliveries of the same head as `superseded_by_claim`, and those can be created AFTER the row that failed (PR 101, 2026-11-12: row 97be1431 failed, then six duplicates were cancelled; the first version of this command refused with "the newest row is cancelled, not failed").
 - every row at that head is cancelled (nothing failed to re-run).
 
 ## Proof it worked
