@@ -48,6 +48,7 @@ On 2026-11-13 two rebuilds hung before the container printed a single line and w
 - **V** waits up to 360 seconds. Docker's `unhealthy` does not end the wait (Docker keeps checking); only `healthy`, a restart count above 1, or the bound do.
 - **Before any rollback** the script saves `docker logs --timestamps archon-app-1`, the health log and `docker top archon-app-1` to `$HOME/rebuild-fail-<stamp>.log`, `.health.json` and `.top.txt` (or `$REBUILD_FAIL_DIR` when set) and prints the three paths. The rollback removes the container and its output, so read these files first when a rebuild exits 4.
 - **P4** checks the backup with `sudo test -s`, and the backup **prune** runs inside one `sudo sh -c` with the folder as an argument: `/opt/bdc/archon-data` is mode 750 owned by the app user, so a plain `[ -s ]` or `ls` as the ssh user saw nothing (bdc-xo #6097).
+- **Codex plan watch** (bdc-xo #7538): each Duty Officer tick reads the plan claim (`https://api.openai.com/auth` -> `chatgpt_plan_type` in the id token of `$CODEX_HOME/auth.json`, default `/home/appuser/.codex/auth.json`), read only, and comments once on bdc-xo #4108 when the value changes from the last one reported there. After a rebuild, check one run with `docker logs archon-app-1 2>&1 | grep codex_plan_watch_pass | tail -1`: it prints the plan value only.
 
 ## Keys are not part of a build
 

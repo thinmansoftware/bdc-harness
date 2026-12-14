@@ -33,6 +33,7 @@ import {
   runWorkerHeartbeatAlarm,
   type WorkerAlarmIssueComment,
 } from './worker-heartbeat-alarm';
+import { runCodexPlanWatch } from './codex-plan-watch';
 
 const log = createLogger('dispatch/duty-officer-clock');
 
@@ -98,6 +99,8 @@ export interface DutyOfficerClockDeps {
   getWorker?: (workerId: string) => Promise<DispatchWorker | null>;
   postAlarmComment?: (issue: DutyOfficerStaleIssue, body: string) => Promise<void>;
   listAlarmIssueComments?: (issue: DutyOfficerStaleIssue) => Promise<WorkerAlarmIssueComment[]>;
+  /** Codex plan lapse warning (bdc-xo#7538); wired only in the real deps. */
+  codexPlanWatch?: () => Promise<unknown>;
   now?: () => Date;
 }
 
@@ -318,6 +321,11 @@ export function createRealDutyOfficerClockDeps(): DutyOfficerClockDeps {
     getWorker,
     postAlarmComment: postWorkerAlarmComment,
     listAlarmIssueComments: listWorkerAlarmIssueComments,
+    codexPlanWatch: () =>
+      runCodexPlanWatch({
+        listIssueComments: listWorkerAlarmIssueComments,
+        postComment: postWorkerAlarmComment,
+      }),
     judge: judgeDutyOfficerItem,
     securityDetector: signal =>
       runSecurityDetector(
@@ -630,6 +638,16 @@ export async function tickDutyOfficerClock(
         });
       } catch (error) {
         log.error({ err: error }, 'worker_heartbeat_alarm_failed');
+      }
+    }
+
+    // Codex plan lapse warning (bdc-xo#7538): posts on #4108 through the same
+    // alarm comment path. A failure is logged and never breaks the tick.
+    if (deps.codexPlanWatch) {
+      try {
+        await deps.codexPlanWatch();
+      } catch (error) {
+        log.error({ err: error }, 'codex_plan_watch_failed');
       }
     }
 

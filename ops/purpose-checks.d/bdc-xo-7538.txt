@@ -1,0 +1,4 @@
+# bdc-xo 7538 (Codex plan lapse warning on bdc-xo 4108), seeded 2026-12-14.
+# Format: name|path-in-container|fixed-string|min-count (bdc-xo scripts/harness/README-rebuild.md)
+plan_watch|/app/packages/server/src/dispatch/codex-plan-watch.ts|codex_plan_watch_pass|1
+plan_watch_wired|/app/packages/server/src/dispatch/duty-officer-clock.ts|codexPlanWatch|2
