@@ -3,7 +3,7 @@ import type { BundleCoverage } from './bundle-review-proof';
 import type { IndependentReviewFinding, ReviewAgentIdentity } from './independent-review-evidence';
 import { assertCandidateIsCurrentHead } from './independent-review-evidence';
 import { classifyRateLimitError, type RateLimitClassification } from './github-rate-limit';
-import { classifyJudgeOutage, type JudgeOutage } from './judge-ladder-health';
+import { classifyJudgeOutage, evaluateJudgeLadder, type JudgeOutage } from './judge-ladder-health';
 import { conclusionIsPassing, latestAttemptPerCheck } from './pr-review-check-ingest';
 import { createLogger } from '@archon/paths';
 import {
@@ -11,6 +11,7 @@ import {
   buildPrReviewTransport,
   describeJudgeModel,
   defaultJudgeChildSpawn,
+  judgeIdentity,
   deliverStdin,
   destroyStdin,
   removeJudgeTransportFiles,
@@ -20,6 +21,20 @@ import {
   type PrReviewTransportContext,
   supportedPrReviewLadder,
 } from './judge-transport';
+import {
+  OPR_HTTP_TIMEOUT_MS,
+  OPR_REVIEW_MODEL,
+  OPR_RUNG_BINARY,
+  OPR_RUNG_MODEL_FAMILY,
+  invokeOpenRouterReviewRung,
+  isOprFailoverEnabled,
+  namesMoonshotModel,
+  parseBuilderFamilies,
+  readOpenRouterCredits,
+  type OprCreditsRead,
+  type OprRungOutcome,
+  type OprRungRequest,
+} from './openrouter-review-rung';
 import {
   submitReviewerBrokerJob,
   diagnosticForError,
@@ -186,6 +201,17 @@ export interface PrReviewResult {
    * gave no newly_relevant reason. They stay blocking; this only makes the miss visible.
    */
   incremental_rule_violation?: string[];
+  /**
+   * bdc-xo #7539: the rung and model that produced a judged verdict, for the review body's
+   * `Judge:` line. Set by code, never from the model's reply. On an opr verdict,
+   * `codex_unavailable` is why codex could not judge: its outage code, or `breaker_open`.
+   */
+  judge?: { rung: string; model: string; codex_unavailable?: string };
+  /**
+   * bdc-xo #7539: the opr failover engaged and refused or failed (fence, family, spend, error).
+   * The submit path parks the head: it posts nothing, never REQUEST_CHANGES.
+   */
+  opr_refused?: boolean;
 }
 
 export interface PrReviewModelResult {
@@ -237,6 +263,10 @@ export interface PrReviewDeps {
     bundleRecordScopes?: string[];
     bundleRecordFindings?: IndependentReviewFinding[];
     bundleRecordParseError?: string;
+    /** bdc-xo #7539: the PR body, for the opr failover's Builder-Family check only. */
+    pullRequestBody?: string | null;
+    /** bdc-xo #7539: the PR diff with paths kept, for the opr fence's diff-mode scan only. */
+    fenceDiff?: string | null;
   }>;
   fetchAcceptanceCriteria(woId: string): Promise<string | null>;
   /**
@@ -260,6 +290,15 @@ export interface PrReviewDeps {
    * existing dependency doubles keep compiling.
    */
   recordRungOutage?(binary: string, outage: JudgeOutage | null): void;
+  /**
+   * bdc-xo #7539: whether the opr failover may run. Defaults to OVERSEER_PR_REVIEW_OPR_FAILOVER=1;
+   * anything else leaves today's behaviour exactly as it was.
+   */
+  oprFailover?: boolean;
+  /** The opr failover's OpenRouter call. Defaults to invokeOpenRouterReviewRung. */
+  invokeOpenRouterReview?(request: OprRungRequest): Promise<OprRungOutcome>;
+  /** The OpenRouter balance read before each opr send. Defaults to readOpenRouterCredits. */
+  readOpenRouterCredits?(): Promise<OprCreditsRead>;
 }
 
 interface ParsedReviewVerdict {
@@ -427,6 +466,11 @@ export function wholeDiffReason(prior: PriorReviewContext): string | null {
   if (prior.history_rewritten) return 'The branch history was rewritten since that head';
   if (prior.changes_incomplete) {
     return 'The list of changes since that head may be incomplete';
+  }
+  // bdc-xo #7539: an opr review ran no checks and saw only the prompt, so it is never the base of
+  // a narrowed re-review. Only code writes a body line starting `Judge:`; model text cannot.
+  if (/^Judge: opr \//m.test(prior.summary)) {
+    return 'That earlier review was judged by the opr failover';
   }
   if (!/^Review coverage: exhaustive$/m.test(prior.summary)) {
     return 'That earlier review did not record exhaustive coverage';
@@ -803,6 +847,7 @@ function trustedProcessOutage(result: PrReviewModelResult): JudgeOutage | null {
     case 'usage_limit':
     case 'usage_limit_until':
     case 'provider_credits_exhausted':
+    case 'model_unavailable':
       // The public projection has no raw provider date. Use the existing bounded TTL.
       return { kind: diagnostic.terminationClass, code: diagnostic.terminationClass };
     default:
@@ -950,6 +995,8 @@ export async function evaluatePullRequest(
     checks: PrReviewCheck[];
     requiredContexts?: string[] | null;
     requiredContextsBlocked?: { reason: string; attempts: number; failureKind: string };
+    pullRequestBody?: string | null;
+    fenceDiff?: string | null;
   };
   try {
     evidence = await deps.fetchEvidence(input);
@@ -1122,12 +1169,62 @@ export async function evaluatePullRequest(
   let reachedAnyRung = false;
   let nonTransportFailure = false;
   let transportFailure: string | null = null;
+  const headMismatchResult = (): PrReviewResult => ({
+    ...indeterminate(input, deps, acceptanceCriteriaAvailable, 'reviewed_head_mismatch'),
+    ...(evidence.coverage ? { coverage: evidence.coverage } : {}),
+    ...(evidence.bundleProofUnavailable ? { bundleProofUnavailable: true } : {}),
+    ...(diagnostics.length > 0 ? { diagnostics } : {}),
+  });
+  const judgedResult = (
+    binary: string,
+    parsed: ParsedReviewVerdict,
+    judge: { rung: string; model: string; codex_unavailable?: string } = judgeIdentity(binary),
+    reviewerModel: string = describeJudgeModel(binary)
+  ): PrReviewResult => {
+    // Pick the judged fields; the finding indexes are only for the violation check.
+    const judged = applyBundleRecordFindings(
+      applyRequiredCheckGate(parsed, checkPartition),
+      evidence.bundleRecordFindings
+    );
+    return {
+      verdict: judged.verdict,
+      findings: judged.findings,
+      reviewed_head_sha: judged.reviewed_head_sha,
+      reviewer: { provider: deps.reviewer.provider, model: reviewerModel },
+      acceptance_criteria_available: acceptanceCriteriaAvailable,
+      ...(evidence.coverage ? { coverage: evidence.coverage } : {}),
+      ...(evidence.bundleProofUnavailable ? { bundleProofUnavailable: true } : {}),
+      ...reviewCoverageFields(parsed, priorReview),
+      judge,
+    };
+  };
+  // bdc-xo #7539: off unless OVERSEER_PR_REVIEW_OPR_FAILOVER=1. While off, nothing below reads it
+  // except this flag, so today's results are unchanged.
+  const oprFailover = deps.oprFailover ?? isOprFailoverEnabled();
+  // Why codex could not judge, when that engages opr: the classified outage code of codex's last
+  // ending, or `breaker_open`. Any other codex ending clears it.
+  let codexUnavailable: string | null = null;
   for (const binary of ladder) {
     if (!nonEmpty(binary)) continue;
     if (!supported.includes(binary)) {
       diagnostics.push(terminationDiagnostic('unsupported_binary', null));
-      if (lastError === 'model_unavailable') lastError = 'unsupported_binary';
+      // `model_unavailable` is also a codex outage code (#7539); a rung that ran keeps its code.
+      if (lastError === 'model_unavailable' && !reachedAnyRung && !nonTransportFailure)
+        lastError = 'unsupported_binary';
       continue;
+    }
+    if (binary === 'codex') codexUnavailable = null;
+    // bdc-xo #7539: with the failover on, an open codex breaker refuses the rung before it is
+    // spawned, and opr judges instead. With it off, codex runs exactly as before.
+    if (oprFailover && binary === 'codex') {
+      const open = evaluateJudgeLadder(['codex']);
+      if (open) {
+        lastError = open.rungs[0]?.code ?? 'judge_ladder_open';
+        nonTransportFailure = true;
+        codexUnavailable = 'breaker_open';
+        getLog().warn({ binary, prNumber: input.pr_number }, 'judge_rung_breaker_refused');
+        continue;
+      }
     }
     const rungStartedAt = Date.now();
     const invocationId = randomUUID();
@@ -1187,6 +1284,8 @@ export async function evaluatePullRequest(
           : classifyJudgeOutage(`${result.stderr ?? ''}\n${result.stdout}`);
         if (outage) deps.recordRungOutage?.(binary, outage);
         lastError = outage ? outage.code : `model_exit_nonzero:${binary}`;
+        // bdc-xo #7539: only a CLASSIFIED codex outage engages opr, never an unclassified exit.
+        if (binary === 'codex' && outage) codexUnavailable = outage.code;
         getLog().warn(
           {
             binary,
@@ -1212,32 +1311,13 @@ export async function evaluatePullRequest(
       try {
         assertCandidateIsCurrentHead(input.head_sha, parsed.reviewed_head_sha);
       } catch {
-        return {
-          ...indeterminate(input, deps, acceptanceCriteriaAvailable, 'reviewed_head_mismatch'),
-          ...(evidence.coverage ? { coverage: evidence.coverage } : {}),
-          ...(evidence.bundleProofUnavailable ? { bundleProofUnavailable: true } : {}),
-          ...(diagnostics.length > 0 ? { diagnostics } : {}),
-        };
+        return headMismatchResult();
       }
       getLog().info(
         { binary, model: describeJudgeModel(binary), rungMs, prNumber: input.pr_number },
         'judge_rung_verdict_produced'
       );
-      // Pick the judged fields; the finding indexes are only for the violation check.
-      const judged = applyBundleRecordFindings(
-        applyRequiredCheckGate(parsed, checkPartition),
-        evidence.bundleRecordFindings
-      );
-      return {
-        verdict: judged.verdict,
-        findings: judged.findings,
-        reviewed_head_sha: judged.reviewed_head_sha,
-        reviewer: { provider: deps.reviewer.provider, model: describeJudgeModel(binary) },
-        acceptance_criteria_available: acceptanceCriteriaAvailable,
-        ...(evidence.coverage ? { coverage: evidence.coverage } : {}),
-        ...(evidence.bundleProofUnavailable ? { bundleProofUnavailable: true } : {}),
-        ...reviewCoverageFields(parsed, priorReview),
-      };
+      return judgedResult(binary, parsed);
     } catch (error) {
       const rungMs = Date.now() - rungStartedAt;
       const known = diagnosticForError(error);
@@ -1249,7 +1329,8 @@ export async function evaluatePullRequest(
             (isTransportError(error) ? 'transport_error' : 'unknown_error'));
       diagnostics.push(known ?? terminationDiagnostic(kind, null, invocationId));
       if (kind === 'unsupported_binary') {
-        if (lastError === 'model_unavailable') lastError = 'unsupported_binary';
+        if (lastError === 'model_unavailable' && !reachedAnyRung && !nonTransportFailure)
+          lastError = 'unsupported_binary';
         continue;
       }
       // A rate limit raised by the model seam (the judge CLIs read GitHub too)
@@ -1307,6 +1388,66 @@ export async function evaluatePullRequest(
       );
     }
   }
+  // bdc-xo #7539: the opr failover. It runs only with the flag on and codex unavailable (a
+  // classified outage or an open breaker); every other ending of the loop falls through to the
+  // classification below, unchanged. Any refusal or failure parks the head (opr_refused).
+  if (oprFailover && codexUnavailable) {
+    const oprStartedAt = Date.now();
+    const refused = (code: string): PrReviewResult => ({
+      ...indeterminate(input, deps, acceptanceCriteriaAvailable, code),
+      diagnostics,
+      opr_refused: true,
+      ...(evidence.coverage ? { coverage: evidence.coverage } : {}),
+      ...(evidence.bundleProofUnavailable ? { bundleProofUnavailable: true } : {}),
+    });
+    const outcome = await runOprRung(input, deps, prompt, evidence);
+    const oprMs = Date.now() - oprStartedAt;
+    if (outcome.kind === 'failed') {
+      if (outcome.diagnostic) diagnostics.push(terminationDiagnostic(outcome.diagnostic, null));
+      getLog().warn(
+        {
+          binary: OPR_RUNG_BINARY,
+          oprMs,
+          code: outcome.code,
+          codexUnavailable,
+          prNumber: input.pr_number,
+        },
+        'judge_opr_refused'
+      );
+      return refused(outcome.code);
+    }
+    const parsed = parseReviewVerdict(stripMarkdownFence(outcome.text));
+    if (!parsed) {
+      diagnostics.push(terminationDiagnostic('invalid_model_output', 0));
+      getLog().warn(
+        { binary: OPR_RUNG_BINARY, oprMs, prNumber: input.pr_number },
+        'judge_opr_output_invalid'
+      );
+      return refused('opr_reply_invalid');
+    }
+    try {
+      assertCandidateIsCurrentHead(input.head_sha, parsed.reviewed_head_sha);
+    } catch {
+      return { ...headMismatchResult(), opr_refused: true };
+    }
+    getLog().info(
+      {
+        binary: OPR_RUNG_BINARY,
+        model: OPR_REVIEW_MODEL,
+        family: OPR_RUNG_MODEL_FAMILY,
+        codexUnavailable,
+        oprMs,
+        prNumber: input.pr_number,
+      },
+      'judge_rung_verdict_produced'
+    );
+    return judgedResult(
+      OPR_RUNG_BINARY,
+      parsed,
+      { rung: OPR_RUNG_BINARY, model: OPR_REVIEW_MODEL, codex_unavailable: codexUnavailable },
+      `${OPR_RUNG_BINARY}:${OPR_REVIEW_MODEL}`
+    );
+  }
   // Defer ONLY when every rung failed on transport: nothing was ever judged
   // (`reachedAnyRung`) and nothing threw a non-transport error
   // (`nonTransportFailure`). Either one makes the outcome terminal.
@@ -1323,6 +1464,143 @@ export async function evaluatePullRequest(
     ...(evidence.coverage ? { coverage: evidence.coverage } : {}),
     ...(evidence.bundleProofUnavailable ? { bundleProofUnavailable: true } : {}),
   };
+}
+
+/**
+ * Spend cap refusal (spec rev 2, Test 9). The error is `opr_spend_cap:<cap>`, where the cap is
+ * one of OPR_SPEND_CAPS. Every refusal is decided before the chat-completion call.
+ */
+export const OPR_SPEND_CAP_CODE = 'opr_spend_cap';
+export const OPR_SPEND_CAPS = [
+  'prompt_chars',
+  'usd_per_day',
+  'min_balance',
+  'credits_unreadable',
+] as const;
+export type OprSpendCap = (typeof OPR_SPEND_CAPS)[number];
+
+export const DEFAULT_OPR_MAX_PROMPT_CHARS = 400_000;
+export const DEFAULT_OPR_MAX_USD_PER_DAY = 1.0;
+export const DEFAULT_OPR_MAX_USD_PER_REVIEW = 0.25;
+export const DEFAULT_OPR_MIN_BALANCE_USD = 0.5;
+
+export interface OprSpendLimits {
+  maxPromptChars: number;
+  maxUsdPerDay: number;
+  /** What a sent request with no reported `usage.cost` counts against the day (never zero). */
+  maxUsdPerReview: number;
+  minBalanceUsd: number;
+}
+
+/** An unset, blank, negative or non-numeric value means the default, never "no cap". */
+function nonNegative(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+export function resolveOprSpendLimits(
+  env: Record<string, string | undefined> = process.env
+): OprSpendLimits {
+  const chars = nonNegative(env.OVERSEER_OPR_MAX_PROMPT_CHARS, DEFAULT_OPR_MAX_PROMPT_CHARS);
+  return {
+    maxPromptChars: Number.isInteger(chars) && chars > 0 ? chars : DEFAULT_OPR_MAX_PROMPT_CHARS,
+    maxUsdPerDay: nonNegative(env.OVERSEER_OPR_MAX_USD_PER_DAY, DEFAULT_OPR_MAX_USD_PER_DAY),
+    maxUsdPerReview: nonNegative(
+      env.OVERSEER_OPR_MAX_USD_PER_REVIEW,
+      DEFAULT_OPR_MAX_USD_PER_REVIEW
+    ),
+    minBalanceUsd: nonNegative(env.OVERSEER_OPR_MIN_BALANCE_USD, DEFAULT_OPR_MIN_BALANCE_USD),
+  };
+}
+
+/**
+ * Sum of OpenRouter `usage.cost` for opr calls this UTC day, in process memory. It is not durable;
+ * the balance floor read before every send is what bounds spend across restarts.
+ */
+let oprSpend = { day: '', usd: 0 };
+
+function utcDay(now: Date): string {
+  return now.toISOString().slice(0, 10);
+}
+
+export function oprSpendToday(now: Date = new Date()): number {
+  return oprSpend.day === utcDay(now) ? oprSpend.usd : 0;
+}
+
+export function recordOprSpend(usd: number, now: Date = new Date()): void {
+  if (!Number.isFinite(usd) || usd <= 0) return;
+  const day = utcDay(now);
+  oprSpend = { day, usd: (oprSpend.day === day ? oprSpend.usd : 0) + usd };
+}
+
+/** Test seam: forget today's sum. */
+export function resetOprDailySpend(): void {
+  oprSpend = { day: '', usd: 0 };
+}
+
+function spendCap(cap: OprSpendCap): OprRungOutcome {
+  return { kind: 'failed', code: `${OPR_SPEND_CAP_CODE}:${cap}` };
+}
+
+/**
+ * The opr failover up to its reply (bdc-xo #7539). In order: the cross-family rule, which fails
+ * closed (opr is family `open`, so it runs only when the PR body has a `Builder-Family:` line
+ * that does not list `open`, and the body names no `moonshotai/` model), then the spend caps, then
+ * the send. Never throws.
+ */
+async function runOprRung(
+  input: PrReviewInput,
+  deps: PrReviewDeps,
+  prompt: string,
+  evidence: { pullRequestBody?: string | null; fenceDiff?: string | null }
+): Promise<OprRungOutcome> {
+  const body = evidence.pullRequestBody ?? '';
+  const families = parseBuilderFamilies(body);
+  if (families.length === 0) return { kind: 'failed', code: 'opr_builder_family_unknown' };
+  if (families.includes(OPR_RUNG_MODEL_FAMILY)) {
+    return { kind: 'failed', code: 'opr_builder_family_open' };
+  }
+  if (namesMoonshotModel(body)) return { kind: 'failed', code: 'opr_builder_model_moonshotai' };
+
+  const limits = resolveOprSpendLimits();
+  if (prompt.length > limits.maxPromptChars) return spendCap('prompt_chars');
+  const now = new Date();
+  if (oprSpendToday(now) >= limits.maxUsdPerDay) return spendCap('usd_per_day');
+  let credits: OprCreditsRead;
+  try {
+    credits = await (deps.readOpenRouterCredits ?? readOpenRouterCredits)();
+  } catch {
+    credits = { kind: 'unreadable' };
+  }
+  if (credits.kind === 'key_missing') {
+    return { kind: 'failed', code: 'opr_key_missing', diagnostic: 'auth_expired' };
+  }
+  if (credits.kind !== 'balance') return spendCap('credits_unreadable');
+  if (credits.remainingUsd < limits.minBalanceUsd) return spendCap('min_balance');
+
+  let outcome: OprRungOutcome;
+  try {
+    outcome = await (deps.invokeOpenRouterReview ?? invokeOpenRouterReviewRung)({
+      owner: input.owner,
+      repo: input.repo,
+      prompt,
+      fenceDiff: evidence.fenceDiff ?? null,
+      timeoutMs: OPR_HTTP_TIMEOUT_MS,
+    });
+  } catch {
+    // Unknown whether it left the process, so it counts as sent.
+    outcome = {
+      kind: 'failed',
+      code: 'opr_request_failed',
+      diagnostic: 'unknown_error',
+      sent: true,
+    };
+  }
+  // A sent request with no reported cost counts as the per-review cap, never as zero.
+  if (outcome.costUsd !== undefined) recordOprSpend(outcome.costUsd, now);
+  else if (outcome.kind === 'reply' || outcome.sent) recordOprSpend(limits.maxUsdPerReview, now);
+  return outcome;
 }
 
 /** The configured judge ladder, cheapest first. Exported for the breaker (#847). */

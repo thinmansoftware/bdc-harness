@@ -204,6 +204,19 @@ export function describeJudgeModel(
   return binary === 'codex' ? `codex:${resolveCodexJudgeModel(env)}` : binary;
 }
 
+/**
+ * The rung and model a review body's `Judge:` line names (bdc-xo #7539). Set by code from the
+ * ladder, never from the model's reply.
+ */
+export function judgeIdentity(
+  binary: string,
+  env: Record<string, string | undefined> = process.env
+): { rung: string; model: string } {
+  if (binary === 'codex') return { rung: binary, model: resolveCodexJudgeModel(env) };
+  if (binary === 'cursor') return { rung: binary, model: resolveCursorJudgeModel(env) };
+  return { rung: binary, model: binary };
+}
+
 /** argv plus prompt delivery for one ladder rung. The prompt is never in argv. */
 export async function buildJudgeTransport(binary: string, prompt: string): Promise<JudgeTransport> {
   if (binary === 'codex') {

@@ -37,7 +37,9 @@ export type JudgeOutageKind =
   | 'usage_limit_until'
   | 'usage_limit'
   | 'provider_credits_exhausted'
-  | 'auth_expired';
+  | 'auth_expired'
+  /** bdc-xo #7539: the judge model is not in the account's catalog (gpt-6.1-sol, 2026-12-14). */
+  | 'model_unavailable';
 
 export interface JudgeOutage {
   kind: JudgeOutageKind;
@@ -117,6 +119,7 @@ const CREDITS_EXHAUSTED =
   /insufficient[\s_-]*credits?|\b402\b|payment required|credits? (?:exhausted|depleted)/i;
 const AUTH_EXPIRED =
   /\btoken_revoked\b|\brefresh_token_invalidated\b|\b401\b|unauthori[sz]ed|authentication required|invalid api key|api key (?:is )?(?:invalid|expired|missing)/i;
+const MODEL_UNAVAILABLE = /\bmodel_not_in_accessible_catalog\b|\bmodel_not_found\b/i;
 
 /** Exported for the unit test; parses the Codex retry date to ISO-8601 UTC. */
 export function parseCodexRetryAt(text: string): string | null {
@@ -156,6 +159,10 @@ export function classifyJudgeOutage(text: string): JudgeOutage | null {
   }
   if (AUTH_EXPIRED.test(text)) {
     return { kind: 'auth_expired', code: 'auth_expired' };
+  }
+  // Checked last so no text that classified before this change classifies differently now.
+  if (MODEL_UNAVAILABLE.test(text)) {
+    return { kind: 'model_unavailable', code: 'model_unavailable' };
   }
   return null;
 }

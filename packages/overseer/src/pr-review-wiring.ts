@@ -57,6 +57,7 @@ import {
 } from './pr-review-evaluator';
 import { createJudgeLadderBreaker, recordJudgeRungOutage } from './judge-ladder-health';
 import { CODEX_JUDGE_CLI_VERSION } from './judge-transport';
+import { OPR_RUNG_BINARY } from './openrouter-review-rung';
 import type { PrReviewDeps, PrReviewInput, PrReviewResult } from './pr-review-evaluator';
 import type {
   ReviewExecutionContext,
@@ -1228,6 +1229,17 @@ export function buildRequiredContextsBlockedSummary(error: string | undefined): 
  * identifier charset, so a malformed error string cannot smuggle text into a
  * public review body.
  */
+/**
+ * bdc-xo #7539: the receipt code of an opr refusal. Every code the failover sets is fixed text
+ * (`opr_fence_blocked:hit:email,tenant_slug`, `opr_spend_cap:min_balance`, ...); anything else
+ * is reduced to `opr_refused`.
+ */
+export function oprRefusalCode(error: string | undefined): string {
+  return typeof error === 'string' && /^[a-z0-9_]{1,40}(?::[a-z0-9_,]{1,60}){0,2}$/.test(error)
+    ? error
+    : 'opr_refused';
+}
+
 export function buildIndeterminateSummary(
   error: string | undefined,
   diagnostics?: readonly SanitizedTermination[]
@@ -1511,8 +1523,25 @@ export function createRealSubmitDeps(
         // summary string has already lost that.
         findings: result.findings,
         ...(result.coverage ? { coverage: result.coverage } : {}),
+        ...(result.judge
+          ? {
+              judge: {
+                rung: result.judge.rung,
+                model: result.judge.model,
+                ...(result.judge.codex_unavailable
+                  ? { codexUnavailable: result.judge.codex_unavailable }
+                  : {}),
+              },
+            }
+          : {}),
+        // bdc-xo #7539: an opr refusal parks the head. The receipt keeps the full fixed code.
+        ...(result.opr_refused
+          ? { oprRefused: true, oprRefusalCode: oprRefusalCode(result.error) }
+          : {}),
         ...(indeterminateCode ? { reasonCode: indeterminateCode } : {}),
-        ...(executionProof ? { executionProof } : {}),
+        // bdc-xo #7539: the codex_bubblewrap proof is codex's. An opr verdict never carries it,
+        // so an opr APPROVE cannot qualify as an execution-backed approval.
+        ...(executionProof && result.judge?.rung !== OPR_RUNG_BINARY ? { executionProof } : {}),
       };
     },
     submitReview: createRealSubmitPullRequestReview(octokit),

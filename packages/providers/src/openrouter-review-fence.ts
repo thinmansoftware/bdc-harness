@@ -32,6 +32,8 @@ export const CUSTOMER_REPOS: readonly string[] = [
   'thinmansoftware/lspro-react',
   'thinmansoftware/shopops',
   'thinmansoftware/shopops-storefront',
+  // bdc-xo #7539, acting XO 7708253918: the ShopOps v2 API repository.
+  'thinmansoftware/shopops-v2',
 ];
 
 /**

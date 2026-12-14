@@ -3,9 +3,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   submitReviewerBrokerJob,
+  classifyBrokerTermination,
   diagnosticForError,
+  terminationDiagnostic,
   type ReviewerBrokerResult,
 } from '../reviewer-broker-client.ts';
+import { isCustomerRepo, scanDiffForOpenRouter } from '@archon/providers';
+import { recordJudgeRungOutage, resetJudgeLadderHealth } from '../judge-ladder-health.ts';
+import {
+  OPR_MAX_TOKENS,
+  invokeOpenRouterReviewRung,
+  readOpenRouterCredits,
+  type OprRungRequest,
+} from '../openrouter-review-rung.ts';
 import { beforeEach, describe, expect, test } from 'bun:test';
 import {
   REQUIRED_CHECK_NAME,
@@ -37,8 +47,14 @@ import {
   runReviewModelProcess,
   TRANSPORT_ERROR_RETRY_MS,
   DEFAULT_CURSOR_JUDGE_MODEL,
+  recordOprSpend,
+  resetOprDailySpend,
+  resolveOprSpendLimits,
+  wholeDiffReason,
   type PrReviewDeps,
   type PrReviewInput,
+  type PrReviewModelResult,
+  type PrReviewResult,
   type ReviewModelSpawn,
 } from '../pr-review-evaluator.ts';
 
@@ -1992,5 +2008,692 @@ describe('bdc-xo #7347 -- reading the earlier review and reporting coverage', ()
     ).toBe(
       `\nReview coverage: partial (not reviewed: generated files)\nRe-review of earlier head ${HEAD_B}.\nIncremental rule violation (new blocking finding on code unchanged since the earlier review, no reason given; still blocking): src/x.ts:1; src/y.ts:2`
     );
+  });
+});
+
+/**
+ * bdc-xo #7539, spec WO-HARNESS-OVERSEER-OPR-REVIEW-RUNG-01 rev 3: the opr failover. Kimi K3.1 Pro
+ * through OpenRouter, prompt only, after the rung loop, when OVERSEER_PR_REVIEW_OPR_FAILOVER=1 and
+ * codex is unavailable. Test numbers follow the spec. Every test sets executionContext, as
+ * production does. Tests 6 and 10 run through the runReviewer wiring in pr-review-wiring.test.ts.
+ */
+describe('opr failover (bdc-xo #7539)', () => {
+  const OPR_SECRET = 'sk-or-v1-FIXTUREKEYDONOTLEAK0123456789';
+  const oprEnv = { OPENROUTER_API_KEY: OPR_SECRET, OPENROUTER_FENCE_TENANT_SLUGS: 'acme-comics' };
+  const harnessPr: PrReviewInput = {
+    owner: 'thinmansoftware',
+    repo: 'bdc-harness',
+    pr_number: 7,
+    head_sha: HEAD_A,
+  };
+  const sandbox = {
+    kind: 'pr-review' as const,
+    cwd: '/synthetic/checkout',
+    expectedHeadSha: HEAD_A,
+    nativePolicy: 'codex_bubblewrap' as const,
+  };
+  const passing = [{ name: 'test', status: 'completed', conclusion: 'success' }];
+  const cleanDiff =
+    'diff --git a/src/safe.ts b/src/safe.ts\n+++ b/src/safe.ts\n+ const safe = true;';
+
+  function reviewJson(verdict: 'APPROVE' | 'REQUEST_CHANGES', findings: unknown[] = []): string {
+    return JSON.stringify({
+      verdict,
+      findings,
+      reviewed_head_sha: HEAD_A,
+      review_coverage: 'exhaustive',
+    });
+  }
+
+  /** A broker-observed codex result: trusted, as the native path requires. */
+  function brokerCodex(exitCode: number, stdout: string, stderr = ''): PrReviewModelResult {
+    const id = crypto.randomUUID();
+    const diagnostic = classifyBrokerTermination(
+      {
+        id,
+        ok: exitCode === 0,
+        exitCode,
+        stdout,
+        stderr,
+        uid: 1002,
+        timedOut: false,
+        outputTruncated: false,
+      },
+      id
+    );
+    return { exitCode, stdout, stderr, timedOut: false, diagnostic };
+  }
+
+  /** The codex ending that engages opr in most tests: the catalog lost the model. */
+  const catalogLost = (): PrReviewModelResult =>
+    brokerCodex(1, '', 'error: model_not_in_accessible_catalog: gpt-6.1-sol');
+
+  interface OprCalls {
+    codex: string[];
+    opr: OprRungRequest[];
+    credits: number;
+  }
+
+  const newCalls = (): OprCalls => ({ codex: [], opr: [], credits: 0 });
+
+  function oprDeps(
+    calls: OprCalls,
+    overrides: Partial<PrReviewDeps> = {},
+    body: string | null = 'Builder-Family: claude'
+  ): PrReviewDeps {
+    return {
+      reviewer: { provider: 'cli', model: 'codex' },
+      fetchEvidence: async () => ({
+        diff: '+ const safe = true;',
+        fenceDiff: cleanDiff,
+        pullRequestBody: body,
+        checks: passing,
+      }),
+      fetchAcceptanceCriteria: async () => null,
+      invokeModel: async (_binary, prompt) => {
+        calls.codex.push(prompt);
+        return catalogLost();
+      },
+      executionContext: sandbox,
+      ladder: ['codex'],
+      oprFailover: true,
+      readOpenRouterCredits: async () => {
+        calls.credits += 1;
+        return { kind: 'balance', remainingUsd: 100 };
+      },
+      invokeOpenRouterReview: async request => {
+        calls.opr.push(request);
+        return { kind: 'reply', text: reviewJson('APPROVE'), costUsd: 0.01 };
+      },
+      recordRungOutage: () => {},
+      ...overrides,
+    };
+  }
+
+  /** A fetch double: the credits endpoint answers `credits`, the chat endpoint `chat`. */
+  function openRouterFetch(
+    chat: (init?: RequestInit) => Response | Promise<Response>,
+    credits: () => Response = () =>
+      new Response(JSON.stringify({ data: { total_credits: 240, total_usage: 200 } }))
+  ): { fetchImpl: typeof fetch; chats: RequestInit[]; creditReads: () => number } {
+    const chats: RequestInit[] = [];
+    let creditReads = 0;
+    const fetchImpl = (async (url: string, init?: RequestInit) => {
+      if (url === 'https://openrouter.ai/api/v1/credits') {
+        creditReads += 1;
+        return credits();
+      }
+      expect(url).toBe('https://openrouter.ai/api/v1/chat/completions');
+      chats.push(init ?? {});
+      return chat(init);
+    }) as unknown as typeof fetch;
+    return { fetchImpl, chats, creditReads: () => creditReads };
+  }
+
+  /** The real failover code (credits read, fence and chat call) on a fetch double. */
+  function realOpenRouter(
+    fetchImpl: typeof fetch,
+    env: Record<string, string | undefined> = oprEnv,
+    timeoutMs?: number
+  ): Partial<PrReviewDeps> {
+    return {
+      readOpenRouterCredits: () => readOpenRouterCredits({ env, fetchImpl }),
+      invokeOpenRouterReview: request =>
+        invokeOpenRouterReviewRung(timeoutMs ? { ...request, timeoutMs } : request, {
+          env,
+          fetchImpl,
+          // The real pattern scan; only the gitleaks binary is stubbed out.
+          scan: (text, opts) =>
+            scanDiffForOpenRouter(text, {
+              ...opts,
+              gitleaksRunner: async () => ({ available: true, findings: [] }),
+            }),
+        }),
+    };
+  }
+
+  const kimiReply = (content: string, cost?: number): Response =>
+    new Response(
+      JSON.stringify({
+        choices: [{ message: { content } }],
+        ...(cost === undefined ? {} : { usage: { cost } }),
+      }),
+      { status: 200 }
+    );
+
+  /** The same evaluation with the failover off: what the PR gets today. */
+  async function today(
+    pr: PrReviewInput,
+    overrides: Partial<PrReviewDeps>
+  ): Promise<PrReviewResult> {
+    resetJudgeLadderHealth();
+    return evaluatePullRequest(pr, oprDeps(newCalls(), { ...overrides, oprFailover: false }));
+  }
+
+  /** Diagnostics carry fresh random correlation ids; compare everything else. */
+  const stable = (result: PrReviewResult): unknown => ({
+    ...result,
+    diagnostics: result.diagnostics?.map(entry => entry.terminationClass),
+  });
+
+  beforeEach(() => {
+    resetOprDailySpend();
+    resetJudgeLadderHealth();
+  });
+
+  test('Test 1: a codex model_unavailable exit, then opr judges with the exact codex prompt', async () => {
+    const calls = newCalls();
+    const outages: (string | null)[] = [];
+    const result = await evaluatePullRequest(
+      harnessPr,
+      oprDeps(calls, { recordRungOutage: (_binary, outage) => outages.push(outage?.code ?? null) })
+    );
+    expect(calls.codex).toHaveLength(1);
+    expect(calls.opr).toHaveLength(1);
+    expect(calls.opr[0]?.prompt).toBe(calls.codex[0]);
+    expect(calls.opr[0]?.timeoutMs).toBe(120_000);
+    expect(result.verdict).toBe('APPROVE');
+    expect(result.judge).toEqual({
+      rung: 'opr',
+      model: 'moonshotai/kimi-k3.1-pro',
+      codex_unavailable: 'model_unavailable',
+    });
+    expect(result.reviewer.model).toBe('opr:moonshotai/kimi-k3.1-pro');
+    expect(result.opr_refused).toBeUndefined();
+    // The new classification reaches the breaker for codex.
+    expect(outages).toEqual(['model_unavailable']);
+  });
+
+  test('Test 1: every classified codex outage engages opr and is named', async () => {
+    const cases: [string, string][] = [
+      ['token_revoked', 'auth_expired'],
+      ["You've hit your usage limit.", 'usage_limit'],
+      ['insufficient credits', 'provider_credits_exhausted'],
+      ['{"error":"model_not_found"}', 'model_unavailable'],
+    ];
+    for (const [stderr, code] of cases) {
+      const calls = newCalls();
+      const result = await evaluatePullRequest(
+        harnessPr,
+        oprDeps(calls, { invokeModel: async () => brokerCodex(1, '', stderr) })
+      );
+      expect(calls.opr).toHaveLength(1);
+      expect(result.judge?.codex_unavailable).toBe(code);
+    }
+  });
+
+  test('Test 1: an open codex breaker refuses codex without spawning it, and opr judges', async () => {
+    recordJudgeRungOutage('codex', { kind: 'usage_limit', code: 'usage_limit' });
+    const calls = newCalls();
+    const result = await evaluatePullRequest(harnessPr, oprDeps(calls));
+    expect(calls.codex).toHaveLength(0);
+    expect(calls.opr).toHaveLength(1);
+    expect(calls.opr[0]?.prompt).toContain(HEAD_A);
+    expect(result.verdict).toBe('APPROVE');
+    expect(result.judge?.codex_unavailable).toBe('breaker_open');
+  });
+
+  test('Test 2: a codex verdict never calls OpenRouter and is unchanged', async () => {
+    const codexVerdict = async (): Promise<PrReviewModelResult> =>
+      brokerCodex(0, reviewJson('APPROVE'));
+    const calls = newCalls();
+    const result = await evaluatePullRequest(
+      harnessPr,
+      oprDeps(calls, { invokeModel: codexVerdict })
+    );
+    expect(calls.opr).toHaveLength(0);
+    expect(calls.credits).toBe(0);
+    expect(result.verdict).toBe('APPROVE');
+    expect(result.judge?.rung).toBe('codex');
+    expect(stable(result)).toEqual(stable(await today(harnessPr, { invokeModel: codexVerdict })));
+  });
+
+  test('Test 3: shopops-v2 is a customer repo', () => {
+    expect(isCustomerRepo('thinmansoftware/shopops-v2')).toBe(true);
+    expect(isCustomerRepo('thinmansoftware/bdc-harness')).toBe(false);
+  });
+
+  const fixtureSlugDiff = (path: string): string =>
+    `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -0,0 +1 @@\n+{"tenant":"acme-comics"}`;
+
+  const fenceCases: {
+    name: string;
+    repo: string;
+    env: Record<string, string | undefined>;
+    fenceDiff: string;
+    criteria: string | null;
+    error: string;
+  }[] = [
+    {
+      name: 'an email in the prompt (shopops)',
+      repo: 'shopops',
+      env: oprEnv,
+      fenceDiff: cleanDiff,
+      criteria: 'Contact jane.doe@gmail.com before release.',
+      error: 'opr_fence_blocked:hit:email',
+    },
+    {
+      name: 'a tenant slug in a shopops diff',
+      repo: 'shopops',
+      env: oprEnv,
+      fenceDiff: fixtureSlugDiff('test/fixtures/tenants.json'),
+      criteria: null,
+      error: 'opr_fence_blocked:hit:tenant_slug',
+    },
+    {
+      name: 'a tenant slug in the prompt (shopops-v2, seed file)',
+      repo: 'shopops-v2',
+      env: oprEnv,
+      fenceDiff: fixtureSlugDiff('db/seed/tenants.sql'),
+      criteria: null,
+      error: 'opr_fence_blocked:hit:tenant_slug',
+    },
+    {
+      name: 'slugs unset (shopops-v2)',
+      repo: 'shopops-v2',
+      env: { OPENROUTER_API_KEY: OPR_SECRET },
+      fenceDiff: cleanDiff,
+      criteria: null,
+      error: 'opr_fence_blocked:scan_unavailable:tenant_slugs_unset',
+    },
+  ];
+  for (const fence of fenceCases) {
+    test(`Test 3: the fence blocks ${fence.name}, with zero calls`, async () => {
+      const api = openRouterFetch(() => kimiReply(reviewJson('APPROVE')));
+      const pr = { ...harnessPr, repo: fence.repo, wo_id: 'WO-FENCE' };
+      const result = await evaluatePullRequest(
+        pr,
+        oprDeps(newCalls(), {
+          ...realOpenRouter(api.fetchImpl, fence.env),
+          fetchAcceptanceCriteria: async () => fence.criteria,
+          fetchEvidence: async () => ({
+            diff: fence.fenceDiff,
+            fenceDiff: fence.fenceDiff,
+            pullRequestBody: 'Builder-Family: claude',
+            checks: passing,
+          }),
+        })
+      );
+      expect(api.chats).toHaveLength(0);
+      expect(result.verdict).toBe('INDETERMINATE');
+      expect(result.error).toBe(fence.error);
+      expect(result.opr_refused).toBe(true);
+    });
+  }
+
+  test('Test 3: a customer repo with no path-preserving diff blocks the send', async () => {
+    const api = openRouterFetch(() => kimiReply(reviewJson('APPROVE')));
+    const outcome = await invokeOpenRouterReviewRung(
+      {
+        owner: 'thinmansoftware',
+        repo: 'lspro-react',
+        prompt: 'review this',
+        fenceDiff: null,
+        timeoutMs: 1000,
+      },
+      { env: oprEnv, fetchImpl: api.fetchImpl }
+    );
+    expect(api.chats).toHaveLength(0);
+    expect(outcome).toEqual({
+      kind: 'failed',
+      code: 'opr_fence_blocked:scan_unavailable:repo_diff_unavailable',
+    });
+  });
+
+  for (const repo of ['bdc-harness', 'shopops']) {
+    test(`Test 4 and 9: the ${repo} request carries the pin and the spend fields`, async () => {
+      const api = openRouterFetch(() => kimiReply(reviewJson('APPROVE')));
+      const outcome = await invokeOpenRouterReviewRung(
+        {
+          owner: 'thinmansoftware',
+          repo,
+          prompt: 'review this',
+          fenceDiff: cleanDiff,
+          timeoutMs: 1000,
+        },
+        {
+          env: oprEnv,
+          fetchImpl: api.fetchImpl,
+          scan: async () => ({ verdict: 'clean', hits: [] }),
+        }
+      );
+      expect(outcome.kind).toBe('reply');
+      expect(api.chats).toHaveLength(1);
+      const body = JSON.parse(String(api.chats[0]?.body)) as Record<string, unknown>;
+      expect(body.provider).toEqual({ data_collection: 'deny', zdr: true });
+      expect(body.model).toBe('moonshotai/kimi-k3.1-pro');
+      expect(body.max_tokens).toBe(8000);
+      expect(OPR_MAX_TOKENS).toBe(8000);
+      expect(body.usage).toEqual({ include: true });
+      expect(body.messages).toEqual([{ role: 'user', content: 'review this' }]);
+      expect('tools' in body).toBe(false);
+      expect('tool_choice' in body).toBe(false);
+    });
+  }
+
+  test('Test 5: a fenced Kimi reply with one blocking finding becomes the verdict', async () => {
+    const finding = { scope: 'src/a.ts:3', severity: 'blocker', summary: 'Null is not handled.' };
+    const reply = '```json\n' + reviewJson('REQUEST_CHANGES', [finding]) + '\n```';
+    const api = openRouterFetch(() => kimiReply(reply, 0.02));
+    const result = await evaluatePullRequest(
+      harnessPr,
+      oprDeps(newCalls(), realOpenRouter(api.fetchImpl))
+    );
+    expect(api.chats).toHaveLength(1);
+    expect(result.verdict).toBe('REQUEST_CHANGES');
+    expect(result.findings).toEqual([finding]);
+    expect(result.judge?.rung).toBe('opr');
+  });
+
+  test('Test 7: no key, HTTP 500, a timeout and a reply with no JSON end INDETERMINATE', async () => {
+    const hang = (init?: RequestInit): Promise<Response> =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new Error('aborted'));
+        });
+      });
+    const cases: [
+      Record<string, string | undefined>,
+      (init?: RequestInit) => Response | Promise<Response>,
+      string,
+    ][] = [
+      [{}, () => kimiReply(reviewJson('APPROVE')), 'opr_key_missing'],
+      [
+        oprEnv,
+        () => new Response(`echo Bearer ${OPR_SECRET}`, { status: 500 }),
+        'opr_http_error:500',
+      ],
+      [oprEnv, hang, 'opr_timeout'],
+      [oprEnv, () => kimiReply(`Looks fine to me. ${OPR_SECRET}`), 'opr_reply_invalid'],
+    ];
+    for (const [env, chat, error] of cases) {
+      const api = openRouterFetch(chat);
+      const result = await evaluatePullRequest(
+        harnessPr,
+        oprDeps(newCalls(), realOpenRouter(api.fetchImpl, env, 50))
+      );
+      expect(result.verdict).toBe('INDETERMINATE');
+      expect(result.error).toBe(error);
+      expect(result.opr_refused).toBe(true);
+      expect(JSON.stringify(result)).not.toContain(OPR_SECRET);
+    }
+  });
+
+  test('Test 7: the fixture key is in no log line, error or verdict (child process)', async () => {
+    const probe = join(import.meta.dir, 'fixtures', 'opr-leak-probe.ts');
+    const child = Bun.spawn([process.execPath, probe], {
+      env: { ...process.env, OPENROUTER_API_KEY: OPR_SECRET, LOG_LEVEL: 'trace' },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect(exitCode).toBe(0);
+    const line = stdout.split('\n').find(text => text.startsWith('OPR_PROBE_RESULTS '));
+    const results = JSON.parse(line?.slice('OPR_PROBE_RESULTS '.length) ?? '{}') as Record<
+      string,
+      { verdict?: string; error?: string }
+    >;
+    expect(results.no_key?.error).toBe('opr_key_missing');
+    expect(results.http_500?.error).toBe('opr_http_error:500');
+    expect(results.no_json?.error).toBe('opr_reply_invalid');
+    // The probe really logged: the failover's refusal lines are in the captured output.
+    expect(stdout).toContain('judge_opr_refused');
+    expect(stdout + stderr).not.toContain(OPR_SECRET);
+  });
+
+  test("Test 8: with the flag unset, a codex exit makes zero OpenRouter calls and today's result", async () => {
+    const saved = process.env.OVERSEER_PR_REVIEW_OPR_FAILOVER;
+    try {
+      for (const value of [undefined, '', 'true', '0']) {
+        if (value === undefined) delete process.env.OVERSEER_PR_REVIEW_OPR_FAILOVER;
+        else process.env.OVERSEER_PR_REVIEW_OPR_FAILOVER = value;
+        for (const ending of [catalogLost, () => brokerCodex(1, '', 'segfault')]) {
+          resetJudgeLadderHealth();
+          const calls = newCalls();
+          const deps = oprDeps(calls, { invokeModel: async () => ending() });
+          delete deps.oprFailover;
+          const result = await evaluatePullRequest(harnessPr, deps);
+          expect(calls.opr).toHaveLength(0);
+          expect(calls.credits).toBe(0);
+          expect(result.verdict).toBe('INDETERMINATE');
+          expect(result.opr_refused).toBeUndefined();
+          expect(result.judge).toBeUndefined();
+          expect(stable(result)).toEqual(
+            stable(await today(harnessPr, { invokeModel: async () => ending() }))
+          );
+        }
+      }
+      // The breaker refusal is part of the failover too: with the flag off, codex still runs.
+      delete process.env.OVERSEER_PR_REVIEW_OPR_FAILOVER;
+      recordJudgeRungOutage('codex', { kind: 'usage_limit', code: 'usage_limit' });
+      const calls = newCalls();
+      const deps = oprDeps(calls);
+      delete deps.oprFailover;
+      await evaluatePullRequest(harnessPr, deps);
+      expect(calls.codex).toHaveLength(1);
+      expect(calls.opr).toHaveLength(0);
+    } finally {
+      if (saved === undefined) delete process.env.OVERSEER_PR_REVIEW_OPR_FAILOVER;
+      else process.env.OVERSEER_PR_REVIEW_OPR_FAILOVER = saved;
+    }
+  });
+
+  test('Test 8: the flag value 1 turns the failover on through the environment', async () => {
+    const saved = process.env.OVERSEER_PR_REVIEW_OPR_FAILOVER;
+    process.env.OVERSEER_PR_REVIEW_OPR_FAILOVER = '1';
+    try {
+      const calls = newCalls();
+      const deps = oprDeps(calls);
+      delete deps.oprFailover;
+      const result = await evaluatePullRequest(harnessPr, deps);
+      expect(calls.opr).toHaveLength(1);
+      expect(result.judge?.rung).toBe('opr');
+    } finally {
+      if (saved === undefined) delete process.env.OVERSEER_PR_REVIEW_OPR_FAILOVER;
+      else process.env.OVERSEER_PR_REVIEW_OPR_FAILOVER = saved;
+    }
+  });
+
+  test('Test 9: a day total at the cap refuses with no credits read and no chat call', async () => {
+    recordOprSpend(1.0);
+    const api = openRouterFetch(() => kimiReply(reviewJson('APPROVE')));
+    const result = await evaluatePullRequest(
+      harnessPr,
+      oprDeps(newCalls(), realOpenRouter(api.fetchImpl))
+    );
+    expect(result.error).toBe('opr_spend_cap:usd_per_day');
+    expect(result.opr_refused).toBe(true);
+    expect(api.chats).toHaveLength(0);
+    expect(api.creditReads()).toBe(0);
+  });
+
+  test('Test 9: reported costs add up to the day cap, and a reply with no cost counts as the per-review cap', async () => {
+    const costed = openRouterFetch(() => kimiReply(reviewJson('APPROVE'), 0.6));
+    const first = await evaluatePullRequest(
+      harnessPr,
+      oprDeps(newCalls(), realOpenRouter(costed.fetchImpl))
+    );
+    expect(first.verdict).toBe('APPROVE');
+    const second = await evaluatePullRequest(
+      harnessPr,
+      oprDeps(newCalls(), realOpenRouter(costed.fetchImpl))
+    );
+    expect(second.verdict).toBe('APPROVE');
+    const third = await evaluatePullRequest(
+      harnessPr,
+      oprDeps(newCalls(), realOpenRouter(costed.fetchImpl))
+    );
+    expect(third.error).toBe('opr_spend_cap:usd_per_day');
+    expect(costed.chats).toHaveLength(2);
+
+    // No usage.cost: each reply counts 0.25 (the default per-review cap), so four fill 1.00.
+    resetOprDailySpend();
+    const uncosted = openRouterFetch(() => kimiReply(reviewJson('APPROVE')));
+    for (let index = 0; index < 4; index++) {
+      const result = await evaluatePullRequest(
+        harnessPr,
+        oprDeps(newCalls(), realOpenRouter(uncosted.fetchImpl))
+      );
+      expect(result.verdict).toBe('APPROVE');
+    }
+    const fifth = await evaluatePullRequest(
+      harnessPr,
+      oprDeps(newCalls(), realOpenRouter(uncosted.fetchImpl))
+    );
+    expect(fifth.error).toBe('opr_spend_cap:usd_per_day');
+    expect(uncosted.chats).toHaveLength(4);
+  });
+
+  test('Test 9: a failed send with no reported cost still counts against the day', async () => {
+    const failing = openRouterFetch(() => new Response('upstream', { status: 500 }));
+    for (let index = 0; index < 4; index++) {
+      const result = await evaluatePullRequest(
+        harnessPr,
+        oprDeps(newCalls(), realOpenRouter(failing.fetchImpl))
+      );
+      expect(result.error).toBe('opr_http_error:500');
+    }
+    const fifth = await evaluatePullRequest(
+      harnessPr,
+      oprDeps(newCalls(), realOpenRouter(failing.fetchImpl))
+    );
+    expect(fifth.error).toBe('opr_spend_cap:usd_per_day');
+    expect(failing.chats).toHaveLength(4);
+  });
+
+  test('Test 9: a balance below the floor refuses with no chat call', async () => {
+    const api = openRouterFetch(
+      () => kimiReply(reviewJson('APPROVE')),
+      () => new Response(JSON.stringify({ data: { total_credits: 10, total_usage: 9.6 } }))
+    );
+    const result = await evaluatePullRequest(
+      harnessPr,
+      oprDeps(newCalls(), realOpenRouter(api.fetchImpl))
+    );
+    expect(result.error).toBe('opr_spend_cap:min_balance');
+    expect(api.creditReads()).toBe(1);
+    expect(api.chats).toHaveLength(0);
+  });
+
+  test('Test 9: a credits read that fails refuses with no chat call', async () => {
+    for (const credits of [
+      () => new Response('nope', { status: 500 }),
+      () => new Response('not json', { status: 200 }),
+      () => new Response(JSON.stringify({ data: { total_credits: 'lots' } }), { status: 200 }),
+    ]) {
+      const api = openRouterFetch(() => kimiReply(reviewJson('APPROVE')), credits);
+      const result = await evaluatePullRequest(
+        harnessPr,
+        oprDeps(newCalls(), realOpenRouter(api.fetchImpl))
+      );
+      expect(result.error).toBe('opr_spend_cap:credits_unreadable');
+      expect(api.chats).toHaveLength(0);
+    }
+  });
+
+  test('Test 9: a prompt over the char cap refuses with no credits read and no chat call', async () => {
+    const saved = process.env.OVERSEER_OPR_MAX_PROMPT_CHARS;
+    process.env.OVERSEER_OPR_MAX_PROMPT_CHARS = '1000';
+    try {
+      const api = openRouterFetch(() => kimiReply(reviewJson('APPROVE')));
+      const result = await evaluatePullRequest(
+        harnessPr,
+        oprDeps(newCalls(), realOpenRouter(api.fetchImpl))
+      );
+      expect(result.error).toBe('opr_spend_cap:prompt_chars');
+      expect(api.creditReads()).toBe(0);
+      expect(api.chats).toHaveLength(0);
+    } finally {
+      if (saved === undefined) delete process.env.OVERSEER_OPR_MAX_PROMPT_CHARS;
+      else process.env.OVERSEER_OPR_MAX_PROMPT_CHARS = saved;
+    }
+    // The default cap is 400000 characters, and a bad value never means "no cap".
+    expect(resolveOprSpendLimits({}).maxPromptChars).toBe(400_000);
+    expect(resolveOprSpendLimits({ OVERSEER_OPR_MAX_PROMPT_CHARS: 'lots' }).maxPromptChars).toBe(
+      400_000
+    );
+    expect(resolveOprSpendLimits({}).maxUsdPerReview).toBe(0.25);
+  });
+
+  const excluded: [string, () => Promise<PrReviewModelResult>][] = [
+    ['an unclassified non-zero exit', async () => brokerCodex(1, '', 'segfault')],
+    [
+      'invalid_broker_result',
+      async () => ({
+        exitCode: 0,
+        stdout: reviewJson('APPROVE'),
+        timedOut: false,
+        diagnostic: terminationDiagnostic('invalid_broker_result', null),
+      }),
+    ],
+    [
+      'a timeout',
+      async () => ({
+        exitCode: null as unknown as number,
+        stdout: '',
+        timedOut: true,
+        diagnostic: terminationDiagnostic('timeout', null),
+      }),
+    ],
+    ['unparseable output', async () => brokerCodex(0, 'not a verdict')],
+    [
+      'a thrown error',
+      async () => {
+        throw new Error('sandbox exploded');
+      },
+    ],
+  ];
+  for (const [name, ending] of excluded) {
+    test(`Test 11: ${name} never engages opr`, async () => {
+      const calls = newCalls();
+      const result = await evaluatePullRequest(harnessPr, oprDeps(calls, { invokeModel: ending }));
+      expect(calls.opr).toHaveLength(0);
+      expect(calls.credits).toBe(0);
+      expect(result.opr_refused).toBeUndefined();
+      expect(result.judge).toBeUndefined();
+      expect(stable(result)).toEqual(stable(await today(harnessPr, { invokeModel: ending })));
+    });
+  }
+
+  test('Test 12: an earlier opr review never narrows the next review', async () => {
+    const oprPrior = {
+      head_sha: HEAD_B,
+      summary:
+        'Independent review by the Overseer App at head `' +
+        HEAD_B +
+        '`.\nReview depth: CI only\nJudge: opr / moonshotai/kimi-k3.1-pro (Codex unavailable: model_unavailable)\n\n[blocker] src/old.ts:10: earlier finding\nReview coverage: exhaustive',
+      changed_files: ['src/changed.ts'],
+    };
+    expect(wholeDiffReason(oprPrior)).toBe('That earlier review was judged by the opr failover');
+    const codexPrior = {
+      ...oprPrior,
+      summary: oprPrior.summary.replace(/^Judge: .*$/m, 'Judge: codex / gpt-6.1-sol'),
+    };
+    expect(wholeDiffReason(codexPrior)).toBeNull();
+    // A forged line inside the findings is rewritten before posting, so only a line written by
+    // code can start with `Judge:`; a mid-line mention narrows as before.
+    expect(
+      wholeDiffReason({ ...codexPrior, summary: `${codexPrior.summary}\nsee Judge: opr / x` })
+    ).toBeNull();
+
+    let seen = '';
+    await evaluatePullRequest(
+      harnessPr,
+      oprDeps(newCalls(), {
+        fetchPriorReview: async () => oprPrior,
+        invokeModel: async (_binary, prompt) => {
+          seen = prompt;
+          return brokerCodex(0, reviewJson('APPROVE'));
+        },
+      })
+    );
+    expect(seen).toContain(
+      'That earlier review was judged by the opr failover, so review the whole diff as new'
+    );
+    expect(seen).not.toContain('only if that older code is newly relevant');
   });
 });
