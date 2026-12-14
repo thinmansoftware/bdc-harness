@@ -1,5 +1,14 @@
 import { describe, expect, test } from 'bun:test';
-import { classifyReview, parseArgs, type ReviewLike } from './withdraw-empty-reviews';
+import { TERMINATION_CLASSES } from '../../packages/overseer/src/reviewer-broker-client';
+import {
+  bodySha256,
+  classifyReview,
+  DISMISS_MESSAGE,
+  parseArgs,
+  withdrawApproved,
+  type Approval,
+  type ReviewLike,
+} from './withdraw-empty-reviews';
 
 const HEAD = 'b2791a52fff93124acb4b3e100ada0a76eae31b8';
 const OPTS = {
@@ -7,6 +16,7 @@ const OPTS = {
   since: '2026-12-14T15:05:00Z',
   owner: 'thinmansoftware',
   repo: 'comicstoreos-provisioner',
+  terminationClasses: TERMINATION_CLASSES as readonly string[],
 };
 
 const HEADER =
@@ -201,13 +211,224 @@ describe('classifyReview', () => {
     const body = `${HEADER}\n\n${INDETERMINATE} Prompt: 5 UTF-8 bytes; cap: 4.`;
     expect(classifyReview(review({ body }), OPTS).match).toBe(false);
   });
+
+  test("Luna's diagnostic counter-example: a word-shaped correlationId is skipped", () => {
+    const body = EMPTY_BODY.replace(
+      '000da2a1-0669-473e-9221-00d31c4fa522',
+      'finding-src-app-ts-12-drops-tenant-header'
+    );
+    expect(classifyReview(review({ body }), OPTS)).toEqual({
+      match: false,
+      reason: 'body_diagnostic_block_unrecognised',
+    });
+  });
+
+  test('a non-UUID correlationId is skipped', () => {
+    const body = EMPTY_BODY.replace('000da2a1-0669-473e-9221-00d31c4fa522', '000da2a1066947');
+    expect(classifyReview(review({ body }), OPTS).match).toBe(false);
+  });
+
+  test('an uppercase UUID correlationId is skipped', () => {
+    const body = EMPTY_BODY.replace(
+      '000da2a1-0669-473e-9221-00d31c4fa522',
+      '000DA2A1-0669-473E-9221-00D31C4FA522'
+    );
+    expect(classifyReview(review({ body }), OPTS).match).toBe(false);
+  });
+
+  test('an unknown terminationClass is skipped', () => {
+    const body = EMPTY_BODY.replace(
+      '"terminationClass":"auth_expired"',
+      '"terminationClass":"tenant_header_dropped"'
+    );
+    expect(classifyReview(review({ body }), OPTS)).toEqual({
+      match: false,
+      reason: 'body_diagnostic_block_unrecognised',
+    });
+  });
+
+  test('a string exitCode is skipped', () => {
+    const body = EMPTY_BODY.replace('"exitCode":1', '"exitCode":"1"');
+    expect(classifyReview(review({ body }), OPTS).match).toBe(false);
+  });
+
+  test('an extra diagnostic key is skipped', () => {
+    const body = EMPTY_BODY.replace('"exitCode":1,', '"exitCode":1,"note":"finding",');
+    expect(classifyReview(review({ body }), OPTS).match).toBe(false);
+  });
+
+  test('spacing inside a diagnostic line is skipped (byte-exact JSON only)', () => {
+    const body = EMPTY_BODY.replace('"exitCode":1', '"exitCode": 1');
+    expect(classifyReview(review({ body }), OPTS).match).toBe(false);
+  });
+
+  test('a reason code outside TERMINATION_CLASSES is skipped', () => {
+    const body = EMPTY_BODY.replace(
+      'Reason code: auth_expired.',
+      'Reason code: tenant_header_dropped.'
+    );
+    expect(classifyReview(review({ body }), OPTS)).toEqual({
+      match: false,
+      reason: 'body_reason_code_not_a_termination_class',
+    });
+  });
+
+  test('the checkName depth forms are skipped (name is not a closed set)', () => {
+    const body = EMPTY_BODY.replace(
+      'repository declares no review check plan',
+      'tenantheaderdropped exited 1'
+    );
+    expect(classifyReview(review({ body }), OPTS)).toEqual({
+      match: false,
+      reason: 'body_depth_line_unrecognised',
+    });
+  });
 });
 
+const TOKEN_SHA = bodySha256(EMPTY_BODY);
+const TOKEN = `thinmansoftware/comicstoreos-provisioner#140:6337106677:${TOKEN_SHA}`;
+
 describe('parseArgs', () => {
-  test('defaults to dry run', () => {
-    expect(parseArgs([])).toEqual({ write: false, since: '2026-12-14T15:05:00Z' });
+  test('defaults to dry run from 15:05Z', () => {
+    expect(parseArgs([])).toEqual({ mode: 'dry-run', since: '2026-12-14T15:05:00Z' });
   });
   test('refuses --write with --dry-run', () => {
-    expect(() => parseArgs(['--write', '--dry-run'])).toThrow();
+    expect(() => parseArgs(['--write', '--dry-run', `--approve=${TOKEN}`])).toThrow();
+  });
+  test('dry run refuses a --since earlier than 15:05Z', () => {
+    expect(() => parseArgs(['--dry-run', '--since=2026-12-14T15:04:59Z'])).toThrow(/refused/);
+  });
+  test('dry run accepts a later --since (narrows only)', () => {
+    expect(parseArgs(['--dry-run', '--since=2026-12-14T18:00:00Z'])).toEqual({
+      mode: 'dry-run',
+      since: '2026-12-14T18:00:00Z',
+    });
+  });
+  test('write mode rejects --since, even a later one', () => {
+    expect(() =>
+      parseArgs(['--write', `--approve=${TOKEN}`, '--since=2026-12-14T18:00:00Z'])
+    ).toThrow(/--since is refused in write mode/);
+  });
+  test('write mode rejects an id with no hash', () => {
+    expect(() =>
+      parseArgs(['--write', '--approve=thinmansoftware/comicstoreos-provisioner#140:6337106677'])
+    ).toThrow(/every id needs its hash/);
+  });
+  test('write mode needs at least one approval', () => {
+    expect(() => parseArgs(['--write'])).toThrow(/needs --approve/);
+  });
+  test('write mode parses a token list', () => {
+    expect(parseArgs(['--write', '--approve', TOKEN])).toEqual({
+      mode: 'write',
+      approvals: [
+        {
+          owner: 'thinmansoftware',
+          repo: 'comicstoreos-provisioner',
+          pr: 140,
+          reviewId: 6337106677,
+          bodySha256: TOKEN_SHA,
+        },
+      ],
+    });
+  });
+  test('--approve is refused in dry run', () => {
+    expect(() => parseArgs(['--dry-run', `--approve=${TOKEN}`])).toThrow();
+  });
+});
+
+/** Fake octokit: serves one review by id, records every call, flips state on dismissal. */
+function fakeClient(stored: ReviewLike) {
+  const calls: { route: string; params: Record<string, unknown> }[] = [];
+  let current: ReviewLike = { ...stored };
+  return {
+    calls,
+    client: {
+      async request(route: string, params: Record<string, unknown> = {}) {
+        calls.push({ route, params });
+        if (params.review_id !== current.id) throw Object.assign(new Error('nf'), { status: 404 });
+        if (route.startsWith('PUT ')) {
+          current = { ...current, state: 'DISMISSED' };
+          return { data: current };
+        }
+        return { data: current };
+      },
+    },
+  };
+}
+
+const APPROVAL: Approval = {
+  owner: 'thinmansoftware',
+  repo: 'comicstoreos-provisioner',
+  pr: 140,
+  reviewId: 6337106677,
+  bodySha256: TOKEN_SHA,
+};
+const IDENTITY = 'thinman-overseer[bot]';
+
+describe('withdrawApproved (write mode)', () => {
+  test('a correct id and hash dismisses with the exact message, then re-reads', async () => {
+    const fake = fakeClient(review({ id: 6337106677 }));
+    const lines = await withdrawApproved(fake.client, [APPROVAL], IDENTITY);
+    expect(lines).toEqual([
+      {
+        token: 'thinmansoftware/comicstoreos-provisioner#140:6337106677',
+        action: 'DISMISSED',
+        detail: 'after=DISMISSED',
+      },
+    ]);
+    const put = fake.calls.filter(c => c.route.startsWith('PUT '));
+    expect(put).toHaveLength(1);
+    expect(put[0]?.params).toEqual({
+      owner: 'thinmansoftware',
+      repo: 'comicstoreos-provisioner',
+      pull_number: 140,
+      review_id: 6337106677,
+      message: DISMISS_MESSAGE,
+      event: 'DISMISS',
+    });
+    expect(DISMISS_MESSAGE).toBe(
+      'withdrawn by the Overseer: judge unavailable, no review was performed'
+    );
+    expect(fake.calls.map(c => c.route.split(' ')[0])).toEqual(['GET', 'PUT', 'GET']);
+  });
+
+  async function expectSkip(stored: ReviewLike, approval: Approval, reason: string) {
+    const fake = fakeClient(stored);
+    const lines = await withdrawApproved(fake.client, [approval], IDENTITY);
+    expect(lines[0]?.action).toBe('SKIP');
+    expect(lines[0]?.detail).toBe(reason);
+    expect(fake.calls.some(c => c.route.startsWith('PUT '))).toBe(false);
+  }
+
+  test('a hash mismatch skips', async () => {
+    await expectSkip(
+      review({ id: 6337106677, body: `${EMPTY_BODY} ` }),
+      APPROVAL,
+      'body_sha256_differs_from_frozen_copy'
+    );
+  });
+
+  test('another author skips', async () => {
+    await expectSkip(
+      review({ id: 6337106677, user: { login: 'someone' } }),
+      APPROVAL,
+      'not_app_author'
+    );
+  });
+
+  test('an APPROVED state skips', async () => {
+    await expectSkip(review({ id: 6337106677, state: 'APPROVED' }), APPROVAL, 'state_approved');
+  });
+
+  test('a review before 15:05Z skips', async () => {
+    await expectSkip(
+      review({ id: 6337106677, submitted_at: '2026-12-14T15:04:59Z' }),
+      APPROVAL,
+      'before_15_05z'
+    );
+  });
+
+  test('a review that cannot be re-fetched skips', async () => {
+    await expectSkip(review({ id: 1 }), APPROVAL, 'refetch_failed status=404');
   });
 });
