@@ -35,18 +35,48 @@ const BUNDLE_PATH = 'packages/workflows/src/defaults/bundled-defaults.generated.
 
 /** Paragraph 1 (buildReviewBody header + buildReviewDepthLine). */
 const HEADER_LINE = /^Independent review by the Overseer App at head `([0-9a-f]{40})`\.$/;
-const DEPTH_LINE =
-  /^Review depth: (?:CI-only \(local tests not run: [^\n]+\)|local tests run \(\d+ passed\))$/;
 /**
- * Optional coverage paragraph: ONLY the code-built bundle notice (bundle-review-proof.ts:625-630).
- * It states diff scope and proof digests, not a finding. Restricted to one line, a fixed prefix
- * and suffix, and a digest/URL character set in between.
+ * buildReviewDepthLine (pr-review-submit.ts:389): every reason is a fixed phrase or a checkName
+ * (pr-review-submit.ts:378, reduced to [A-Za-z0-9._-]{1,40}) plus a fixed phrase. No free words.
  */
-const COVERAGE_NOTICE = new RegExp(
-  '^Review coverage: excluded only ' +
-    BUNDLE_PATH.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&') +
-    '; verified deterministic output, raw LF-only\\. [A-Za-z0-9 .;:/_-]+ Authored source retained completely\\.$'
+const DEPTH_LINE = new RegExp(
+  '^Review depth: (?:' +
+    'CI-only \\(local tests not run: (?:' +
+    'no sandbox execution for this review|no execution proof|repository declares no review check plan|' +
+    '[A-Za-z0-9._-]{1,40} not found, exit 127|[A-Za-z0-9._-]{1,40} exited -?\\d{1,10}' +
+    ')\\)|local tests run \\(\\d{1,6} passed\\))$'
 );
+/** Archive digest constant in bundle-review-proof.ts:4. */
+const ARCHIVE_DIGEST = '8611ba935af886f05a6f38740a15160326c15e5d5d07adef966130b4493607ed';
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+}
+
+/**
+ * Optional coverage paragraph: ONLY the exact notice bundle-review-proof.ts:625-630 builds. Every
+ * variable slot is pinned to its shape: git SHAs to 40 hex, sha256 digests to 64 hex, the archive
+ * digest to its constant, ids and counts to digits, the proof URL to this PR's own repo. Values the
+ * code writes twice must agree (anchor = base; run id and job id in the sentence and the URL), and
+ * head must be the review's own head. No free words anywhere: one inserted word means SKIP.
+ */
+export function coverageNoticePattern(owner: string, repo: string, headSha: string): RegExp {
+  const H40 = '[0-9a-f]{40}';
+  const H64 = '[0-9a-f]{64}';
+  const D = '[0-9]{1,20}';
+  return new RegExp(
+    '^Review coverage: excluded only ' +
+      escapeRegExp(BUNDLE_PATH) +
+      '; verified deterministic output, raw LF-only\\. ' +
+      `Anchor (?<base>${H40}); producer ${H40}; head ${escapeRegExp(headSha)}; base \\k<base>; ` +
+      `tested ${H40} tree ${H40}; ` +
+      `bundle ${H40} sha256 ${H64}; runtime sha256 ${H64}; archive ${ARCHIVE_DIGEST}; ` +
+      `run (?<run>${D}) attempt ${D} of ${D} suite ${D} check/job (?<job>${D}) step 3\\. ` +
+      `Original ${D} bytes; retained ${D} bytes\\. ` +
+      `Proof: https://github\\.com/${escapeRegExp(owner)}/${escapeRegExp(repo)}/actions/runs/\\k<run>/job/\\k<job>\\. ` +
+      'Authored source retained completely\\.$'
+  );
+}
 /** The INDETERMINATE summary sentence, optionally with the reason code. Nothing else on the line. */
 const INDETERMINATE_LINE =
   /^The independent review could not reach a determinate verdict\. No approval was issued\.(?: Reason code: ([a-z][a-z0-9_]*)\.)?$/;
@@ -93,7 +123,8 @@ function isDiagnosticLine(line: string): boolean {
  */
 export function parseEmptyIndeterminateBody(
   body: string,
-  commitId: string | null | undefined
+  commitId: string | null | undefined,
+  repoRef: { owner: string; repo: string }
 ): { ok: true; reasonCode: string; coverageNotice: boolean } | { ok: false; reason: string } {
   const paragraphs = body.replace(/\r\n/g, '\n').split('\n\n');
   const header = (paragraphs.shift() ?? '').split('\n');
@@ -108,7 +139,7 @@ export function parseEmptyIndeterminateBody(
 
   let coverageNotice = false;
   if (paragraphs[0]?.startsWith('Review coverage:')) {
-    if (!COVERAGE_NOTICE.test(paragraphs[0]))
+    if (!coverageNoticePattern(repoRef.owner, repoRef.repo, commitId).test(paragraphs[0]))
       return { ok: false, reason: 'body_coverage_not_bundle_notice' };
     coverageNotice = true;
     paragraphs.shift();
@@ -135,7 +166,7 @@ export function parseEmptyIndeterminateBody(
 /** The ruling's narrow match. Anything not matched carries the first failing reason. */
 export function classifyReview(
   review: ReviewLike,
-  opts: { identity: string; since: string }
+  opts: { identity: string; since: string; owner: string; repo: string }
 ): Classification {
   const login = review.user?.login ?? '';
   if (login.toLowerCase() !== opts.identity.toLowerCase()) {
@@ -150,7 +181,10 @@ export function classifyReview(
     return { match: false, reason: 'submitted_at_unreadable' };
   }
   if (submitted < since) return { match: false, reason: 'before_since' };
-  const parsed = parseEmptyIndeterminateBody(review.body ?? '', review.commit_id);
+  const parsed = parseEmptyIndeterminateBody(review.body ?? '', review.commit_id, {
+    owner: opts.owner,
+    repo: opts.repo,
+  });
   if (!parsed.ok) return { match: false, reason: parsed.reason };
   return { match: true, reasonCode: parsed.reasonCode, coverageNotice: parsed.coverageNotice };
 }
@@ -254,7 +288,12 @@ async function main(): Promise<number> {
         { owner, repo: repo.name, pull_number: pull.number, per_page: 100 }
       );
       for (const review of reviews) {
-        const result = classifyReview(review, { identity, since: args.since });
+        const result = classifyReview(review, {
+          identity,
+          since: args.since,
+          owner,
+          repo: repo.name,
+        });
         const onHead = review.commit_id === pull.head.sha ? 'yes' : 'NO (older head)';
         const cells = [
           repo.name,
