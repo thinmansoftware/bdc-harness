@@ -197,6 +197,45 @@ describe('scanDiffForOpenRouter patterns', () => {
       { kind: 'tenant_slug', file: 'prompt', line: promptText.indexOf('mutant-market') },
     ]);
 
+    // Rev 5: with tenantSlugsEverywhere the match ignores case and is not whole-token, in the
+    // prompt and in any diff path. The default stays case-sensitive.
+    const upper = 'Seed the MUTANT-MARKET demo and the xmutant-marketplace banner.';
+    const upperEverywhere = await scanDiffForOpenRouter(upper, {
+      mode: 'prompt',
+      tenantSlugs: SLUGS,
+      tenantSlugsEverywhere: true,
+      gitleaksRunner: cleanGitleaks,
+    });
+    expect(upperEverywhere.hits).toEqual([
+      { kind: 'tenant_slug', file: 'prompt', line: upper.indexOf('MUTANT-MARKET') },
+    ]);
+    const inWord = await scanDiffForOpenRouter('See the XMutant-Marketplace banner.', {
+      mode: 'prompt',
+      tenantSlugs: SLUGS,
+      tenantSlugsEverywhere: true,
+      gitleaksRunner: cleanGitleaks,
+    });
+    expect(inWord.hits.map(hit => hit.kind)).toEqual(['tenant_slug']);
+    const upperDiff = [
+      '+++ b/src/app.ts',
+      '@@ -0,0 +1,1 @@',
+      "+const banner = 'MutantMarket and Mutant-Market';",
+    ].join('\n');
+    const upperDiffEverywhere = await scanDiffForOpenRouter(upperDiff, {
+      mode: 'diff',
+      tenantSlugs: SLUGS,
+      tenantSlugsEverywhere: true,
+      gitleaksRunner: cleanGitleaks,
+    });
+    expect(upperDiffEverywhere.hits).toEqual([
+      { kind: 'tenant_slug', file: 'src/app.ts', line: 1 },
+    ]);
+    const upperFixtureDefault = await scanDiffForOpenRouter(
+      upperDiff.replace('src/app.ts', 'seed/app.ts'),
+      { mode: 'diff', tenantSlugs: SLUGS, gitleaksRunner: cleanGitleaks }
+    );
+    expect(upperFixtureDefault.hits.some(hit => hit.kind === 'tenant_slug')).toBe(false);
+
     // Ignored addresses/domains are not email hits.
     const ignored = await scanDiffForOpenRouter(
       '+ noreply@anthropic.com and a@example.com and b@example.org',

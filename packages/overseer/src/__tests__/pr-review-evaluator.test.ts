@@ -2323,6 +2323,14 @@ describe('opr failover (bdc-xo #7539)', () => {
       error: 'opr_fence_blocked:hit:tenant_slug',
     },
     {
+      // Rev 5: case-insensitive and not whole-token.
+      name: 'an upper-case tenant slug inside a longer word in the prompt',
+      env: oprEnv,
+      fenceDiff: cleanDiff,
+      criteria: 'Ship the NEWACME-COMICSHOP banner.',
+      error: 'opr_fence_blocked:hit:tenant_slug',
+    },
+    {
       name: 'slugs unset',
       env: { OPENROUTER_API_KEY: OPR_SECRET },
       fenceDiff: cleanDiff,
