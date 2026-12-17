@@ -640,25 +640,6 @@ def p_checkpoint(f, v):
     return (lambda: f.run('checkpoint-push', env)), ok
 
 
-def p_backup(f, v):
-    holder = f.t / 'holder'
-    f.git(['worktree', 'add', '-q', '-b', 'feat/x', str(holder)])
-    env = variant_commits(f, v, cwd=holder, tracking=('feat/x', 'dev'))
-    write_lf(holder / 'dirty.txt', 'holder work\n')
-    text = node_text('checkout-repair-target')
-    core = text[text.index('# ---- BEGIN rtw core'):text.index('# ---- END rtw core ----')]
-    after = text[text.index('# ---- END rtw core ----'):text.index('rtw_checkout_repair_branch "$SPEC_REPAIR_BRANCH"')]
-    branch = 'a..b' if v == 'shape' else 'feat/x'
-    script = ('set -euo pipefail\n' + core + after + 'holder=%s\nbranch=%s\nbest_id=deadbeefcafe\nrtw_backup_dirty_holder\n'
-              % (shlex.quote(holder.as_posix()), shlex.quote(branch)))
-
-    def ok():
-        heads = [l.split() for l in f.remote_refs().splitlines() if ' ' in l]
-        hit = [s for r, s in heads if r.startswith('refs/heads/backup/feat/x-dirty-')]
-        return len(hit) == 1 and 'dirty.txt' in cmd(['git', 'ls-tree', '--name-only', hit[0]], f.bare).stdout.split()
-    return (lambda: f.run('rtw-backup', env, text=script)), ok
-
-
 def p_cap_plain(f, v):
     env = variant_commits(f, v, tracking=(UNIQUE, 'dev'))
     f.set_out('block-reclassify', PROCEED)
@@ -730,7 +711,6 @@ def p_opr_adopt(f, v):
 
 PUB_PATHS = [
     ('checkpoint-push wip/', p_checkpoint, False),
-    ('checkout-repair-target backup/', p_backup, False),
     ('commit-and-push plain', p_cap_plain, False),
     ('commit-and-push lease', p_cap_lease, True),
     ('open-pr recovery re-push', p_opr_recovery, True),

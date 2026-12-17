@@ -26,6 +26,8 @@ nodes:
     persona: major-build
     load_bearing: true
     bash: |
+      echo "lane_unbound_phase1: retired until bound by a later WO" >&2
+      exit 1
       set -euo pipefail
       if ! git push --dry-run origin "HEAD:refs/heads/preflight-auth-probe-$(date +%s)" 2>&1; then
         echo "ERROR: GITHUB auth check failed -- container cannot push to origin." >&2

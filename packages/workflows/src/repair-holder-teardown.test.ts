@@ -1,6 +1,6 @@
 /**
  * WO-HARNESS-REPAIR-HOLDER-TEARDOWN-01: rtw core cases (holder wait, dirty
- * holder backup, no forced removal, scan hardening, lane identity).
+ * holder refusal, no forced removal, scan hardening, lane identity).
  *
  * Reuses the extraction harness of repair-target-worktree-reclaim.test.ts: a
  * fake RTW_PROC_ROOT, a real temp git repo and a temp sqlite runs db.
@@ -25,7 +25,7 @@ import { removeTempDirWithRetry } from '@archon/core/test/temp-dir';
 
 const REPO_ROOT = join(import.meta.dir, '..', '..', '..');
 const LANES_DIR = join(REPO_ROOT, '.archon/workflows/defaults');
-const CODEX_LANE = join(LANES_DIR, 'bdc-feature-development-codex.yaml');
+const CODEX_LANE = join(LANES_DIR, 'bdc-feature-development.yaml');
 const LANES = [
   'bdc-feature-development-astra.yaml',
   'bdc-feature-development-codex-only.yaml',
@@ -198,6 +198,8 @@ function script(prelude = ''): string {
 function envFor(fixture: Fixture, extra: Record<string, string> = {}): Record<string, string> {
   return {
     ...GIT_ENV,
+    RTW_TEST_HARNESS: '1',
+    WORKFLOW_ID: 'receiving-fixture',
     RTW_RUNS_DB: fixture.dbPath,
     RTW_PROC_ROOT: fixture.procRoot,
     RTW_HOLDER_WAIT_SECONDS: '0',
@@ -382,31 +384,17 @@ describe('repair holder teardown -- rtw core (WO-HARNESS-REPAIR-HOLDER-TEARDOWN-
       script(),
       envFor(fixture, { ARTIFACTS_DIR: fixture.artifacts })
     );
-    if (result.exitCode !== 0) throw new Error(show(result));
-    expect(result.stdout).toContain('repair_target_holder_released:');
+    expect(result.exitCode, show(result)).toBe(1);
+    expect(result.stdout).toContain('prior_holder_backup_required');
+    expect(result.stderr).toContain('prior_holder_backup_required');
+    expect(result.stdout).toContain('BDC_REPAIR_HOLDER_HANDOFF ');
     expect(sha(join(gitDir, 'index'))).toBe(indexBefore);
     expect(treeHashes(holder)).toEqual(filesBefore);
     expect(git(['rev-parse', 'HEAD'], holder).trim()).toBe(tip);
-    expect(git(['rev-parse', '--abbrev-ref', 'HEAD'], holder).trim()).toBe('HEAD');
+    expect(git(['symbolic-ref', 'HEAD'], holder).trim()).toBe('refs/heads/feat/x');
     expect(git(['worktree', 'list'], fixture.caller)).toContain(holder);
-    const refs = git(['show-ref'], fixture.origin);
-    const backup = refs
-      .split('\n')
-      .map(line => line.split(' ')[1] ?? '')
-      .find(ref => ref.startsWith('refs/heads/backup/feat/x-dirty-'));
-    expect(backup, refs).toBeTruthy();
-    const listing = git(['ls-tree', '-r', '--name-only', backup as string], fixture.origin);
-    expect(listing.split('\n')).toEqual(
-      expect.arrayContaining(['notes.txt', ' notes.txt', '--version', 'staged.txt'])
-    );
-    const releasedDir = join(fixture.artifacts, 'reclaimed-holder', 'abcd1234');
-    const released = JSON.parse(readFileSync(join(releasedDir, 'released.json'), 'utf8')) as {
-      cleanup: string;
-      backup_ref: string;
-    };
-    expect(released.cleanup).toBe('overnight');
-    expect(released.backup_ref).toBe(backup as string);
-    expect(git(['rev-parse', '--abbrev-ref', 'HEAD'], fixture.caller).trim()).toBe('feat/x');
+    expect(git(['show-ref'], fixture.origin)).not.toContain('refs/heads/backup/');
+    expect(existsSync(join(fixture.artifacts, 'reclaimed-holder'))).toBe(false);
 
     // Fixture 2: unresolved merge conflict (MERGE_HEAD, three index stages).
     const conflict = makeFixture();
@@ -430,7 +418,8 @@ describe('repair holder teardown -- rtw core (WO-HARNESS-REPAIR-HOLDER-TEARDOWN-
       script(),
       envFor(conflict, { ARTIFACTS_DIR: conflict.artifacts })
     );
-    if (cResult.exitCode !== 0) throw new Error(show(cResult));
+    expect(cResult.exitCode, show(cResult)).toBe(1);
+    expect(cResult.stdout).toContain('prior_holder_backup_required');
     expect(existsSync(join(cGitDir, 'MERGE_HEAD'))).toBe(true);
     expect(sha(join(cGitDir, 'index'))).toBe(cIndex);
     expect(treeHashes(ch)).toEqual(cFiles);
@@ -443,7 +432,7 @@ describe('repair holder teardown -- rtw core (WO-HARNESS-REPAIR-HOLDER-TEARDOWN-
     writeFileSync(join(unset.holder, 'notes.txt'), 'notes\n');
     const unsetResult = runSync(unset, script(), envFor(unset));
     expect(unsetResult.exitCode, show(unsetResult)).not.toBe(0);
-    expect(unsetResult.stdout).toContain('worktree is dirty');
+    expect(unsetResult.stdout).toContain('prior_holder_backup_required');
     expect(git(['symbolic-ref', 'HEAD'], unset.holder).trim()).toBe('refs/heads/feat/x');
 
     const rejected = makeFixture();
@@ -458,7 +447,7 @@ describe('repair holder teardown -- rtw core (WO-HARNESS-REPAIR-HOLDER-TEARDOWN-
       envFor(rejected, { ARTIFACTS_DIR: rejected.artifacts })
     );
     expect(rejResult.exitCode, show(rejResult)).not.toBe(0);
-    expect(rejResult.stdout).toContain('worktree is dirty');
+    expect(rejResult.stdout).toContain('prior_holder_backup_required');
     expect(git(['symbolic-ref', 'HEAD'], rejected.holder).trim()).toBe('refs/heads/feat/x');
   }, 120000);
 
@@ -550,37 +539,25 @@ describe('repair holder teardown -- rtw core (WO-HARNESS-REPAIR-HOLDER-TEARDOWN-
     }
   }, 60000);
 
-  it('Test 18: rtw_core_identical_in_all_lanes', () => {
+  it('Test 18: main checkout has no backup writer and all variants refuse before work', () => {
     expect(
       readdirSync(LANES_DIR)
         .filter(f => f.startsWith('bdc-feature-development') && f.endsWith('.yaml'))
         .sort()
     ).toEqual(LANES);
-    // WO-HARNESS-JUNE-SHAPE-LANE-REBUILD-01: bdc-feature-development.yaml routes both rtw
-    // backup pushes through its guarded publisher (pubg_push), so for the rtw core only that
-    // lane is compared against itself below and the other 12 stay byte-identical.
-    const PUBG_LANE = 'bdc-feature-development.yaml';
-    const blocks = LANES.filter(file => file !== PUBG_LANE).map(file =>
-      extractRtwCore(readFileSync(join(LANES_DIR, file), 'utf8'))
+    const main = extractRtwCore(
+      readFileSync(join(LANES_DIR, 'bdc-feature-development.yaml'), 'utf8')
     );
-    const pubgBlock = extractRtwCore(readFileSync(join(LANES_DIR, PUBG_LANE), 'utf8'));
-    expect(pubgBlock).toContain('rtw_backup_dirty_holder');
-    expect(pubgBlock).not.toContain('git push');
-    expect(pubgBlock.split('pubg_push ').length - 1).toBe(2);
-    expect(
-      pubgBlock
-        .replace('pubg_push "$commit" "${ref#refs/heads/}"', 'git push origin "${commit}:${ref}"')
-        .replace(
-          'pubg_push "$holder_sha" "${backup_ref#refs/heads/}"',
-          'git push origin "${holder_sha}:${backup_ref}"'
-        )
-    ).toBe(blocks[0] as string);
-    for (const block of blocks) {
-      expect(block).toBe(blocks[0] as string);
-      expect(block).toContain('rtw_wait_for_holder_exit');
-      expect(block).toContain('rtw_backup_dirty_holder');
-      expect(block).not.toContain('remove --force');
-      expect(block).not.toContain('rtw_save_dirty_patch');
+    expect(main).not.toContain('pubg_push');
+    expect(main).not.toContain('git push');
+    expect(main).not.toContain('commit-tree');
+    expect(main).not.toContain('read-tree');
+    expect(main).toContain('prior_holder_backup_required');
+    for (const file of LANES.filter(file => file !== 'bdc-feature-development.yaml')) {
+      const lane = readFileSync(join(LANES_DIR, file), 'utf8');
+      expect(lane.indexOf('lane_unbound_phase1: retired until bound by a later WO')).toBeLessThan(
+        lane.indexOf('      set -euo pipefail')
+      );
     }
     const check = Bun.spawnSync(['bun', 'run', 'check:bundled'], {
       cwd: REPO_ROOT,
@@ -590,3 +567,41 @@ describe('repair holder teardown -- rtw core (WO-HARNESS-REPAIR-HOLDER-TEARDOWN-
     expect(check.exitCode, check.stderr.toString() + check.stdout.toString()).toBe(0);
   }, 120000);
 });
+
+/** Phase 1 reuses the June real Git/SQLite fixture, without any process-scan doubles. */
+export function assertPhase1BackupRefusal(kind: 'dirty' | 'clean' | 'resumed'): string {
+  const fixture = makeFixture();
+  roots.push(fixture.root);
+  if (kind === 'dirty') {
+    writeFileSync(join(fixture.holder, 'notes.txt'), 'preserve me\n');
+  } else if (kind === 'clean') {
+    writeFileSync(join(fixture.holder, 'new.txt'), 'unpublished\n');
+    git(['add', 'new.txt'], fixture.holder);
+    git(['commit', '-m', 'unpublished-holder'], fixture.holder);
+  }
+  const row = terminalRow(fixture, 'failed', 30);
+  writeRuns(
+    fixture.dbPath,
+    kind === 'resumed' ? [row, { ...row, id: 'cancelled-precreated', status: 'cancelled' }] : [row]
+  );
+  const tip = git(['rev-parse', 'HEAD'], fixture.holder);
+  const branch = git(['symbolic-ref', 'HEAD'], fixture.holder);
+  const index = sha(join(gitDirOf(fixture.holder), 'index'));
+  const files = treeHashes(fixture.holder);
+  const registrations = git(['worktree', 'list', '--porcelain'], fixture.caller);
+  const result = runSync(fixture, script(), envFor(fixture));
+  const reason =
+    kind === 'resumed' ? 'resumed_holder_multiple_terminal_runs' : 'prior_holder_backup_required';
+  expect(result.exitCode, show(result)).toBe(1);
+  expect(result.stdout, show(result)).toContain(reason);
+  expect(result.stderr).toContain(reason);
+  expect(result.stdout).toContain('BDC_REPAIR_HOLDER_HANDOFF ');
+  expect(git(['rev-parse', 'HEAD'], fixture.holder)).toBe(tip);
+  expect(git(['symbolic-ref', 'HEAD'], fixture.holder)).toBe(branch);
+  expect(sha(join(gitDirOf(fixture.holder), 'index'))).toBe(index);
+  expect(treeHashes(fixture.holder)).toEqual(files);
+  expect(git(['worktree', 'list', '--porcelain'], fixture.caller)).toBe(registrations);
+  expect(git(['show-ref'], fixture.origin)).not.toContain('refs/heads/backup/');
+  expect(existsSync(join(fixture.artifacts, 'reclaimed-holder'))).toBe(false);
+  return result.stdout;
+}

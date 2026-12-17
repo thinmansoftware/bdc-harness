@@ -178,6 +178,7 @@ describe('cloneRepository', () => {
         args => args[0] === 'git' && args[1]?.[0] === 'clone'
       );
       expect(cloneCall).toBeDefined();
+      expect(cloneCall?.[1]?.slice(0, 2)).toEqual(['clone', '--']);
       expect(cloneCall?.[1]).toContain('https://github.com/owner/repo');
     });
 
@@ -192,7 +193,7 @@ describe('cloneRepository', () => {
         args => args[0] === 'git' && args[1]?.[0] === 'clone'
       );
       // URL passed to git clone must not have trailing slash
-      expect(cloneCall?.[1]?.[1]).toBe('https://github.com/owner/repo');
+      expect(cloneCall?.[1]?.[2]).toBe('https://github.com/owner/repo');
     });
 
     test('strips .git suffix when extracting owner/repo but keeps it in clone URL', async () => {
@@ -235,9 +236,9 @@ describe('cloneRepository', () => {
         args => args[0] === 'git' && args[1]?.[0] === 'clone'
       );
       // SSH converted to HTTPS
-      expect(cloneCall?.[1]?.[1]).toContain('https://github.com/owner/repo');
+      expect(cloneCall?.[1]?.[2]).toContain('https://github.com/owner/repo');
       // No SSH format in the clone URL
-      expect(cloneCall?.[1]?.[1]).not.toContain('git@');
+      expect(cloneCall?.[1]?.[2]).not.toContain('git@');
     });
 
     test('extracts correct owner/repo from SSH URL', async () => {
@@ -261,7 +262,7 @@ describe('cloneRepository', () => {
       delete process.env.GH_TOKEN;
     });
 
-    test('injects GH_TOKEN into HTTPS clone URL', async () => {
+    test('keeps the HTTPS clone URL token-free and authenticates through ephemeral environment', async () => {
       mockCreateCodebase.mockResolvedValueOnce(makeCodebase() as ReturnType<typeof makeCodebase>);
 
       await cloneRepository('https://github.com/owner/private-repo');
@@ -269,7 +270,23 @@ describe('cloneRepository', () => {
       const cloneCall = (spyExecFileAsync.mock.calls as string[][]).find(
         args => args[0] === 'git' && args[1]?.[0] === 'clone'
       );
-      expect(cloneCall?.[1]?.[1]).toContain('ghp_testtoken123@github.com');
+      expect(cloneCall?.[1]?.[2]).not.toContain('ghp_testtoken123');
+      expect(cloneCall?.[2]).toMatchObject({
+        env: {
+          GIT_CONFIG_COUNT: '3',
+          GIT_CONFIG_KEY_0: 'credential.helper',
+          GIT_CONFIG_VALUE_0: '',
+          GIT_CONFIG_KEY_1: 'http.https://github.com/.extraHeader',
+          GIT_CONFIG_VALUE_1: `Authorization: Basic ${Buffer.from('x-access-token:ghp_testtoken123').toString('base64')}`,
+        },
+      });
+    });
+
+    test('refuses supplied URL userinfo before cloning or logging it', async () => {
+      await expect(
+        cloneRepository('https://synthetic:password@github.com/owner/repo')
+      ).rejects.toThrow('clone_url_credentials_refused');
+      expect(spyExecFileAsync.mock.calls.some(args => args[1]?.[0] === 'clone')).toBe(false);
     });
 
     test('does NOT inject GH_TOKEN into non-github URLs', async () => {
@@ -286,10 +303,10 @@ describe('cloneRepository', () => {
       const cloneCall = (spyExecFileAsync.mock.calls as string[][]).find(
         args => args[0] === 'git' && args[1]?.[0] === 'clone'
       );
-      expect(cloneCall?.[1]?.[1]).not.toContain('ghp_testtoken123');
+      expect(cloneCall?.[1]?.[2]).not.toContain('ghp_testtoken123');
     });
 
-    test('converts SSH to HTTPS and injects GH_TOKEN', async () => {
+    test('converts SSH to token-free HTTPS and authenticates through ephemeral environment', async () => {
       mockCreateCodebase.mockResolvedValueOnce(makeCodebase() as ReturnType<typeof makeCodebase>);
 
       await cloneRepository('git@github.com:owner/repo.git');
@@ -297,7 +314,16 @@ describe('cloneRepository', () => {
       const cloneCall = (spyExecFileAsync.mock.calls as string[][]).find(
         args => args[0] === 'git' && args[1]?.[0] === 'clone'
       );
-      expect(cloneCall?.[1]?.[1]).toContain('ghp_testtoken123@github.com');
+      expect(cloneCall?.[1]?.[2]).not.toContain('ghp_testtoken123');
+      expect(cloneCall?.[2]).toMatchObject({
+        env: {
+          GIT_CONFIG_COUNT: '3',
+          GIT_CONFIG_KEY_0: 'credential.helper',
+          GIT_CONFIG_VALUE_0: '',
+          GIT_CONFIG_KEY_1: 'http.https://github.com/.extraHeader',
+          GIT_CONFIG_VALUE_1: `Authorization: Basic ${Buffer.from('x-access-token:ghp_testtoken123').toString('base64')}`,
+        },
+      });
     });
   });
 
@@ -751,7 +777,7 @@ describe('normalizeRepoUrl (via cloneRepository)', () => {
     const cloneCall = (spyExecFileAsync.mock.calls as string[][]).find(
       args => args[0] === 'git' && args[1]?.[0] === 'clone'
     );
-    return cloneCall?.[1]?.[2] ?? '';
+    return cloneCall?.[1]?.[3] ?? '';
   };
 
   test('HTTPS URL produces expected project source path', async () => {

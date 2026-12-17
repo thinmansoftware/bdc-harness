@@ -117,6 +117,17 @@ export type AgentProviderFactory = (provider: string) => IAgentProvider;
 // ---------------------------------------------------------------------------
 
 export interface WorkflowDeps {
+  /** Server-owned main-lane GitHub boundary; model/provider launchers never receive it. */
+  runCredentialFreeBashNode?: (input: {
+    nodeId: string;
+    workflowRun: import('./schemas').WorkflowRun;
+    cwd: string;
+    artifactsDir: string;
+    scriptFile: string;
+    env: NodeJS.ProcessEnv;
+    timeout: number;
+    checkoutOutput: string;
+  }) => Promise<{ stdout: string; stderr: string }>;
   store: IWorkflowStore;
   getAgentProvider: AgentProviderFactory;
   loadConfig: (cwd: string) => Promise<WorkflowConfig>;

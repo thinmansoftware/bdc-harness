@@ -72,7 +72,7 @@ import {
 } from './wo-lock.js';
 import { classifyError, type ErrorClass } from '@archon/overseer/classify';
 import { runAuthorizedEscalation } from '@archon/overseer/authorized-escalation';
-import { runEscalation } from '@archon/overseer';
+import { runEscalation, readRepairHolderRefusal, repairHolderDetail } from '@archon/overseer';
 import type { M31ActionPermit } from '@archon/overseer/m31-substrate';
 import type {
   CascadeRunRecord,
@@ -201,6 +201,22 @@ export function isCheckoutFailedNoClimb(poll: PollResult): boolean {
     error.includes('repair_gate_closed: checkout_failed') ||
     error.includes('repair_target_branch_held')
   );
+}
+
+/** Reads evidence only; the cascade permit stays in cascade memory. */
+export function checkoutRefusalEscalation(
+  poll: PollResult
+): { errorClass: 'worktree_collision'; reason: string; remediation: string[] } | null {
+  const refusal = readRepairHolderRefusal(poll.rawMetadata, poll.runId);
+  if (!refusal) {
+    const error = typeof poll.rawMetadata.error === 'string' ? poll.rawMetadata.error : '';
+    if (/prior_holder_backup_required|resumed_holder_multiple_terminal_runs/.test(error)) {
+      throw new Error('repair_holder_handoff_missing');
+    }
+    return null;
+  }
+  const detail = repairHolderDetail(refusal.handoff);
+  return { errorClass: 'worktree_collision', reason: detail, remediation: [detail] };
 }
 
 export type PriorTeardownVerdict = 'confirmed' | 'survivors' | 'timeout';
@@ -2057,6 +2073,7 @@ export async function runCascade(opts: RunCascadeOptions): Promise<CascadeRunRec
               'Fix owner: harness gate (sibling gate WOs, bdc-xo#3743, or bdc-xo#3737). Do not treat this as an implement failure.',
               'Re-fire the same tier after the harness fix lands; do not escalate',
             ],
+            ...(checkoutRefusalEscalation(pollResult) ?? {}),
             runId: fireResult.runId,
             overseerPermit: opts.overseerPermit,
           });
@@ -2129,6 +2146,7 @@ export async function runCascade(opts: RunCascadeOptions): Promise<CascadeRunRec
           reason:
             `checkout_failed_no_climb: repair checkout failed on tier ${tier.name}; ` +
             'not climbing (a held branch is not a model-quality failure)',
+          ...(checkoutRefusalEscalation(pollResult) ?? {}),
           runId: fireResult.runId,
           overseerPermit: opts.overseerPermit,
         });
@@ -2419,7 +2437,7 @@ function extractStatusCode(infraError: string): number | undefined {
 /**
  * Default escalation implementation using the shared persistent M-42 boundary.
  */
-async function defaultEscalate(ctx: EscalationCallContext): Promise<void> {
+export async function defaultEscalate(ctx: EscalationCallContext): Promise<void> {
   const runId = ctx.runId ?? `cascade-${ctx.sourceEventId}`;
   const authorization = await runAuthorizedEscalation(runId, {
     permit: ctx.overseerPermit ?? null,

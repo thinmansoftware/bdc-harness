@@ -32,6 +32,13 @@ export { parseM31ActionPermit, permitFromMetadata } from './permit';
 export { buildDispatchRunReportBody, runEscalation } from './escalate';
 export type { EscalationContext, EscalationSourceEvent } from './escalate';
 export {
+  readRepairHolderRefusal,
+  validateRepairHolderHandoff,
+  repairHolderDetail,
+  assertRepairHolderSource,
+} from './repair-holder-refusal';
+export type { RepairHolderRefusal, RepairHolderHandoff } from './repair-holder-refusal';
+export {
   buildOperatorCard,
   canonicalizeActionableEvent,
   deriveOperatorCardId,

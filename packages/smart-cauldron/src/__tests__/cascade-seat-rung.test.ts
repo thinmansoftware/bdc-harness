@@ -306,7 +306,7 @@ describe('conductor seat-cutoff rung skip', () => {
         judge: () => verdict(true),
       },
     });
-    expect(fired).toEqual(['bdc-feature-development-cursor']);
+    expect(fired).toEqual(['bdc-feature-development']);
   });
 
   test('run-start seat refusal climbs to the next rung without a quality context', async () => {

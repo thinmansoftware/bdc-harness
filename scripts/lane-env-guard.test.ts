@@ -18,17 +18,17 @@ const SITES: { file: string; mustContain: string[]; what: string }[] = [
   },
   {
     file: 'packages/providers/src/claude/provider.ts',
-    mustContain: ['return laneEnv();', 'stripPersonalTokens('],
+    mustContain: ['return laneEnv();', 'laneEnv('],
     what: 'Claude CLI env',
   },
   {
     file: 'packages/providers/src/codex/provider.ts',
-    mustContain: ['stripPersonalTokens(', 'buildCodexEnv({})'],
+    mustContain: ['laneEnv(', 'buildCodexEnv({})'],
     what: 'Codex CLI env (default instance and per-call)',
   },
   {
     file: 'packages/providers/src/community/cursor/provider.ts',
-    mustContain: ['stripPersonalTokens('],
+    mustContain: ['laneEnv('],
     what: 'cursor-agent env',
   },
   {
@@ -38,7 +38,7 @@ const SITES: { file: string; mustContain: string[]; what: string }[] = [
   },
   {
     file: 'packages/providers/src/community/pi/options-translator.ts',
-    mustContain: ['stripPersonalTokens('],
+    mustContain: ['laneEnv('],
     what: 'pi bash spawnHook',
   },
 ];

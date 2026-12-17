@@ -1,4 +1,5 @@
 // Types
+export { assertCheckoutGitHubBoundary, canonicalGitHubRemote } from './github-boundary';
 export type {
   RepoPath,
   BranchName,

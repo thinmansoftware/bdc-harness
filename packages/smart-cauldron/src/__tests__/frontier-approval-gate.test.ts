@@ -34,7 +34,7 @@ afterEach(() => {
   restoreClaudeTier = null;
 });
 
-const CURSOR_WORKFLOW = 'bdc-feature-development-cursor';
+const CURSOR_WORKFLOW = 'bdc-feature-development';
 const CODEX_WORKFLOW = 'bdc-feature-development-codex';
 const FABLE_WORKFLOW = 'bdc-feature-development-fable';
 

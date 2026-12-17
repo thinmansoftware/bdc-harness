@@ -47,7 +47,7 @@ import {
   isTerminalRefreshReason,
   refreshIfAuthFailed,
 } from '../auth-refresh/index.js';
-import { createLogger, laneEnv, stripPersonalTokens } from '@archon/paths';
+import { createLogger, laneEnv } from '@archon/paths';
 import { readFile } from 'fs/promises';
 import { resolve, isAbsolute } from 'path';
 
@@ -981,9 +981,7 @@ export class ClaudeProvider implements IAgentProvider {
 
     // Build subprocess env once (avoids re-logging auth mode per retry)
     const subprocessEnv = buildSubprocessEnv();
-    const env = requestOptions?.env
-      ? stripPersonalTokens({ ...subprocessEnv, ...requestOptions.env })
-      : subprocessEnv;
+    const env = requestOptions?.env ? laneEnv(subprocessEnv, requestOptions.env) : subprocessEnv;
 
     // Apply nodeConfig translation once (deterministic, not retry-dependent)
     // We need a throwaway Options to extract warnings from applyNodeConfig,

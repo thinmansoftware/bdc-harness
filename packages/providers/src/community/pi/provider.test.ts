@@ -983,9 +983,32 @@ describe('PiProvider', () => {
       const out = hook({
         command: 'true',
         cwd: '/tmp',
-        env: { PATH: '/usr/bin', GH_TOKEN: 'x', GITHUB_TOKEN: 'x', MERGE_MANAGER_GH_TOKEN: 'x' },
+        env: {
+          PATH: '/usr/bin',
+          GH_TOKEN: 'x',
+          GITHUB_TOKEN: 'x',
+          MERGE_MANAGER_GH_TOKEN: 'x',
+          GITHUB_APP_RUN_NODES_PRIVATE_KEY: 'fixture-key',
+          ARCHON_GITHUB_SERVICE: 'merge_manager',
+          SSH_AUTH_SOCK: '/fixture-agent.sock',
+        },
       });
-      expect(Object.keys(out.env).sort()).toEqual(['ARCHON_GITHUB_NO_PERMISSION_FALLBACK', 'PATH']);
+      expect(out.env).toMatchObject({
+        ARCHON_GITHUB_NO_PERMISSION_FALLBACK: '1',
+        PATH: '/usr/bin',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_TERMINAL_PROMPT: '0',
+      });
+      for (const name of [
+        'GH_TOKEN',
+        'GITHUB_TOKEN',
+        'MERGE_MANAGER_GH_TOKEN',
+        'GITHUB_APP_RUN_NODES_PRIVATE_KEY',
+        'ARCHON_GITHUB_SERVICE',
+        'SSH_AUTH_SOCK',
+      ])
+        expect(out.env[name]).toBeUndefined();
+      expect(typeof out.env.GH_CONFIG_DIR).toBe('string');
     }
   });
 

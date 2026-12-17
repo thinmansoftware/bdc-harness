@@ -1,0 +1,1 @@
+# none: source-only Phase 1 build; no rebuild, host, runtime, settings or credential mutation is authorized. Runtime purpose checks remain with the separately authorized operator.

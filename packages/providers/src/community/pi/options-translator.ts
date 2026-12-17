@@ -15,7 +15,7 @@ import {
   type BashSpawnHook,
 } from '@mariozechner/pi-coding-agent';
 import type { ThinkingLevel } from '@mariozechner/pi-ai';
-import { stripPersonalTokens } from '@archon/paths';
+import { laneEnv } from '@archon/paths';
 
 /**
  * Pi's exported `Tool` type is structurally `AgentTool<TSchema>` and isn't
@@ -128,7 +128,7 @@ function buildBashSpawnHook(env: Record<string, string> | undefined): BashSpawnH
   return (context: BashSpawnContext): BashSpawnContext => ({
     ...context,
     env: {
-      ...stripPersonalTokens({ ...context.env, ...(env ?? {}) }),
+      ...laneEnv(context.env, env),
       ARCHON_GITHUB_NO_PERMISSION_FALLBACK: '1',
     },
   });

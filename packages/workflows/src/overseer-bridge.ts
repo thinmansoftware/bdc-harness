@@ -1,3 +1,10 @@
+import { isDeepStrictEqual } from 'node:util';
+import {
+  validateRepairHolderHandoff,
+  readRepairHolderRefusal,
+  repairHolderDetail,
+  type RepairHolderRefusal,
+} from '@archon/overseer';
 /**
  * Overseer bridge for dag-executor node-failure handlers.
  *
@@ -112,25 +119,54 @@ export async function handleNodeFailure(
   const attempt = ctx.attempt ?? 1;
   const hasOutput = ctx.hasOutput ?? false;
 
-  const errorClass = classifyError({
-    message: ctx.errorMsg,
-    nodeId: node.id,
-    nodeType: ctx.nodeType,
-    exitCode: ctx.exitCode,
-    statusCode: ctx.statusCode,
-    validatorOutput: ctx.validatorOutput,
-    threadCommitsAhead: ctx.threadCommitsAhead,
-    hasOriginBranch: ctx.hasOriginBranch,
-  });
+  const rawHandoff = ctx.extraEventData?.phase1_repair_holder_handoff;
+  if (
+    rawHandoff === undefined &&
+    /prior_holder_backup_required|resumed_holder_multiple_terminal_runs/.test(ctx.errorMsg) &&
+    node.id === 'checkout-repair-target'
+  )
+    throw new Error('repair_holder_handoff_missing');
+  const handoff =
+    rawHandoff === undefined ? null : validateRepairHolderHandoff(rawHandoff, workflowRun.id);
+  if (
+    handoff &&
+    (workflowRun.workflow_name !== 'bdc-feature-development' ||
+      workflowRun.metadata.github_write_boundary_phase !== 1 ||
+      node.id !== 'checkout-repair-target')
+  ) {
+    throw new Error('repair_holder_checkout_binding_mismatch');
+  }
+  const errorClass = handoff
+    ? 'worktree_collision'
+    : classifyError({
+        message: ctx.errorMsg,
+        nodeId: node.id,
+        nodeType: ctx.nodeType,
+        exitCode: ctx.exitCode,
+        statusCode: ctx.statusCode,
+        validatorOutput: ctx.validatorOutput,
+        threadCommitsAhead: ctx.threadCommitsAhead,
+        hasOriginBranch: ctx.hasOriginBranch,
+      });
 
-  const result = decide({
-    errorClass,
-    attempt,
-    hasOutput,
-    nodeId: node.id,
-    validatorOutput: ctx.validatorOutput,
-    woId: ctx.woId,
-  });
+  const result = handoff
+    ? {
+        decision: 'escalate' as const,
+        reason: repairHolderDetail(handoff),
+        escalationContext: {
+          errorClass: 'worktree_collision' as const,
+          nodeId: node.id,
+          remediation: [repairHolderDetail(handoff)],
+        },
+      }
+    : decide({
+        errorClass,
+        attempt,
+        hasOutput,
+        nodeId: node.id,
+        validatorOutput: ctx.validatorOutput,
+        woId: ctx.woId,
+      });
 
   // Observability -- Mission Control "Workflow Decisions" tab will consume this when
   // persistence lands in v2. For v1 we only emit a structured log line.
@@ -172,7 +208,41 @@ export async function handleNodeFailure(
       if (!deps.store.createDurableWorkflowEvent) {
         throw new Error('durable_workflow_event_store_unavailable');
       }
-      persistedActionableEvent = await deps.store.createDurableWorkflowEvent(eventInput);
+      if (handoff) {
+        const existing = readRepairHolderRefusal(workflowRun.metadata, workflowRun.id);
+        const events = await deps.store.listWorkflowEvents(workflowRun.id);
+        const matches = events.filter(
+          event =>
+            event.event_type === 'node_failed' &&
+            event.step_name === node.id &&
+            event.data.phase1_repair_holder_handoff !== undefined
+        );
+        if (matches.length > 1) throw new Error('repair_holder_checkout_event_conflict');
+        const previous = matches[0];
+        if (
+          previous &&
+          (!isDeepStrictEqual(previous.data.phase1_repair_holder_handoff, handoff) ||
+            (existing && existing.source_event_id !== previous.id))
+        ) {
+          throw new Error('repair_holder_checkout_event_conflict');
+        }
+        if (existing && !previous) throw new Error('repair_holder_checkout_event_missing');
+        persistedActionableEvent =
+          previous ?? (await deps.store.createDurableWorkflowEvent(eventInput));
+        const record: RepairHolderRefusal = {
+          lane: 'bdc-feature-development',
+          node: 'checkout-repair-target',
+          source_event_id: persistedActionableEvent.id,
+          source_event_time: persistedActionableEvent.created_at,
+          handoff,
+        };
+        await deps.store.updateWorkflowRun(workflowRun.id, {
+          metadata: { phase1_repair_holder_refusal: record },
+        });
+        workflowRun.metadata.phase1_repair_holder_refusal = record;
+      } else {
+        persistedActionableEvent = await deps.store.createDurableWorkflowEvent(eventInput);
+      }
     } catch (err) {
       deps.log.error(
         { err, workflowRunId: workflowRun.id, eventType: 'node_failed' },

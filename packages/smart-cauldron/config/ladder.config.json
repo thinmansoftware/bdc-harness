@@ -18,7 +18,7 @@
     },
     {
       "name": "cursor",
-      "workflowName": "bdc-feature-development-cursor",
+      "workflowName": "bdc-feature-development",
       "isFrontier": false,
       "costPerRunUsdEstimate": null
     },

@@ -25,6 +25,19 @@ export interface RunBranchIdentity {
   readonly head_branch?: string;
 }
 
+/** The same declared target forms consumed by the main lane's frozen-spec reader. */
+export function parseDeclaredTargetRepo(spec: string | Uint8Array): string | undefined {
+  const values = new Set<string>();
+  for (const line of specText(spec).split(/\r?\n/)) {
+    const match =
+      /^[ \t]*(?:target_repo:|\*\*Target [Rr]epo:\*\*|Target repo:)[ \t]*`?([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)`?[ \t]*$/.exec(
+        line
+      );
+    if (match?.[1]) values.add(match[1]);
+  }
+  return values.size === 1 ? [...values][0] : undefined;
+}
+
 export const PROJECT_MAP_API_PATH =
   'repos/thinmansoftware/bdc-xo/contents/scripts/cauldron/cauldron-projects.json?ref=main';
 

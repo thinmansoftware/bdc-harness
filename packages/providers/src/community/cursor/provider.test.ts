@@ -101,6 +101,10 @@ describe('CursorAgentProvider', () => {
       'MERGE_MANAGER_GH_TOKEN',
       'GH_AUTH_TOKEN_INTERNAL',
       'ARCHON_GITHUB_PERMISSION_FALLBACK_TOKEN',
+      'GITHUB_APP_RUN_NODES_ID',
+      'GITHUB_APP_RUN_NODES_PRIVATE_KEY',
+      'ARCHON_GITHUB_SERVICE',
+      'SSH_AUTH_SOCK',
     ];
     const saved = Object.fromEntries(names.map(n => [n, process.env[n]]));
     for (const n of names) process.env[n] = 'ghp_synthetic';

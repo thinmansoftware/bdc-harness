@@ -253,7 +253,8 @@ const defaultStore: DeliveryStore = {
   completeDeliveryJob,
 };
 
-const DEFAULT_BUILDER_MONITOR_URL = 'https://n8n.bluedevilcollectibles.com/webhook/builder-status';
+export const DEFAULT_BUILDER_MONITOR_URL =
+  'https://n8n.bluedevilcollectibles.com/webhook/builder-status';
 const ACTIVE_OPERATOR_CARD_CHANNEL_SET = new Set<string>(ACTIVE_OPERATOR_CARD_CHANNELS);
 
 function classifyHttpFailure(status: number, channel: string): ChannelDeliveryResult {

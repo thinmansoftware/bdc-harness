@@ -108,7 +108,7 @@ describe('repair-target lane wiring', () => {
     }
   });
 
-  it('Test 10: rtw and rta cores are byte-identical to the codex lane', () => {
+  it('Test 10: Phase 1 main refuses backup; retired rtw and all rta cores retain parity', () => {
     const codex = readLane('bdc-feature-development-codex.yaml');
     const rtwRef = rawCore(codex, 'rtw');
     const rtaRef = rawCore(codex, 'rta');
@@ -119,26 +119,20 @@ describe('repair-target lane wiring', () => {
       const yaml = readLane(file);
       expect(yaml.split('# ---- BEGIN rtw core').length - 1, file).toBe(1);
       expect(yaml.split('# ---- BEGIN rta core').length - 1, file).toBe(1);
-      // WO-HARNESS-JUNE-SHAPE-LANE-REBUILD-01: bdc-feature-development.yaml routes both rtw
-      // backup pushes through pubg_push; for the rtw core only, it differs from the other 12 in
-      // exactly those two push lines.
       if (file === 'bdc-feature-development.yaml') {
         const own = rawCore(yaml, 'rtw');
-        expect(own, file).not.toContain('git push');
-        expect(
-          own
-            .replace(
-              'pubg_push "$commit" "${ref#refs/heads/}"',
-              'git push origin "${commit}:${ref}"'
-            )
-            .replace(
-              'pubg_push "$holder_sha" "${backup_ref#refs/heads/}"',
-              'git push origin "${holder_sha}:${backup_ref}"'
-            ),
-          file
-        ).toBe(rtwRef);
+        for (const writer of ['git push', 'pubg_push', 'commit-tree', 'read-tree'])
+          expect(own, file).not.toContain(writer);
+        expect(own, file).toContain('prior_holder_backup_required');
+        expect(own, file).toContain('resumed_holder_multiple_terminal_runs');
+        expect(own, file).toContain('rtw_wait_for_holder_exit');
+        expect(own, file).toContain('RTW_MIN_AGE_SECONDS');
       } else {
         expect(rawCore(yaml, 'rtw'), file).toBe(rtwRef);
+        const preflight = nodeOf(nodesOf(file), 'preflight-github-auth', file).bash ?? '';
+        expect(preflight.trimStart(), file).toStartWith(
+          'echo "lane_unbound_phase1: retired until bound by a later WO" >&2\nexit 1'
+        );
       }
       expect(rawCore(yaml, 'rta'), file).toBe(rtaRef);
       const commit = nodeOf(nodesOf(file), 'commit-and-push', file);
