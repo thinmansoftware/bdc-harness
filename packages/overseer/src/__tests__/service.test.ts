@@ -407,6 +407,49 @@ describe('service', () => {
     ]);
   });
 
+  test('automatic merge pause stops the legacy run-linked coordinator', async () => {
+    setTestEnv('OVERSEER_JUDGE_FIRST', '0');
+    setTestEnv('OVERSEER_EMERGENCY_STOP', 'false');
+    const mergeCoordinator = mock(async () => undefined);
+    const mergePullRequest = mock(async () => ({ merged: true }));
+    const findPullRequest = mock(async () => ({
+      exists: true as const,
+      state: 'open' as const,
+      checks: { total: 1, passed: 1, failed: 0, pending: 0 },
+      mergeable: true,
+      pr: { owner: 'thinmansoftware', repo: 'bdc-harness', number: 42 },
+    }));
+
+    await runOverseerService({
+      once: true,
+      enabled: true,
+      dryRun: false,
+      adapterKind: 'fake',
+      automaticMergePaused: true,
+      mergeCoordinator,
+      deps: {
+        listRunsForWatch: async () => [
+          {
+            id: 'run-paused-legacy-merge',
+            woId: 'WO-PAUSED-LEGACY-01',
+            owner: 'thinmansoftware',
+            repo: 'bdc-harness',
+            status: 'failed',
+            metadata: {},
+          },
+        ],
+        listRunEvents: async () => [],
+        findPullRequest,
+        mergePullRequest,
+        insertOverseerAction: mock(async () => undefined),
+      },
+    });
+
+    expect(findPullRequest).toHaveBeenCalled();
+    expect(mergeCoordinator).not.toHaveBeenCalled();
+    expect(mergePullRequest).not.toHaveBeenCalled();
+  });
+
   test('default live escalation path records one inert attempt and one durable card', async () => {
     await withTempDatabase(async () => {
       enableFakeCapability('escalation');
@@ -1188,67 +1231,76 @@ describe('service', () => {
     }
   });
 
-  test('judge-first replay default binding calls the merge bridge seam, not the coordinator', async () => {
-    const judgeSpy = spyOn(judgeFirst, 'judgeTerminalRun').mockImplementation(async () => {
-      throw new Error('judge must not run');
-    });
-    const spawnSpy = spyOn(judgeFirst, 'spawnJudgeBinary').mockImplementation(async () => {
-      throw new Error('provider must not run');
-    });
-    try {
-      await withTempDatabase(async () => {
-        const runId = 'run-service-bridge-seam';
-        const verdictId = await seedReplayRun({
-          runId,
-          verdict: 'observe',
-          proposedAction: 'comment_findings',
-          comment: true,
-        });
-        expect((await listRunsForOverseerWatch()).map(run => run.id)).toContain(runId);
-        setTestEnv('OVERSEER_JUDGE_FIRST', '1');
-        const mergeCoordinator = mock(async () => undefined);
-        const bridgeRun = mock(async () => undefined);
-        const reconcilePromotionComments = mock(async () => {});
-        await runOverseerService({
-          once: true,
-          enabled: true,
-          dryRun: false,
-          adapterKind: 'fake',
-          mergeCoordinator,
-          mergeBridgeEnabled: true,
-          mergeBridgeRun: bridgeRun,
-          reconcilePromotionComments,
-          deps: {
-            listRunsForWatch: listRunsForOverseerWatch,
-            listRunEvents: async () => [],
-            findPullRequest: async () => replayEvidence(0),
-            mergePullRequest: async () => {
-              throw new Error('direct merge must not run');
-            },
-            insertOverseerAction: async record => {
-              await insertOverseerActionRow(record);
-            },
-          },
-        });
-        expect(bridgeRun).toHaveBeenCalledTimes(2);
-        expect(reconcilePromotionComments).toHaveBeenCalledTimes(1);
-        expect(mergeCoordinator).not.toHaveBeenCalled();
-        expect(judgeSpy).not.toHaveBeenCalled();
-        expect(spawnSpy).not.toHaveBeenCalled();
-        expect((await getVerdictByRunHead({ runId, headSha: 'H' }))?.proposedAction).toBe(
-          'flag_merge_ready'
-        );
-        const readyActions = (await getOverseerActionsForRun(runId)).filter(
-          action => action.action === 'flag_merge_ready'
-        );
-        expect(readyActions).toHaveLength(1);
-        expect(readyActions[0]?.result).toBe(`steward_handoff:replay_green:verdict:${verdictId}`);
+  test.each([false, true])(
+    'replay records merge-ready evidence with automaticMergePaused=%s',
+    async automaticMergePaused => {
+      const judgeSpy = spyOn(judgeFirst, 'judgeTerminalRun').mockImplementation(async () => {
+        throw new Error('judge must not run');
       });
-    } finally {
-      judgeSpy.mockRestore();
-      spawnSpy.mockRestore();
+      const spawnSpy = spyOn(judgeFirst, 'spawnJudgeBinary').mockImplementation(async () => {
+        throw new Error('provider must not run');
+      });
+      try {
+        await withTempDatabase(async () => {
+          const runId = 'run-service-bridge-seam';
+          const verdictId = await seedReplayRun({
+            runId,
+            verdict: 'observe',
+            proposedAction: 'comment_findings',
+            comment: true,
+          });
+          expect((await listRunsForOverseerWatch()).map(run => run.id)).toContain(runId);
+          setTestEnv('OVERSEER_JUDGE_FIRST', '1');
+          const mergeCoordinator = mock(async () => undefined);
+          const bridgeRun = mock(async () => undefined);
+          const reconcilePromotionComments = mock(async () => {});
+          await runOverseerService({
+            once: true,
+            enabled: true,
+            dryRun: false,
+            adapterKind: 'fake',
+            mergeCoordinator,
+            mergeBridgeEnabled: true,
+            automaticMergePaused,
+            mergeBridgeRun: bridgeRun,
+            reconcilePromotionComments,
+            deps: {
+              listRunsForWatch: listRunsForOverseerWatch,
+              listRunEvents: async () => [],
+              findPullRequest: async () => replayEvidence(0),
+              mergePullRequest: async () => {
+                throw new Error('direct merge must not run');
+              },
+              insertOverseerAction: async record => {
+                await insertOverseerActionRow(record);
+              },
+            },
+          });
+          expect(bridgeRun).toHaveBeenCalledTimes(automaticMergePaused ? 0 : 2);
+          expect(reconcilePromotionComments).toHaveBeenCalledTimes(1);
+          expect(mergeCoordinator).not.toHaveBeenCalled();
+          expect(judgeSpy).not.toHaveBeenCalled();
+          expect(spawnSpy).not.toHaveBeenCalled();
+          expect((await getVerdictByRunHead({ runId, headSha: 'H' }))?.proposedAction).toBe(
+            'flag_merge_ready'
+          );
+          const readyActions = (await getOverseerActionsForRun(runId)).filter(
+            action => action.action === 'flag_merge_ready'
+          );
+          expect(readyActions).toHaveLength(1);
+          expect(readyActions[0]?.result).toBe(`steward_handoff:replay_green:verdict:${verdictId}`);
+          if (automaticMergePaused) {
+            expect((await listUnactionedFlagMergeReadyVerdicts()).map(row => row.id)).toContain(
+              verdictId
+            );
+          }
+        });
+      } finally {
+        judgeSpy.mockRestore();
+        spawnSpy.mockRestore();
+      }
     }
-  });
+  );
 
   async function runFlagGatedReplay(input: {
     mergeBridgeRun: () => Promise<unknown>;
