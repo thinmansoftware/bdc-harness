@@ -384,8 +384,15 @@ describe('#6357 producer and exhaustive proof guards', () => {
           total_count: 0,
           workflow_runs: [],
         };
-      if (guard === 'failed')
+      if (guard === 'failed') {
+        // The run conclusion alone no longer gates (#1674); the Ubuntu proof job failing does.
         f.responses['GET /repos/{owner}/{repo}/actions/runs/{run_id}'].conclusion = 'failure';
+        (
+          f.responses[
+            'GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs'
+          ].jobs as Record<string, unknown>[]
+        )[0].conclusion = 'failure';
+      }
       if (guard === 'old') f.t.set(workflow, f.anchor.get(workflow)!);
       if (guard === 'unreadable')
         read = async (r, a) => {
@@ -531,6 +538,51 @@ describe('#6357 producer and exhaustive proof guards', () => {
     expect(await collectBundleCoverage(none.read, input, producer)).toEqual({
       diff: none.diff,
       bundleProofUnavailable: true,
+    });
+  });
+
+  describe('BRP-8 the run conclusion does not gate the proof; the Ubuntu proof job does', () => {
+    const RUN = 'GET /repos/{owner}/{repo}/actions/runs/{run_id}';
+    const JOBS = 'GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs';
+    function withWindows(runConclusion: string, windowsConclusion: string) {
+      const f = fixture();
+      Object.assign(f.responses[RUN], { status: 'completed', conclusion: runConclusion });
+      const jobs = f.responses[JOBS].jobs as Record<string, unknown>[];
+      const ubuntu = jobs[0];
+      jobs.push({
+        id: 40,
+        name: 'test (windows-latest)',
+        run_id: 10,
+        run_attempt: 1,
+        status: 'completed',
+        conclusion: windowsConclusion,
+        steps: [],
+      });
+      f.responses[JOBS].total_count = jobs.length;
+      return { f, ubuntu };
+    }
+    for (const other of ['cancelled', 'failure']) {
+      test(`a completed run whose only non-success job is an unrelated ${other} job still yields the proof`, async () => {
+        const { f } = withWindows(other, other);
+        const result = await collectBundleCoverage(f.read, input, producer);
+        expect(result.coverage?.notice).toContain('check/job 30');
+        expect('bundleProofUnavailable' in result).toBe(false);
+      });
+    }
+    for (const failed of ['cancelled', 'failure']) {
+      test(`a run whose Ubuntu proof job is ${failed} yields no proof`, async () => {
+        const { f, ubuntu } = withWindows(failed, 'success');
+        ubuntu.conclusion = failed;
+        const result = await collectBundleCoverage(f.read, input, producer);
+        expect(result).toEqual({ diff: f.diff, bundleProofUnavailable: true });
+      });
+    }
+    test('a run that is not completed is still deferred as bundleRunPending', async () => {
+      const { f } = withWindows('cancelled', 'cancelled');
+      Object.assign(f.responses[RUN], { status: 'in_progress', conclusion: null });
+      expect(await collectBundleCoverage(f.read, input, producer)).toEqual({
+        bundleRunPending: true,
+      });
     });
   });
 
