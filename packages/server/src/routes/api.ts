@@ -236,6 +236,22 @@ import * as knownBadBindingsDb from '@archon/core/db/known-bad-bindings';
 import * as boardAuthorityDb from '@archon/core/db/board-authority';
 import * as boardScopeApprovalDb from '@archon/core/db/board-scope-approvals';
 import { createRealOctokitClient } from '@archon/overseer/adapters/github-real-deps';
+import {
+  appendOperatorMergeEvent,
+  OPERATOR_MERGE_POLICIES,
+  readOperatorMergeAuthorization,
+} from '../operator-merge-manager';
+import {
+  captureOperatorMergeEvidence,
+  readOperatorMergeEvidence,
+  writeOperatorMerge,
+} from '../operator-merge-github';
+import {
+  createOperatorMergeAuthorityHandler,
+  createOperatorMergeHandler,
+  OPERATOR_MERGE_AUTHORITY_PATH,
+  OPERATOR_MERGE_PATH,
+} from './operator-merge.routes';
 import * as executionClaimsDb from '@archon/core/db/execution-claims';
 import * as mergeStewardDb from '@archon/core/db/merge-steward';
 import * as overseerBriefingDb from '@archon/core/db/overseer-briefing';
@@ -6264,6 +6280,31 @@ export function registerApiRoutes(
   });
 
   // =========================================================================
+  // This route alone supplies the authenticated operator path. Automatic merge consumers
+  // remain paused and cannot mint or spend an authorization.
+  app.post(
+    OPERATOR_MERGE_PATH,
+    createOperatorMergeHandler(
+      c => boardAuthorityDb.authenticateBoardPrincipal(boardPrincipalProofFromHeaders(c)),
+      {
+        policies: () => OPERATOR_MERGE_POLICIES,
+        authorize: readOperatorMergeAuthorization,
+        read: readOperatorMergeEvidence,
+        reserve: appendOperatorMergeEvent,
+        record: appendOperatorMergeEvent,
+        write: writeOperatorMerge,
+      }
+    )
+  );
+  app.post(
+    OPERATOR_MERGE_AUTHORITY_PATH,
+    createOperatorMergeAuthorityHandler(
+      c => boardAuthorityDb.authenticateBoardPrincipal(boardPrincipalProofFromHeaders(c)),
+      () => OPERATOR_MERGE_POLICIES,
+      captureOperatorMergeEvidence
+    )
+  );
+
   // M-31 Overseer merge-steward substrate handlers (M-42 Slice 2).
   // All typed failures fail closed with HTTP 409; the capability gate denies
   // with 403. No provider mutation is reachable from any handler below.

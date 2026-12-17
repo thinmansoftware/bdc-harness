@@ -181,6 +181,7 @@ export type {
   MergeOperatorIdentity,
   GitHubClientDeps,
   OverseerActionsDeps,
+  OperatorMergeGateDecision,
   OverseerRunRecord,
   OverseerRunStoreDeps,
   OverseerWorkflowEvent,
