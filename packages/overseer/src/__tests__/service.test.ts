@@ -1232,7 +1232,7 @@ describe('service', () => {
   });
 
   test.each([false, true])(
-    'replay records merge-ready evidence with automaticMergePaused=%s',
+    'replay promotes merge-ready evidence only when automaticMergePaused is false (%s)',
     async automaticMergePaused => {
       const judgeSpy = spyOn(judgeFirst, 'judgeTerminalRun').mockImplementation(async () => {
         throw new Error('judge must not run');
@@ -1249,6 +1249,9 @@ describe('service', () => {
             proposedAction: 'comment_findings',
             comment: true,
           });
+          const identity = { runId, headSha: 'H' };
+          const originalVerdict = await getVerdictByRunHead(identity);
+          const originalActions = await getOverseerActionsForRun(runId);
           expect((await listRunsForOverseerWatch()).map(run => run.id)).toContain(runId);
           setTestEnv('OVERSEER_JUDGE_FIRST', '1');
           const mergeCoordinator = mock(async () => undefined);
@@ -1281,19 +1284,22 @@ describe('service', () => {
           expect(mergeCoordinator).not.toHaveBeenCalled();
           expect(judgeSpy).not.toHaveBeenCalled();
           expect(spawnSpy).not.toHaveBeenCalled();
-          expect((await getVerdictByRunHead({ runId, headSha: 'H' }))?.proposedAction).toBe(
-            'flag_merge_ready'
-          );
+          const verdict = await getVerdictByRunHead(identity);
+          if (automaticMergePaused) {
+            expect(verdict?.verdict).toBe('observe');
+            expect(verdict).toEqual(originalVerdict);
+            expect(await getOverseerActionsForRun(runId)).toEqual(originalActions);
+            expect((await listUnactionedFlagMergeReadyVerdicts()).map(row => row.id)).not.toContain(
+              verdictId
+            );
+            return;
+          }
+          expect(verdict?.proposedAction).toBe('flag_merge_ready');
           const readyActions = (await getOverseerActionsForRun(runId)).filter(
             action => action.action === 'flag_merge_ready'
           );
           expect(readyActions).toHaveLength(1);
           expect(readyActions[0]?.result).toBe(`steward_handoff:replay_green:verdict:${verdictId}`);
-          if (automaticMergePaused) {
-            expect((await listUnactionedFlagMergeReadyVerdicts()).map(row => row.id)).toContain(
-              verdictId
-            );
-          }
         });
       } finally {
         judgeSpy.mockRestore();

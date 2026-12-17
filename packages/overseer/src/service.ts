@@ -641,7 +641,10 @@ export async function runOverseerService(options: OverseerServiceOptions = {}): 
       }
     : baseDeps;
   const automaticMergePaused = options.automaticMergePaused === true;
-  const retainMergeCandidate = async (): Promise<void> => {};
+  const retainMergeCandidate = async (): Promise<void> => {
+    // Keep the candidate available without claiming or consuming queued merge work.
+    return undefined;
+  };
   const defaultMergeBridgeRun =
     !automaticMergePaused && githubCanDriveMergeBridge(deps)
       ? createMergeExecutionBridgeRun(deps)
@@ -649,9 +652,10 @@ export async function runOverseerService(options: OverseerServiceOptions = {}): 
   const mergeBridgeRun = automaticMergePaused
     ? retainMergeCandidate
     : (options.mergeBridgeRun ?? defaultMergeBridgeRun);
-  // Replay may still record merge-ready evidence, but must not drain the merge queue.
+  // Replay requires a handoff before it promotes a verdict. A no-op handoff would
+  // still change the queued evidence while merge execution is paused.
   const deterministicMergeHandoff = automaticMergePaused
-    ? { handoff: retainMergeCandidate }
+    ? undefined
     : resolveDeterministicMergeHandoff(options, mergeBridgeRun);
   const mergeCoordinator = automaticMergePaused ? retainMergeCandidate : options.mergeCoordinator;
   const coupledAbort = new AbortController();

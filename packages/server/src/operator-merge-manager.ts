@@ -4,6 +4,7 @@ import { canonicalJsonV2 } from '@archon/core/db/m31-target-v2';
 import type { BoardPrincipal } from '@archon/core/db/board-authority';
 import { authorizeCurrentXoLease, type LeaseProof } from '@archon/core/db/board-scope-approvals';
 import { mergeHoldReason } from '@archon/overseer/merge-holds';
+import type { OperatorMergeGateDecision } from '@archon/overseer';
 import { verifyOperatorMergeChecks } from '@archon/overseer/operator-merge-checks';
 import { z } from '@hono/zod-openapi';
 
@@ -104,7 +105,8 @@ export interface OperatorMergeDependencies {
   readonly record: (key: string, actor: BoardPrincipal, details: AuditDetails) => Promise<boolean>;
   readonly write: (
     grant: OperatorMergeGrant,
-    stillAuthorized: () => Promise<boolean>
+    stillAuthorized: () => Promise<boolean>,
+    verifyAtWrite: () => Promise<OperatorMergeGateDecision>
   ) => Promise<MergeOutcome>;
   readonly now?: () => number;
 }
@@ -341,7 +343,20 @@ export async function executeOperatorMerge(
       outcome = { status: 'refused', reason: 'designation_changed' };
     } else {
       writeStarted = true;
-      outcome = await deps.write(grant, stillAuthorized);
+      outcome = await deps.write(grant, stillAuthorized, async () => {
+        try {
+          const latest = checkEvidence(grant, await deps.read(grant));
+          if (!latest.ok) return latest;
+          if (canonicalJsonV2(latest) !== canonicalJsonV2(final)) {
+            return { ok: false, reason: 'review_or_check_evidence_changed' };
+          }
+          return (await stillAuthorized())
+            ? { ok: true }
+            : { ok: false, reason: 'designation_changed' };
+        } catch {
+          return { ok: false, reason: 'required_evidence_unavailable' };
+        }
+      });
     }
   } catch {
     outcome = writeStarted

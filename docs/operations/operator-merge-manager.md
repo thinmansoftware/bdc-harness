@@ -2,7 +2,8 @@
 
 The server keeps automatic execution paused. Run-linked candidates, scheduled
 bridge ticks, timed retries, replay, and hold-release deliveries do not claim
-merge work. Reviews and merge-ready evidence can still be recorded.
+merge work. Ordinary review evidence can still be recorded. A paused replay
+does not promote an existing verdict or change its queue status.
 
 The operator endpoint is `POST /api/overseer/merge-manager/execute`. It requires
 the existing private API access and authenticates the existing board principal
@@ -43,9 +44,10 @@ The route checks the current branch ref separately from the PR's embedded
 base SHA. It uses the union of complete classic rules, active rulesets and
 accountable policy and verifies each required producer and head. The exact
 review ID must qualify in the existing review store and be an unchanged
-approval by the pinned Bot user. The shared merge adapter rechecks the
-approval, ref/base, governing main, holds and expiry before submitting the
-GitHub merge with an expected head SHA.
+approval by the pinned Bot user. The shared merge adapter rechecks approval,
+the ref/base and governing main, then requires a fresh read of the full CI
+and producer union, run and specification holds, and operator authority.
+Failure or changed evidence stops before the expected-head GitHub write.
 
 Use the board audit subject namespace `operator-merge:` to reconcile the
 reservation, final verification fingerprint and outcome. A durable

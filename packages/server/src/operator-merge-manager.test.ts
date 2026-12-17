@@ -18,7 +18,11 @@ import {
   OPERATOR_MERGE_AUTHORITY_PATH,
   OPERATOR_MERGE_PATH,
 } from './routes/operator-merge.routes';
-import { readOperatorMergeGitHubEvidence } from './operator-merge-github';
+import {
+  createOperatorMergeWriter,
+  readOperatorMergeGitHubEvidence,
+} from './operator-merge-github';
+import type { RealGitHubOctokitLike } from '@archon/overseer/adapters/github-real-deps';
 
 const target = {
   repository: 'thinmansoftware/bdc-xo',
@@ -101,10 +105,14 @@ const evidence: OperatorMergeEvidence = {
 };
 
 function fixture(overrides: Partial<OperatorMergeDependencies> = {}) {
-  const write = mock<OperatorMergeDependencies['write']>(async (_grant, stillAuthorized) => {
-    if (!(await stillAuthorized())) return { status: 'refused', reason: 'designation_changed' };
-    return { status: 'merged', mergeSha: 'e'.repeat(40) };
-  });
+  const write = mock<OperatorMergeDependencies['write']>(
+    async (_grant, stillAuthorized, verifyAtWrite) => {
+      if (!(await stillAuthorized())) return { status: 'refused', reason: 'designation_changed' };
+      const gate = await verifyAtWrite();
+      if (!gate.ok) return { status: 'refused', reason: gate.reason };
+      return { status: 'merged', mergeSha: 'e'.repeat(40) };
+    }
+  );
   const deps: OperatorMergeDependencies = {
     policies: () => [policy],
     authorize: readOperatorMergeAuthorization,
@@ -265,6 +273,93 @@ test('a lost provider response is audited and never retried', async () => {
     expect(lost).toHaveBeenCalledTimes(1);
   });
 });
+
+test.each(['unchanged', 'red CI', 'non-label hold'] as const)(
+  'adapter rechecks the full gate after reading final refs and Bot approval: %s',
+  async change => {
+    await withIsolatedDatabase(async () => {
+      const sequencedReads: string[] = [];
+      const merge = mock(async () => ({ data: { merged: true, sha: 'e'.repeat(40) } }));
+      const octokit = {
+        request: async () => {
+          sequencedReads.push('adapter ref');
+          return { data: { name: target.base, commit: { sha: baseSha } } };
+        },
+        pulls: {
+          get: async () => ({
+            data: {
+              number: target.pr,
+              title: evidence.title,
+              state: 'open',
+              draft: false,
+              labels: [],
+              auto_merge: null,
+              mergeable_state: 'clean',
+              head: { sha: target.head },
+              base: { ref: target.base, repo: { full_name: target.repository } },
+            },
+          }),
+          listReviews: async () => {
+            sequencedReads.push('adapter Bot review');
+            return {
+              data: [
+                {
+                  id: auth.appReviewId,
+                  state: 'APPROVED',
+                  commit_id: target.head,
+                  submitted_at: '2026-12-16T00:00:00Z',
+                  user: {
+                    id: policy.reviewerBot.userId,
+                    login: policy.reviewerBot.login,
+                    type: 'Bot',
+                  },
+                },
+              ],
+            };
+          },
+          merge,
+        },
+        issues: { listEventsForTimeline: async () => ({ data: [] }) },
+      } as unknown as RealGitHubOctokitLike;
+      let reads = 0;
+      const operator = fixture({
+        write: createOperatorMergeWriter(
+          () => octokit,
+          () => undefined
+        ),
+        read: async () => {
+          reads++;
+          if (reads < 3) return evidence;
+          sequencedReads.push('boundary evidence');
+          if (change === 'red CI') {
+            return {
+              ...evidence,
+              ci: {
+                ...evidence.ci,
+                runs:
+                  evidence.ci.runs?.map(run =>
+                    run.name === 'source-size-cap' ? { ...run, id: 90, conclusion: 'failure' } : run
+                  ) ?? [],
+              },
+            };
+          }
+          if (change === 'non-label hold') return { ...evidence, additionalHold: true };
+          return evidence;
+        },
+      });
+      await recordAuthority(operator);
+      expect((await operator.request()).status).toBe(change === 'unchanged' ? 200 : 409);
+      expect(reads).toBe(3);
+      expect(sequencedReads).toEqual([
+        'adapter Bot review',
+        'adapter ref',
+        'adapter ref',
+        'boundary evidence',
+      ]);
+      expect(merge).toHaveBeenCalledTimes(change === 'unchanged' ? 1 : 0);
+    });
+  }
+);
 
 test('revocation after final evidence persists denies the write', async () => {
   await withIsolatedDatabase(async () => {

@@ -294,37 +294,49 @@ export async function readOperatorMergeGitHubEvidence(
   };
 }
 
-export const writeOperatorMerge: OperatorMergeDependencies['write'] = async (
-  grant,
-  stillAuthorized
-) => {
-  enforceRuntimeStop();
-  const auth = grant.authorization;
-  const [owner, repo] = auth.target.repository.split('/');
-  const merge = createRealMergePullRequest(createRealMergeOctokitClient());
-  const result = await merge({
-    owner,
-    repo,
-    number: auth.target.pr,
-    expectedHeadSha: auth.target.head,
-    expectedBase: { ref: auth.target.base, sha: auth.baseSha },
-    operatorReviewGate: { ...grant.reviewerBot, id: auth.appReviewId },
-    operatorGovernanceRevision: auth.governanceRevision,
-    operatorAuthorizationExpiresAt: Math.min(
-      Date.parse(grant.expiresAt),
-      Date.parse(auth.expiresAt)
-    ),
-    operatorStillAuthorized: async () => {
-      enforceRuntimeStop();
-      return stillAuthorized();
-    },
-  });
-  const mergeSha = oid.safeParse(result.sha);
-  if (result.merged && mergeSha.success) {
-    return { status: 'merged', mergeSha: mergeSha.data };
-  }
-  if (result.merged || result.message === 'github_merge_transport_ambiguous') {
-    return { status: 'indeterminate', reason: 'write_outcome_unknown' };
-  }
-  return { status: 'refused', reason: 'final_merge_adapter_refused' };
-};
+export function createOperatorMergeWriter(
+  getClient: () => RealGitHubOctokitLike,
+  assertRuntime: () => void
+): OperatorMergeDependencies['write'] {
+  return async (grant, stillAuthorized, verifyAtWrite) => {
+    assertRuntime();
+    const auth = grant.authorization;
+    const [owner, repo] = auth.target.repository.split('/');
+    const merge = createRealMergePullRequest(getClient());
+    const result = await merge({
+      owner,
+      repo,
+      number: auth.target.pr,
+      expectedHeadSha: auth.target.head,
+      expectedBase: { ref: auth.target.base, sha: auth.baseSha },
+      operatorReviewGate: { ...grant.reviewerBot, id: auth.appReviewId },
+      operatorGovernanceRevision: auth.governanceRevision,
+      operatorAuthorizationExpiresAt: Math.min(
+        Date.parse(grant.expiresAt),
+        Date.parse(auth.expiresAt)
+      ),
+      operatorStillAuthorized: async () => {
+        assertRuntime();
+        return stillAuthorized();
+      },
+      operatorVerifyFinalGate: async () => {
+        const decision = await verifyAtWrite();
+        assertRuntime();
+        return decision;
+      },
+    });
+    const mergeSha = oid.safeParse(result.sha);
+    if (result.merged && mergeSha.success) {
+      return { status: 'merged', mergeSha: mergeSha.data };
+    }
+    if (result.merged || result.message === 'github_merge_transport_ambiguous') {
+      return { status: 'indeterminate', reason: 'write_outcome_unknown' };
+    }
+    return { status: 'refused', reason: 'final_merge_adapter_refused' };
+  };
+}
+
+export const writeOperatorMerge = createOperatorMergeWriter(
+  createRealMergeOctokitClient,
+  enforceRuntimeStop
+);

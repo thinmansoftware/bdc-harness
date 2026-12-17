@@ -250,10 +250,16 @@ export interface GitHubPullRequestMergeInput extends PullRequestRef {
   expectedBase?: { readonly ref: string; readonly sha: string };
   /** In-process authorization check at the final write boundary. */
   operatorStillAuthorized?: () => Promise<boolean>;
+  /** Revalidate operator authority and the complete gate after the final ref read. */
+  operatorVerifyFinalGate?: () => Promise<OperatorMergeGateDecision>;
   operatorAuthorizationExpiresAt?: number;
   operatorGovernanceRevision?: string;
   operatorReviewGate?: { readonly id: number; readonly userId: number; readonly login: string };
 }
+
+export type OperatorMergeGateDecision =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: string };
 
 /**
  * One open pull request as returned by PR-first candidate discovery

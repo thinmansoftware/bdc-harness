@@ -2155,7 +2155,8 @@ export function createRealMergePullRequest(
       if (
         !(await input.operatorStillAuthorized?.()) ||
         !octokit.request ||
-        !input.operatorGovernanceRevision
+        !input.operatorGovernanceRevision ||
+        !input.operatorVerifyFinalGate
       ) {
         return { merged: false, message: 'operator_authorization_changed' };
       }
@@ -2204,6 +2205,8 @@ export function createRealMergePullRequest(
         { failClosed: true }
       );
       if (finalHold) return { merged: false, message: finalHold };
+      const gate = await input.operatorVerifyFinalGate();
+      if (!gate.ok) return { merged: false, message: gate.reason };
       if (!(Date.now() < (input.operatorAuthorizationExpiresAt ?? 0))) {
         return { merged: false, message: 'operator_authorization_changed' };
       }

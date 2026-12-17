@@ -52,6 +52,7 @@ test('operator merge reads the true base ref and the pinned Bot user without an 
     ...INPUT,
     expectedBase: { ref: 'dev', sha: base },
     operatorStillAuthorized: async () => true,
+    operatorVerifyFinalGate: async () => ({ ok: true as const }),
     operatorAuthorizationExpiresAt: Date.now() + 60_000,
     operatorGovernanceRevision: base,
     operatorReviewGate: { id: 6269784897, userId: 316351793, login: 'thinman-overseer[bot]' },
