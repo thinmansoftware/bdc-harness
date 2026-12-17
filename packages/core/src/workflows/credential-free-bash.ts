@@ -48,8 +48,11 @@ const ISSUE_WRITERS = new Set([
 const flag = (args: string[], name: string): string | undefined =>
   args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
 
-/** Only the existing lane's write operations may reach the credentialed CLI. */
-export function assertBoundGitHubCliWriteArgs(args: string[]): void {
+/**
+ * Only the existing lane's write operations may reach the credentialed CLI.
+ * Returns the single positional operand (the PR or issue), if the verb takes one.
+ */
+export function assertBoundGitHubCliWriteArgs(args: string[]): string | undefined {
   const verb = `${args[0]} ${args[1]}`;
   const options: Record<string, string[]> = {
     'pr create': ['--repo', '--title', '--body', '--head', '--base'],
@@ -63,9 +66,13 @@ export function assertBoundGitHubCliWriteArgs(args: string[]): void {
   if (!allowed) throw new Error('github_boundary_cli_verb_refused');
   const seen = new Set<string>();
   let positional = 0;
+  let operand: string | undefined;
   for (let index = 2; index < args.length; index++) {
     const arg = args[index] ?? '';
     if (arg === '--draft' && verb === 'pr create' && !seen.has(arg)) {
+      seen.add(arg);
+    } else if (arg === '--undo' && verb === 'pr ready' && !seen.has(arg)) {
+      // pubg_pr_verify_hold restores a draft hold with `gh pr ready --undo`.
       seen.add(arg);
     } else if (allowed.includes(arg) && !seen.has(arg) && args[index + 1] !== undefined) {
       seen.add(arg);
@@ -73,13 +80,14 @@ export function assertBoundGitHubCliWriteArgs(args: string[]): void {
         throw new Error('github_boundary_cli_arguments_refused');
       index++;
     } else if (!arg.startsWith('-') && verb !== 'pr create' && positional++ === 0) {
-      continue;
+      operand = arg;
     } else {
       throw new Error('github_boundary_cli_arguments_refused');
     }
   }
   if (verb !== 'pr create' && positional !== 1)
     throw new Error('github_boundary_cli_arguments_refused');
+  return operand;
 }
 
 /** Existing bash subprocess pipes carry requests; credentials remain in the parent. */
@@ -304,7 +312,7 @@ export function createCredentialFreeBashRunner(
         ['pr view', 'pr list', 'pr checks', 'issue view', 'issue list'].includes(verb) ||
         args[0] === 'api';
       if (!writing && !reading) throw new Error('github_boundary_cli_verb_refused');
-      if (writing) assertBoundGitHubCliWriteArgs(args);
+      const operand = writing ? assertBoundGitHubCliWriteArgs(args) : undefined;
       if (writing && args[0] === 'pr') {
         if (!PUBLISHERS.has(input.nodeId) && input.nodeId !== 'patch-pr-body')
           throw new Error('github_boundary_writer_unavailable');
@@ -364,10 +372,10 @@ export function createCredentialFreeBashRunner(
           if (flag(args, '--head') !== bound)
             throw new Error('github_publication_pr_head_mismatch');
         } else {
-          const prArgument = args.find(arg => arg.startsWith('https://github.com/'));
+          const prArgument = operand?.startsWith('https://github.com/') ? operand : undefined;
           if (prArgument && !prArgument.startsWith(`https://github.com/${repository}/pull/`))
             throw new Error('github_publication_pr_repository_mismatch');
-          const number = Number((prArgument ?? args[2] ?? '').split('/').at(-1));
+          const number = Number((operand ?? '').split('/').at(-1));
           const live = await pr(repository, number);
           if (
             live.state !== 'OPEN' ||

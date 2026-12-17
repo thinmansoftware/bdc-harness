@@ -376,6 +376,40 @@ test('phase1_test4_trusted_publication', async () => {
   expect(recovery.writes()).toBe(1);
 });
 
+test('phase1 draft-hold restore: the lane exact `gh pr ready --undo` is admitted and bound to its PR', () => {
+  // pubg_pr_verify_hold restores a draft hold after the branch advanced. The boundary
+  // must admit that exact operation, or the PR is left ready (review 6399043491).
+  const lane = readFileSync(
+    resolve(import.meta.dir, '../../../.archon/workflows/defaults/bdc-feature-development.yaml'),
+    'utf8'
+  );
+  expect(lane).toContain('local draft_action=(pr ready --undo)');
+  expect(lane).toContain('gh "${draft_action[@]}" "$number" --repo "$repo"');
+  const restore = ['pr', 'ready', '--undo', '42', '--repo', 'thinmansoftware/bdc-harness'];
+  expect(assertBoundGitHubCliWriteArgs(restore)).toBe('42');
+  expect(
+    assertBoundGitHubCliWriteArgs([
+      'pr',
+      'ready',
+      'https://github.com/thinmansoftware/bdc-harness/pull/42',
+      '--repo',
+      'thinmansoftware/bdc-harness',
+    ])
+  ).toBe('https://github.com/thinmansoftware/bdc-harness/pull/42');
+  expect(assertBoundGitHubCliWriteArgs(['pr', 'edit', '42', '--body', 'b'])).toBe('42');
+  for (const args of [
+    ['pr', 'ready', '--undo', '--undo', '42'],
+    ['pr', 'ready', '--undo=true', '42'],
+    ['pr', 'ready', '--undo', '42', '43'],
+    ['pr', 'ready', '--undo'],
+    ['pr', 'edit', '42', '--undo'],
+    ['pr', 'create', '--draft', '--undo'],
+  ])
+    expect(() => assertBoundGitHubCliWriteArgs(args)).toThrow(
+      'github_boundary_cli_arguments_refused'
+    );
+});
+
 test('phase1_test5_binding_refused', async () => {
   for (const args of [
     ['pr', 'edit', '42', '--base', 'main'],
