@@ -9,6 +9,8 @@ export const TERMINATION_CLASSES = [
   'usage_limit',
   'provider_credits_exhausted',
   'auth_expired',
+  // bdc-xo #7539: every classifyJudgeOutage kind becomes a class here, so this list carries each.
+  'codex_model_not_in_plan',
   'unknown_nonzero',
   'unknown_error',
   'timeout',

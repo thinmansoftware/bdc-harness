@@ -547,6 +547,13 @@ export interface ExactHeadPullRequestEvidence {
   bundleRecordParseError?: string;
   coverage?: BundleCoverage;
   diff: string;
+  /** bdc-xo #7539: the PR body (untrusted), for the opr failover's Builder-Family check only. */
+  pullRequestBody?: string | null;
+  /**
+   * bdc-xo #7539: the full PR diff with `diff --git` / `+++ b/<path>` headers, before any fixture
+   * or bundle rewrite, for the opr fence's diff-mode scan only. Never put in a prompt.
+   */
+  fenceDiff?: string | null;
   checks: { name: string; status: string; conclusion: string | null }[];
   /**
    * Required status-check contexts enforced on the PR's base branch.
@@ -890,6 +897,14 @@ export function createRealFetchExactHeadPullRequestEvidence(
     let diff = files
       .map(file => `--- ${file.filename}\n${file.patch ?? '[binary or patch unavailable]'}`)
       .join('\n');
+    // bdc-xo #7539: the same patches with git headers, so the fence can attribute each line to
+    // its path (its tenant-slug rule is path gated). Replaced by the whole git diff when fetched.
+    let fenceDiff = files
+      .map(
+        file =>
+          `diff --git a/${file.filename} b/${file.filename}\n--- a/${file.filename}\n+++ b/${file.filename}\n${file.patch ?? ''}`
+      )
+      .join('\n');
     if (files.some(file => typeof file.patch !== 'string')) {
       try {
         // The file listing omits large text patches as well as binary patches.
@@ -948,6 +963,7 @@ export function createRealFetchExactHeadPullRequestEvidence(
           /^(Binary files .+ differ|GIT binary patch)$/gm,
           '$&\n[binary or patch unavailable]'
         );
+        fenceDiff = body;
       } catch (error) {
         // Preserve the existing safe rate-limit projection and Retry-After.
         if (classifyRateLimitError(error)) throw error;
@@ -1136,6 +1152,8 @@ export function createRealFetchExactHeadPullRequestEvidence(
         : {}),
       ...(noChecksBlocked ? { requiredContextsBlocked: noChecksBlocked } : {}),
       diff,
+      pullRequestBody: pr.data.body ?? null,
+      fenceDiff,
       ...(coverage ? { coverage } : {}),
       ...(bundleProofUnavailable ? { bundleProofUnavailable } : {}),
       ...(bundleRunPending ? { bundleRunPending } : {}),

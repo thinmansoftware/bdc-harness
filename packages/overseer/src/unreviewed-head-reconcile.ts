@@ -68,6 +68,7 @@ import { createRealOctokitClient, fetchAllOpenPullRequests } from './adapters/gi
 import type { RealGitHubOctokitLike } from './adapters/github-real-deps.ts';
 import { resolveDiscoveryRepos } from './merge-candidate-discovery';
 import type { DiscoveryRepoTarget } from './merge-candidate-discovery.ts';
+import { isOprFailoverEnabled } from './openrouter-review-rung';
 import { reviewCorrelationId, reviewIdempotencyKey } from './pr-review-ingest';
 import type { IngestDeps } from './pr-review-ingest.ts';
 import { createRealIngestDeps } from './pr-review-wiring';
@@ -184,6 +185,8 @@ export interface UnreviewedHeadReconcileDeps {
   enqueueReviewWork: IngestDeps['enqueueReviewWork'];
   fetchPullRequestMergeability?: IngestDeps['fetchPullRequestMergeability'];
   judgeLadderBreaker?: IngestDeps['judgeLadderBreaker'];
+  /** bdc-xo #7539: as IngestDeps.oprFailover; absent reads the environment. */
+  oprFailover?: boolean;
 }
 
 export interface UnreviewedHeadReconcileOptions {
@@ -346,7 +349,9 @@ export async function runUnreviewedHeadReconcilePass(
 
       // Intake parity: while every judge rung is exhausted the push path parks
       // heads rather than queueing reviews that can only fail code-blind.
-      if (deps.judgeLadderBreaker?.check()) {
+      // bdc-xo #7539: with the opr failover on, the push path queues instead,
+      // and so does this pass.
+      if (!(deps.oprFailover ?? isOprFailoverEnabled()) && deps.judgeLadderBreaker?.check()) {
         summary.breaker_deferred += 1;
         continue;
       }

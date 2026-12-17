@@ -518,3 +518,57 @@ describe('dirty mergeable_state (#845)', () => {
     expect(rec.enqueued).toHaveLength(1);
   });
 });
+
+describe('opr failover at the breaker (bdc-xo #7539)', () => {
+  function openBreaker(parked: unknown[]): NonNullable<IngestDeps['judgeLadderBreaker']> {
+    return {
+      check: () => ({
+        until: '2026-12-14T17:00:00.000Z',
+        rungs: [{ binary: 'codex', code: 'codex_model_not_in_plan', until: null }],
+      }),
+      park: (head: unknown) => {
+        parked.push(head);
+      },
+      notify: async () => false,
+    } as unknown as NonNullable<IngestDeps['judgeLadderBreaker']>;
+  }
+
+  test('Test 14: an open breaker queues the head with the flag set and parks it with the flag unset', async () => {
+    const queuedParks: unknown[] = [];
+    const on = makeDeps({ judgeLadderBreaker: openBreaker(queuedParks), oprFailover: true });
+    const queued = await ingestPullRequestEvent(req(prPayload()), on.deps);
+    expect(queued.disposition).toBe('queued');
+    expect(on.rec.enqueued).toHaveLength(1);
+    expect(on.rec.enqueued[0]?.headSha).toBe(HEAD);
+    expect(queuedParks).toHaveLength(0);
+
+    const parks: unknown[] = [];
+    const off = makeDeps({ judgeLadderBreaker: openBreaker(parks), oprFailover: false });
+    const parked = await ingestPullRequestEvent(req(prPayload()), off.deps);
+    expect(parked.disposition).toBe('blocked');
+    expect(parked.reason).toBe('judge_ladder_exhausted_until:2026-12-14T17:00:00.000Z');
+    expect(off.rec.enqueued).toHaveLength(0);
+    expect(parks).toHaveLength(1);
+  });
+
+  test('Test 14: with no seam, the environment flag decides (only the value 1 queues)', async () => {
+    const saved = process.env.OVERSEER_PR_REVIEW_OPR_FAILOVER;
+    try {
+      for (const [value, disposition] of [
+        [undefined, 'blocked'],
+        ['true', 'blocked'],
+        ['1', 'queued'],
+      ] as const) {
+        if (value === undefined) delete process.env.OVERSEER_PR_REVIEW_OPR_FAILOVER;
+        else process.env.OVERSEER_PR_REVIEW_OPR_FAILOVER = value;
+        const { deps, rec } = makeDeps({ judgeLadderBreaker: openBreaker([]) });
+        const result = await ingestPullRequestEvent(req(prPayload()), deps);
+        expect(result.disposition).toBe(disposition);
+        expect(rec.enqueued).toHaveLength(disposition === 'queued' ? 1 : 0);
+      }
+    } finally {
+      if (saved === undefined) delete process.env.OVERSEER_PR_REVIEW_OPR_FAILOVER;
+      else process.env.OVERSEER_PR_REVIEW_OPR_FAILOVER = saved;
+    }
+  });
+});

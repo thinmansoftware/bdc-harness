@@ -24,6 +24,7 @@ import {
   buildJudgeTransport,
   buildPrReviewTransport,
   describeJudgeModel,
+  judgeIdentity,
   resolveCodexJudgeModel,
   removeJudgeTransportFiles,
   type JudgeChild,
@@ -446,5 +447,17 @@ describe('WO-HARNESS-OVERSEER-REVIEW-JSONL-VERDICT-01 -- sandboxed PR review arg
     const sandboxAt = transport.argv.indexOf('--sandbox');
     expect(transport.argv[sandboxAt + 1]).toBe('workspace-write');
     expect(transport.argv).toContain('sandbox_workspace_write.network_access=false');
+  });
+});
+
+/** bdc-xo #7539: the Judge line's identity comes from code; the shared ladder is unchanged. */
+describe('judgeIdentity (bdc-xo #7539)', () => {
+  test('codex names its configured model; the ladder still keeps codex only', () => {
+    expect(judgeIdentity('codex', {})).toEqual({ rung: 'codex', model: DEFAULT_CODEX_JUDGE_MODEL });
+    expect(judgeIdentity('codex', { OVERSEER_CODEX_JUDGE_MODEL: 'gpt-6.1-sol' })).toEqual({
+      rung: 'codex',
+      model: 'gpt-6.1-sol',
+    });
+    expect(describeJudgeModel('opr')).toBe('opr');
   });
 });

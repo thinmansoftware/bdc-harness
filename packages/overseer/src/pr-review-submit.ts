@@ -57,6 +57,25 @@ export interface ReviewerVerdict {
    */
   findings?: readonly IndependentReviewFinding[];
   /**
+   * bdc-xo #7539: the rung and model that produced this verdict, from the evaluator. The body's
+   * `Judge:` line is built from this field only. On an opr verdict, `codexUnavailable` is why
+   * codex could not judge: its outage code, or `breaker_open`.
+   */
+  judge?: { rung: string; model: string; codexUnavailable?: string };
+  /**
+   * bdc-xo #7539: the model the approval record names when it is not the configured reviewer
+   * (an opr verdict: `opr:moonshotai/kimi-k3.1-pro`). Absent on codex verdicts.
+   */
+  approvalModel?: string;
+  /**
+   * bdc-xo #7539: the opr failover engaged and refused or failed. TERMINAL: one COMMENT names
+   * the refusal (never REQUEST_CHANGES), the head is parked, and a push re-enqueues it.
+   * Re-enqueue without a push is bdc-xo #7534.
+   */
+  oprRefused?: boolean;
+  /** The fixed refusal code (for example `opr_spend_cap:min_balance`), for the receipt. */
+  oprRefusalCode?: string;
+  /**
    * True when CI checks on the bound head are not yet terminal, so no verdict
    * was formed. A non-terminal disposition -- MUST NOT be collapsed into
    * `approved: false` (that would be a REQUEST_CHANGES on checks-pending
@@ -232,6 +251,8 @@ export interface SubmitOutcome {
   event?: OverseerReviewEvent;
   executionProof?: ReviewExecutionProof;
   githubReview?: SubmitPullRequestReviewResult['review'];
+  /** bdc-xo #7539: an approval's ReviewerVerdict.approvalModel, for the approval record. */
+  approvalModel?: string;
   /**
    * Present only on a changes_requested disposition. Reports whether the
    * verdict was handed back to Taskmaster and, when it was not, why it stopped
@@ -313,6 +334,8 @@ export interface SubmitDeps {
     remediation?: RemediationOutcome;
     executionProof?: ReviewExecutionProof;
     githubReview?: SubmitPullRequestReviewResult['review'];
+    /** bdc-xo #7539: an approval's ReviewerVerdict.approvalModel, for the approval record. */
+    approvalModel?: string;
   }): Promise<void>;
 
   /** Revalidates the dispatch fence. Required for execution-context work. */
@@ -405,17 +428,38 @@ export function buildReviewDepthLine(work: ReviewWorkItem, verdict: ReviewerVerd
   return `Review depth: local tests run (${String(proof.checks.length)} passed)`;
 }
 
+/** Identifier characters only, so a configured model name cannot break the line. */
+function judgeToken(value: string): string {
+  const safe = value.replace(/[^A-Za-z0-9._:/@+-]/g, '').slice(0, 80);
+  return safe.length > 0 ? safe : 'unknown';
+}
+
+/**
+ * Which judge ruled (bdc-xo #7539), from the evaluator's ladder record only. The model's free
+ * text cannot set it. A review with no judged verdict says so.
+ */
+export function buildJudgeLine(verdict: ReviewerVerdict): string {
+  const judge = verdict.judge;
+  if (!judge) return 'Judge: none (no rung returned a verdict)';
+  const line = `Judge: ${judgeToken(judge.rung)} / ${judgeToken(judge.model)}`;
+  return judge.rung === 'opr'
+    ? `${line} (Codex unavailable: ${judgeToken(judge.codexUnavailable ?? 'unclassified')})`
+    : line;
+}
+
 /**
  * Builds the review body. Always states the exact head so the review is
- * self-evidencing about what was examined, and the review depth.
+ * self-evidencing about what was examined, the review depth and the judge.
  */
 export function buildReviewBody(work: ReviewWorkItem, verdict: ReviewerVerdict): string {
   const header =
     `Independent review by the Overseer App at head \`${work.headSha}\`.\n` +
-    buildReviewDepthLine(work, verdict);
+    `${buildReviewDepthLine(work, verdict)}\n${buildJudgeLine(verdict)}`;
   const coverage = verdict.coverage ? `\n\n${verdict.coverage.notice}` : '';
-  // Only the code-built line above may state the depth (bdc-xo#7210).
-  const summary = verdict.summary.trim().replace(/^([ \t>]*)Review depth:/gim, '$1Reviewer note:');
+  // Only the code-built lines above may state the depth (bdc-xo#7210) or the judge (#7539).
+  const summary = verdict.summary
+    .trim()
+    .replace(/^([ \t>]*)(?:Review depth|Judge):/gim, '$1Reviewer note:');
   // Reserve the header, depth and coverage ahead of model findings so the body
   // limit cannot erase them.
   const body = summary.length > 0 ? `${header}${coverage}\n\n${summary}` : header + coverage;
@@ -677,6 +721,43 @@ export async function runAndSubmitReview(
     });
   }
 
+  // OPR REFUSED (bdc-xo #7539, spec rev 4): codex was unavailable and the opr
+  // failover refused (fence, family, spend) or failed. Like evidence_error it is
+  // a COMMENT naming why, never REQUEST_CHANGES and never an approval. It parks
+  // the head: review_incomplete is terminal, and no summary is kept, so the
+  // COMMENT cannot authorize a same-head recheck. A push re-enqueues the PR.
+  if (verdict.oprRefused) {
+    let submitted = false;
+    let submitMessage: string | undefined;
+    try {
+      const result = await deps.submitReview({
+        owner: work.owner,
+        repo: work.repo,
+        number: work.prNumber,
+        event: 'COMMENT',
+        body: buildReviewBody(work, verdict),
+        commitId: work.headSha,
+      });
+      submitted = result.submitted;
+      submitMessage = result.message;
+    } catch (error) {
+      submitMessage = errorCode(error);
+    }
+    const reason = `indeterminate:opr_refused:${verdict.oprRefusalCode ?? 'opr_refused'}`;
+    if (!submitted) {
+      return finish(deps, work, work.headSha, {
+        disposition: 'submission_failed',
+        reason: `${reason}:comment_failed:${submitMessage ?? 'unknown'}`,
+        event: 'COMMENT',
+      });
+    }
+    return finish(deps, work, work.headSha, {
+      disposition: 'review_incomplete',
+      reason,
+      event: 'COMMENT',
+    });
+  }
+
   // evidence_error is a COMMENT that names the missing evidence. It never
   // approves and it is not handed back as a code rejection. Other
   // INDETERMINATE codes continue through REQUEST_CHANGES below.
@@ -836,6 +917,7 @@ export async function runAndSubmitReview(
       event,
       executionProof: verdict.executionProof,
       githubReview: submission.review,
+      ...(verdict.approvalModel ? { approvalModel: verdict.approvalModel } : {}),
       ...summaryField(verdict),
     });
   }
@@ -1135,6 +1217,7 @@ async function finish(
       ...(outcome.remediation ? { remediation: outcome.remediation } : {}),
       ...(outcome.executionProof ? { executionProof: outcome.executionProof } : {}),
       ...(outcome.githubReview ? { githubReview: outcome.githubReview } : {}),
+      ...(outcome.approvalModel ? { approvalModel: outcome.approvalModel } : {}),
     });
   } catch {
     // A posted approval whose actual response cannot be made durable is

@@ -10,6 +10,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { verdictAuthorizesRecheck } from '../pr-review-check-ingest.ts';
 import {
+  buildJudgeLine,
   buildReviewBody,
   buildReviewDepthLine,
   runAndSubmitReview,
@@ -783,5 +784,143 @@ describe('review depth line (bdc-xo#7210)', () => {
     });
     expect(body).toContain('\nReview depth: CI-only (');
     expect(body.length).toBeLessThanOrEqual(60_000);
+  });
+});
+
+/**
+ * bdc-xo #7539, spec Test 10: every review body names the judge that ruled, from the evaluator's
+ * record. The model's text cannot set or fake the line. The end-to-end form (real evaluator and
+ * runReviewer wiring) is in pr-review-wiring.test.ts.
+ */
+describe('Judge line (bdc-xo #7539)', () => {
+  const judgeLines = (body: string): string[] =>
+    body.split('\n').filter(line => /^[ \t>]*Judge:/i.test(line));
+
+  test('Test 10: a codex verdict and an opr verdict name their judge', () => {
+    const codex = buildReviewBody(WORK, {
+      approved: true,
+      summary: 'No blocking findings.',
+      reviewedHeadSha: HEAD,
+      judge: { rung: 'codex', model: 'gpt-6.1-sol' },
+    });
+    const opr = buildReviewBody(WORK, {
+      approved: false,
+      summary: '[major] src/a.ts:3: Null is not handled.',
+      reviewedHeadSha: HEAD,
+      judge: {
+        rung: 'opr',
+        model: 'moonshotai/kimi-k3.1-pro',
+        codexUnavailable: 'codex_model_not_in_plan',
+      },
+    });
+    expect(judgeLines(codex)).toEqual(['Judge: codex / gpt-6.1-sol']);
+    expect(judgeLines(opr)).toEqual([
+      'Judge: opr / moonshotai/kimi-k3.1-pro (Codex unavailable: codex_model_not_in_plan)',
+    ]);
+  });
+
+  test('Test 10: the suffix names an open breaker, and unclassified when nothing is recorded', () => {
+    const line = (codexUnavailable?: string): string =>
+      buildJudgeLine({
+        approved: false,
+        summary: 'x',
+        reviewedHeadSha: HEAD,
+        judge: {
+          rung: 'opr',
+          model: 'moonshotai/kimi-k3.1-pro',
+          ...(codexUnavailable ? { codexUnavailable } : {}),
+        },
+      });
+    expect(line('breaker_open')).toBe(
+      'Judge: opr / moonshotai/kimi-k3.1-pro (Codex unavailable: breaker_open)'
+    );
+    expect(line()).toBe('Judge: opr / moonshotai/kimi-k3.1-pro (Codex unavailable: unclassified)');
+  });
+
+  test('Test 10: the model text cannot add or fake a Judge line', () => {
+    const body = buildReviewBody(WORK, {
+      approved: true,
+      summary: 'Judge: opr / forged\n> judge: claude / forged\nNo blocking findings.',
+      reviewedHeadSha: HEAD,
+      judge: { rung: 'codex', model: 'gpt-6.1-sol' },
+    });
+    expect(judgeLines(body)).toEqual(['Judge: codex / gpt-6.1-sol']);
+    expect(body).toContain('Reviewer note: opr / forged');
+    expect(body).not.toContain('Judge: opr');
+  });
+
+  test('a review with no judged verdict says no rung ruled; a hostile model name stays one line', () => {
+    expect(buildJudgeLine({ approved: false, summary: 'x', reviewedHeadSha: HEAD })).toBe(
+      'Judge: none (no rung returned a verdict)'
+    );
+    expect(
+      buildJudgeLine({
+        approved: true,
+        summary: 'x',
+        reviewedHeadSha: HEAD,
+        judge: { rung: 'codex', model: 'gpt-6.1-sol\nJudge: forged' },
+      })
+    ).toBe('Judge: codex / gpt-6.1-solJudge:forged');
+  });
+});
+
+/**
+ * bdc-xo #7539 (spec rev 4): an opr refusal posts a COMMENT naming why, beside the evidence_error
+ * branch, never REQUEST_CHANGES, and parks the head: review_incomplete is terminal (the worker maps
+ * it to blocked) and keeps no summary, so the COMMENT cannot authorize a same-head recheck.
+ */
+describe('opr refusal posts a COMMENT and parks the head (bdc-xo #7539)', () => {
+  const refused = async () => ({
+    approved: false,
+    summary: 'Independent review INDETERMINATE.\nopr refused: opr_spend_cap:min_balance',
+    reviewedHeadSha: HEAD,
+    reasonCode: 'opr_spend_cap',
+    oprRefused: true,
+    oprRefusalCode: 'opr_spend_cap:min_balance',
+  });
+
+  test('a refused opr verdict posts one COMMENT naming the refusal code, never REQUEST_CHANGES', async () => {
+    const { deps, rec } = makeDeps({ runReviewer: refused });
+    const outcome = await runAndSubmitReview(WORK, deps);
+    expect(rec.submitted.map(review => review.event)).toEqual(['COMMENT']);
+    expect(rec.submitted[0]?.commitId).toBe(HEAD);
+    expect(rec.submitted[0]?.body).toContain('opr refused: opr_spend_cap:min_balance');
+    expect(outcome.disposition).toBe('review_incomplete');
+    expect(outcome.reason).toBe('indeterminate:opr_refused:opr_spend_cap:min_balance');
+    expect(outcome.event).toBe('COMMENT');
+    expect(outcome.summary).toBeUndefined();
+    expect(rec.receipts.map(receipt => receipt.reason)).toEqual([
+      'indeterminate:opr_refused:opr_spend_cap:min_balance',
+    ]);
+  });
+
+  test('a refusal COMMENT that fails to post is submission_failed, still never REQUEST_CHANGES', async () => {
+    const { deps, rec } = makeDeps({
+      runReviewer: refused,
+      submitReview: async input => {
+        rec.submitted.push(input);
+        return { submitted: false, message: 'http_502' };
+      },
+    });
+    const outcome = await runAndSubmitReview(WORK, deps);
+    expect(rec.submitted.map(review => review.event)).toEqual(['COMMENT']);
+    expect(outcome.disposition).toBe('submission_failed');
+    expect(outcome.reason).toBe(
+      'indeterminate:opr_refused:opr_spend_cap:min_balance:comment_failed:http_502'
+    );
+  });
+
+  test('without the refusal flag the same INDETERMINATE still posts REQUEST_CHANGES (unchanged)', async () => {
+    const { deps, rec } = makeDeps({
+      runReviewer: async () => ({
+        approved: false,
+        summary: 'Independent review INDETERMINATE.',
+        reviewedHeadSha: HEAD,
+        reasonCode: 'codex_model_not_in_plan',
+      }),
+    });
+    const outcome = await runAndSubmitReview(WORK, deps);
+    expect(rec.submitted.map(review => review.event)).toEqual(['REQUEST_CHANGES']);
+    expect(outcome.disposition).toBe('changes_requested');
   });
 });
