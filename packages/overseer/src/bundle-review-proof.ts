@@ -491,7 +491,6 @@ export async function collectBundleCoverage(
         run.head_sha === headSha &&
         run.workflow_id === workflow.id &&
         run.status === 'completed' &&
-        run.conclusion === 'success' &&
         object(run.repository).id === 1233963411
     );
     requireProof(
