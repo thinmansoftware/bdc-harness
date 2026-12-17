@@ -230,6 +230,7 @@ function startOverseerRuntimeWithRealMergeManager(
       deps,
       mergeCoordinator: mergeManager,
       mergeBridgeEnabled: true,
+      automaticMergePaused: true,
       reconcilePromotionComments: reconcileM09PromotionComments,
       ...composeOverseerRecovery(transport),
     },

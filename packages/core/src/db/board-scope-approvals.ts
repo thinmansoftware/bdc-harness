@@ -47,6 +47,7 @@ interface LeaseAuthorization {
   lease?: {
     lease_id: string;
     principal_id: string;
+    seat_id: BoardSeat;
     holder_id: string;
     holder_token_hash: string;
     fencing_token: number;
@@ -117,7 +118,8 @@ async function append(
   return result.rowCount;
 }
 
-async function authorize(
+/** Shared atomic current-lease check for Board authority records. */
+export async function authorizeCurrentXoLease(
   query: Tx,
   db: IDatabase,
   principal: BoardPrincipal,
@@ -129,6 +131,7 @@ async function authorize(
   const result = await query<{
     lease_id: string;
     principal_id: string;
+    seat_id: BoardSeat;
     holder_id: string;
     holder_token_hash: string;
     fencing_token: number | string;
@@ -189,7 +192,7 @@ export async function recordScopeApproval(input: {
   const db = input.database ?? getDatabase();
   const subject = `${input.repo}#${input.pr_number}@${input.head_sha}..${pr.base.sha}`;
   return db.withTransaction(async query => {
-    const auth = await authorize(query, db, input.principal, input.proof);
+    const auth = await authorizeCurrentXoLease(query, db, input.principal, input.proof);
     const at = auth.at;
     const lease = auth.lease;
     if (!auth.seatAllowed || !auth.valid || !lease) {
@@ -255,7 +258,7 @@ export async function revokeScopeApproval(input: {
     return { ok: false, reason: 'invalid_request' };
   const db = input.database ?? getDatabase();
   return db.withTransaction(async query => {
-    const auth = await authorize(query, db, input.principal, input.proof);
+    const auth = await authorizeCurrentXoLease(query, db, input.principal, input.proof);
     const at = auth.at;
     const lease = auth.lease;
     if (!auth.seatAllowed || !auth.valid || !lease) {

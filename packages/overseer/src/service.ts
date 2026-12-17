@@ -125,6 +125,8 @@ export interface OverseerServiceOptions {
   mergeBridgeRun?: () => Promise<unknown>;
   reconcilePromotionComments?: () => Promise<void>;
   mergeBridgeEnabled?: boolean;
+  /** Keep automatic merge consumers stopped while review and verdict recording continue. */
+  automaticMergePaused?: boolean;
   /**
    * Post-merge stray-push sweep (rule (d) of WO-HARNESS-MERGE-OWNER-REWORKING-GUARD-01).
    * Off unless this is true or OVERSEER_POST_MERGE_SWEEP is 1/true/yes. Hourly by default.
@@ -638,11 +640,24 @@ export async function runOverseerService(options: OverseerServiceOptions = {}): 
           listRunsForOverseerWatch(true),
       }
     : baseDeps;
-  const defaultMergeBridgeRun = githubCanDriveMergeBridge(deps)
-    ? createMergeExecutionBridgeRun(deps)
-    : undefined;
-  const mergeBridgeRun = options.mergeBridgeRun ?? defaultMergeBridgeRun;
-  const deterministicMergeHandoff = resolveDeterministicMergeHandoff(options, mergeBridgeRun);
+  const automaticMergePaused = options.automaticMergePaused === true;
+  const retainMergeCandidate = async (): Promise<void> => {
+    // Keep the candidate available without claiming or consuming queued merge work.
+    return undefined;
+  };
+  const defaultMergeBridgeRun =
+    !automaticMergePaused && githubCanDriveMergeBridge(deps)
+      ? createMergeExecutionBridgeRun(deps)
+      : undefined;
+  const mergeBridgeRun = automaticMergePaused
+    ? retainMergeCandidate
+    : (options.mergeBridgeRun ?? defaultMergeBridgeRun);
+  // Replay requires a handoff before it promotes a verdict. A no-op handoff would
+  // still change the queued evidence while merge execution is paused.
+  const deterministicMergeHandoff = automaticMergePaused
+    ? undefined
+    : resolveDeterministicMergeHandoff(options, mergeBridgeRun);
+  const mergeCoordinator = automaticMergePaused ? retainMergeCandidate : options.mergeCoordinator;
   const coupledAbort = new AbortController();
   const abortFromParent = (): void => {
     coupledAbort.abort();
@@ -657,7 +672,7 @@ export async function runOverseerService(options: OverseerServiceOptions = {}): 
         deps,
         dryRun,
         'overseer-service',
-        options.mergeCoordinator,
+        mergeCoordinator,
         deterministicMergeHandoff,
         options.recovery
       ),

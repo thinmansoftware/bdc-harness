@@ -682,6 +682,11 @@ export class SqliteAdapter implements IDatabase {
       'ce_scope_approval_recorded',
       'ce_scope_approval_revoked',
       'ce_scope_approval_rejected',
+      'operator_merge_authorized',
+      'operator_merge_revoked',
+      'operator_merge_reserved',
+      'operator_merge_verified',
+      'operator_merge_outcome',
     ];
     const tableSql = row.sql;
     if (!hasSubjectKey || requiredTypes.some(type => !tableSql.includes(type))) {
@@ -704,7 +709,9 @@ export class SqliteAdapter implements IDatabase {
             'motion_notification_enqueued','motion_notification_deduplicated',
             'board_alias_resolved','board_petition_delivered',
             'execution_claim_authority_rejected','manual_initiation_recorded',
-            'ce_scope_approval_recorded','ce_scope_approval_revoked','ce_scope_approval_rejected'
+            'ce_scope_approval_recorded','ce_scope_approval_revoked','ce_scope_approval_rejected',
+            'operator_merge_authorized','operator_merge_revoked','operator_merge_reserved',
+            'operator_merge_verified','operator_merge_outcome'
           )),
           actor_principal_id TEXT,
           actor_seat_id TEXT CHECK (actor_seat_id IS NULL OR actor_seat_id IN ('john','general','xo')),
@@ -1940,7 +1947,12 @@ export class SqliteAdapter implements IDatabase {
             'manual_initiation_recorded',
             'ce_scope_approval_recorded',
             'ce_scope_approval_revoked',
-            'ce_scope_approval_rejected'
+            'ce_scope_approval_rejected',
+            'operator_merge_authorized',
+            'operator_merge_revoked',
+            'operator_merge_reserved',
+            'operator_merge_verified',
+            'operator_merge_outcome'
           )
         ),
         actor_principal_id TEXT,
