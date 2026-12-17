@@ -20,6 +20,7 @@ import {
   credentialGitEnv,
   type PublicationDeps,
 } from './trusted-github-publication';
+import { runBoundGitHubRead } from './github-read-boundary';
 
 type Input = Parameters<NonNullable<WorkflowDeps['runCredentialFreeBashNode']>>[0];
 interface Request {
@@ -236,24 +237,19 @@ export function createCredentialFreeBashRunner(
           };
         }
         await assertCheckoutGitHubBoundary(input.cwd, authority.canonicalRemote);
-        if (
-          !['fetch', 'ls-remote'].includes(args[0] ?? '') ||
-          args.some(arg => arg.startsWith('--upload-pack') || arg === '-c')
-        )
-          throw new Error('github_boundary_read_refused');
-        const read = await credential(repository, 'read');
-        validateScopedGitHubCredential(read, repository, 'read');
-        const remote = canonicalGitHubRemote(authority.canonicalRemote);
-        const remoteArgs = args.map(arg => (arg === 'origin' ? remote : arg));
-        if (!remoteArgs.includes(remote))
-          throw new Error('github_boundary_read_repository_refused');
-        if (remoteArgs.some(arg => /^(?:https?:|ssh:|git@|ext:)/.test(arg) && arg !== remote))
-          throw new Error('github_boundary_read_repository_refused');
-        const result = await execFileAsync(git, remoteArgs, {
-          cwd: input.cwd,
-          env: credentialGitEnv(read),
+        // The argv is rebuilt from fixed shapes before a credential exists, and the
+        // credentialed transfer never runs in (or reads the config of) the checkout.
+        return await runBoundGitHubRead({
+          git,
+          checkout: input.cwd,
+          args,
+          canonicalRemote: authority.canonicalRemote,
+          credentialEnv: async () => {
+            const read = await credential(repository, 'read');
+            validateScopedGitHubCredential(read, repository, 'read');
+            return credentialGitEnv(read);
+          },
         });
-        return { code: 0, ...result };
       }
       // Never invoke gh extensions, editors, browsers, aliases or arbitrary APIs
       // with a writer. Known lane verbs are bound to their run and repository.
