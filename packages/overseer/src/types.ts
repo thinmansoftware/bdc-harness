@@ -246,6 +246,13 @@ export interface GitHubPullRequestMergeInput extends PullRequestRef {
    * with a refetched head.
    */
   expectedHeadSha: string;
+  /** Additional operator-only ref guard. Legacy callers do not supply it. */
+  expectedBase?: { readonly ref: string; readonly sha: string };
+  /** In-process authorization check at the final write boundary. */
+  operatorStillAuthorized?: () => Promise<boolean>;
+  operatorAuthorizationExpiresAt?: number;
+  operatorGovernanceRevision?: string;
+  operatorReviewGate?: { readonly id: number; readonly userId: number; readonly login: string };
 }
 
 /**
@@ -315,7 +322,9 @@ export interface MergeCandidateDiscoveryDeps {
     input: GitHubOpenPullRequestListInput
   ): Promise<readonly DiscoveredPullRequest[]>;
   /** Durable sandbox-review qualification. Production wiring must provide it. */
-  hasQualifiedReview?(input: PullRequestRef & { headSha: string }): Promise<boolean>;
+  hasQualifiedReview?(
+    input: PullRequestRef & { headSha: string; reviewId?: number }
+  ): Promise<boolean>;
   /**
    * Branch-protection lookups, the same seam the merge bridge uses. When the
    * base's required contexts are known and non-empty, only those contexts can
@@ -351,7 +360,9 @@ export interface GitHubClientDeps {
     'fetchWithAppClient' | 'fetchWithPatClient' | 'fetchBranchRules' | 'fetchBranch'
   >;
   /** Receipt-backed exact-head sandbox-review qualification. */
-  hasQualifiedReview?(input: PullRequestRef & { headSha: string }): Promise<boolean>;
+  hasQualifiedReview?(
+    input: PullRequestRef & { headSha: string; reviewId?: number }
+  ): Promise<boolean>;
   /**
    * Why the exact head must not merge even though one review approved it:
    * another review of the same head requested changes, or is still running.

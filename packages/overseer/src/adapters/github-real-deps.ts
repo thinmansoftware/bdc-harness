@@ -227,6 +227,7 @@ export interface RealGitHubOctokitLike {
         title: string;
         state: string;
         merged?: boolean;
+        auto_merge?: unknown;
         mergeable?: boolean | null;
         additions?: number;
         deletions?: number;
@@ -236,7 +237,7 @@ export interface RealGitHubOctokitLike {
         head: { sha: string; ref?: string };
         user?: { login?: string | null } | null;
         created_at?: string;
-        base?: { sha: string; ref?: string };
+        base?: { sha: string; ref?: string; repo?: { full_name?: string } };
         mergeable_state?: string;
         labels?: { name?: string | null }[];
         draft?: boolean;
@@ -295,7 +296,7 @@ export interface RealGitHubOctokitLike {
       data: {
         id?: number;
         body?: string | null;
-        user: { login?: string | null } | null;
+        user: { login?: string | null; id?: number; type?: string } | null;
         state: string;
         commit_id: string;
         /** ISO time the review was submitted (WO-HARNESS-MERGE-GATES-01 Amendment 1). */
@@ -1988,6 +1989,7 @@ export async function approvalGivenWhileDraft(
     prNumber: number;
     headSha: string;
     reviewGateLogin?: string;
+    operatorReview?: { readonly id: number; readonly userId: number };
   }
 ): Promise<'approval_given_while_draft' | 'pr_approval_state_unknown' | null> {
   // Called through their objects (never detached) so a real client method keeps its receiver.
@@ -2009,6 +2011,10 @@ export async function approvalGivenWhileDraft(
 
   const gateLogin = (input.reviewGateLogin ?? resolveReviewGateLogin()).toLowerCase();
   let latestApprovalMs: number | null = null;
+  const latestByReviewer = new Map<
+    string,
+    Awaited<ReturnType<NonNullable<RealGitHubOctokitLike['pulls']['listReviews']>>>['data'][number]
+  >();
   let reviewsComplete = false;
   for (let page = 1; page <= DRAFT_EVIDENCE_MAX_PAGES; page += 1) {
     let data: Awaited<
@@ -2028,6 +2034,22 @@ export async function approvalGivenWhileDraft(
       return 'pr_approval_state_unknown';
     }
     for (const review of data) {
+      if (
+        input.operatorReview &&
+        review.commit_id === input.headSha &&
+        review.state !== 'COMMENTED' &&
+        review.state !== 'PENDING'
+      ) {
+        const login = review.user?.login?.toLowerCase();
+        if (!login || !review.id) return 'pr_approval_state_unknown';
+        const at = Date.parse(review.submitted_at ?? '');
+        if (!Number.isFinite(at)) return 'pr_approval_state_unknown';
+        const current = latestByReviewer.get(login);
+        const previousAt = current ? Date.parse(current.submitted_at ?? '') : -Infinity;
+        if (at > previousAt || (at === previousAt && review.id > (current?.id ?? 0))) {
+          latestByReviewer.set(login, review);
+        }
+      }
       if (review.state !== 'APPROVED' || review.commit_id !== input.headSha) continue;
       if ((review.user?.login ?? '').toLowerCase() !== gateLogin) continue;
       const atMs = Date.parse(review.submitted_at ?? '');
@@ -2040,6 +2062,17 @@ export async function approvalGivenWhileDraft(
     }
   }
   if (!reviewsComplete) return 'pr_approval_state_unknown';
+  if (input.operatorReview) {
+    const trusted = latestByReviewer.get(gateLogin);
+    if (
+      trusted?.id !== input.operatorReview.id ||
+      trusted.user?.id !== input.operatorReview.userId ||
+      trusted.user.type !== 'Bot' ||
+      trusted.state !== 'APPROVED' ||
+      [...latestByReviewer.values()].some(review => review.state === 'CHANGES_REQUESTED')
+    )
+      return 'pr_approval_state_unknown';
+  }
   // No Overseer approval at this head: nothing to void (the approval requirement is checked elsewhere).
   if (latestApprovalMs === null) return null;
 
@@ -2110,8 +2143,71 @@ export function createRealMergePullRequest(
       repo: input.repo,
       prNumber: input.number,
       headSha: input.expectedHeadSha,
+      ...(input.operatorReviewGate
+        ? {
+            reviewGateLogin: input.operatorReviewGate.login,
+            operatorReview: input.operatorReviewGate,
+          }
+        : {}),
     });
     if (voidReason) return { merged: false, message: voidReason };
+    if (input.expectedBase) {
+      if (
+        !(await input.operatorStillAuthorized?.()) ||
+        !octokit.request ||
+        !input.operatorGovernanceRevision
+      ) {
+        return { merged: false, message: 'operator_authorization_changed' };
+      }
+      const [freshResult, branchResult, governanceResult] = await Promise.all([
+        octokit.pulls.get({
+          owner: input.owner,
+          repo: input.repo,
+          pull_number: input.number,
+        }),
+        octokit.request('GET /repos/{owner}/{repo}/branches/{branch}', {
+          owner: input.owner,
+          repo: input.repo,
+          branch: input.expectedBase.ref,
+        }),
+        octokit.request('GET /repos/{owner}/{repo}/branches/{branch}', {
+          owner: 'thinmansoftware',
+          repo: 'bdc-xo',
+          branch: 'main',
+        }),
+      ]);
+      const fresh = freshResult.data;
+      const branch = branchResult.data as { name?: unknown; commit?: { sha?: unknown } } | null;
+      const governance = governanceResult.data as typeof branch;
+      if (
+        fresh.number !== input.number ||
+        fresh.head.sha !== input.expectedHeadSha ||
+        fresh.base?.ref !== input.expectedBase.ref ||
+        fresh.base.repo?.full_name?.toLowerCase() !==
+          `${input.owner}/${input.repo}`.toLowerCase() ||
+        branch?.name !== input.expectedBase.ref ||
+        branch.commit?.sha !== input.expectedBase.sha ||
+        governance?.name !== 'main' ||
+        governance.commit?.sha !== input.operatorGovernanceRevision ||
+        fresh.state !== 'open' ||
+        fresh.mergeable_state !== 'clean' ||
+        fresh.auto_merge !== null
+      ) {
+        return { merged: false, message: 'operator_target_drift' };
+      }
+      const finalHold = mergeHoldReason(
+        {
+          labels: fresh.labels === undefined ? undefined : pullRequestLabelNames(fresh.labels),
+          draft: fresh.draft,
+          title: fresh.title,
+        },
+        { failClosed: true }
+      );
+      if (finalHold) return { merged: false, message: finalHold };
+      if (!(Date.now() < (input.operatorAuthorizationExpiresAt ?? 0))) {
+        return { merged: false, message: 'operator_authorization_changed' };
+      }
+    }
     try {
       const mergeInput = {
         owner: input.owner,
@@ -2120,6 +2216,7 @@ export function createRealMergePullRequest(
         sha: input.expectedHeadSha,
         merge_method: 'squash' as const,
       };
+      // A manual effect has no automatic retry even on an ambiguous transport failure.
       const response = await octokit.pulls.merge(mergeInput);
       if (!response.data.merged) {
         return { merged: false, message: 'github_merge_not_merged' };
@@ -3400,6 +3497,7 @@ export function createRealGitHubClientDeps(
           const review = body.githubReview;
           const reviewMatches =
             typeof review?.id === 'number' &&
+            (input.reviewId === undefined || review.id === input.reviewId) &&
             review?.commitSha === input.headSha &&
             review?.state === 'APPROVED';
           // Receipts written before native review execution was activated did
@@ -3442,13 +3540,9 @@ export function createRealGitHubClientDeps(
         listMessagesByCorrelationPrefixWithoutSubjectKey
       ),
     findPullRequest: createRealFindPullRequest(octokit),
-    // Merge mutations go through the distinct merge identity when configured
-    // (M-153: the merger is never the reviewer).
-    mergePullRequest: hasDistinctMergeIdentity()
-      ? createRealMergePullRequest(createRealMergeOctokitClient())
-      : async (): Promise<never> => {
-          throw new Error('merge_manager_identity_not_distinct');
-        },
+    // Review and discovery clients cannot construct an executable merge path.
+    // The operator endpoint owns the distinct merge identity after durable reservation.
+    mergePullRequest: async () => ({ merged: false, message: 'operator_merge_required' }),
     listPullRequestReviews: async (
       input
     ): Promise<{ login: string; state: string; commitId: string }[]> => {

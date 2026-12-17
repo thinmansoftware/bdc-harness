@@ -721,7 +721,12 @@ CREATE TABLE IF NOT EXISTS board_audit_events (
       'manual_initiation_recorded',
       'ce_scope_approval_recorded',
       'ce_scope_approval_revoked',
-      'ce_scope_approval_rejected'
+      'ce_scope_approval_rejected',
+      'operator_merge_authorized',
+      'operator_merge_revoked',
+      'operator_merge_reserved',
+      'operator_merge_verified',
+      'operator_merge_outcome'
     )
   ),
   actor_principal_id TEXT,

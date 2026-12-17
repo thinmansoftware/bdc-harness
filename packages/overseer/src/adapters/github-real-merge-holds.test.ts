@@ -16,6 +16,62 @@ const INPUT = {
   expectedHeadSha: HEAD,
 };
 
+test('operator merge reads the true base ref and the pinned Bot user without an App field', async () => {
+  const base = 'd7c95ace3e12d67cd14ebd91c5861324f24d6914';
+  let liveBase = base;
+  const { octokit, merge } = octokitReturning({
+    labels: [],
+    draft: false,
+    mergeable_state: 'clean',
+    auto_merge: null,
+    // GitHub returns an older PR base SHA; only the actual ref decides.
+    base: {
+      sha: '9299759d' + '0'.repeat(32),
+      ref: 'dev',
+      repo: { full_name: 'thinmansoftware/bdc-harness' },
+    },
+  });
+  octokit.request = async (_route, parameters) => ({
+    data: {
+      name: parameters.branch,
+      commit: { sha: parameters.repo === 'bdc-xo' ? base : liveBase },
+    },
+  });
+  octokit.pulls.listReviews = async () => ({
+    data: [
+      {
+        id: 6269784897,
+        commit_id: HEAD,
+        state: 'APPROVED',
+        submitted_at: '2026-12-16T00:00:00Z',
+        user: { id: 316351793, type: 'Bot', login: 'thinman-overseer[bot]' },
+      },
+    ],
+  });
+  const guarded = {
+    ...INPUT,
+    expectedBase: { ref: 'dev', sha: base },
+    operatorStillAuthorized: async () => true,
+    operatorAuthorizationExpiresAt: Date.now() + 60_000,
+    operatorGovernanceRevision: base,
+    operatorReviewGate: { id: 6269784897, userId: 316351793, login: 'thinman-overseer[bot]' },
+  };
+  const write = createRealMergePullRequest(octokit);
+  expect((await write(guarded)).merged).toBe(true);
+  liveBase = 'f'.repeat(40);
+  expect(await write(guarded)).toEqual({ merged: false, message: 'operator_target_drift' });
+  liveBase = base;
+  expect(
+    (
+      await write({
+        ...guarded,
+        operatorReviewGate: { ...guarded.operatorReviewGate, userId: 15368 },
+      })
+    ).merged
+  ).toBe(false);
+  expect(merge).toHaveBeenCalledTimes(1);
+});
+
 function octokitReturning(data: Record<string, unknown>) {
   const merge = mock(async () => ({ data: { merged: true, sha: 'f'.repeat(40) } }));
   const octokit = {
