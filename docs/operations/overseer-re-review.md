@@ -4,7 +4,7 @@ Work order WO-HARNESS-OVERSEER-REREVIEW-FAILED-HEAD-COMMAND-01 (bdc-xo#5564), ex
 
 ## When to use it
 
-`prompt_too_large` is terminal: a fully composed review prompt over 1,048,576 UTF-8 bytes invokes no model or ladder and is not automatically retried. Exactly the cap is allowed; all diff text (including generated files and binary markers) remains included. Do not re-enqueue an unchanged oversized prompt; resolve its scope through the XO first.
+`prompt_too_large` is terminal: a fully composed review prompt over 1,048,576 UTF-8 bytes invokes no model or ladder and is not automatically retried. Exactly the cap is allowed. Since bdc-xo #6357, an over-cap prompt first leaves out the largest data files (see "Files left out of an over-cap prompt" below); `prompt_too_large` now means the prompt is still over the cap after that. Do not re-enqueue an unchanged oversized prompt; resolve its scope through the XO first.
 
 Bundle exclusion (#6357 B) is OFF by default. It requires a separate XO enable GO and independently admitted immutable `OVERSEER_BUNDLE_PRODUCER_COMMIT` plus `OVERSEER_BUNDLE_EXCLUSION_ENABLED=1`; this runbook is not authorization to set them. The controlled Ubuntu producer uses no cached Bun: Python verifies the pinned official Linux x64 archive SHA256 before extraction/execution, then captures the raw checkout identity and verifies it and the runtime around a dependency-free check, BEFORE installation. Only the exact anchor generator (built-in fs/promises and path imports), root package manifest and Bun configuration are eligible; a changed/non-built-in generator gets no receipt. The receipt explicitly states phase preinstall / dependenciesInstalled false. Installation and ordinary CI, including an ordinary bundle check, follow the receipt; neither can produce a fallback receipt. The identity guard is unchanged and has no mode/path allowlist. Its fresh private HOME and PATH exclude inherited runtimes/config; `HUSKY=0` is an explicit admitted producer delta. XO independently checks the candidate archive pin against official published checksums before admission. Job logs record runner/tool/runtime identities and the producer receipt; a version string is not identity.
 
@@ -73,6 +73,18 @@ One `run_review` message to `overseer-reviewer`:
 After running it, `--show` for the head lists the new row `queued`, then `claimed` within the review queue's normal delay, and the pull request's head (`gh pr view <n> --repo <owner/repo> --json headRefOid`) is unchanged: no close, no reopen, no push.
 
 Tests: `bun test ./scripts/overseer/re-enqueue-review.test.ts` (decision cases on fixture rows; the real Dispatch insert path on a real SQLite store, including the two-at-once case and the premise that a same-head send returns the failed row).
+
+## Files left out of an over-cap prompt (bdc-xo #6357)
+
+When, and only when, the composed review prompt is over the 1,048,576-byte cap, the reviewer leaves files out of the diff, largest first, until it fits:
+
+- Data files always: paths under `fixtures/`, `__fixtures__/` or `__snapshots__/` that are not code, `*.generated.*` files, and json, xml, csv, tsv, snap, svg, txt, lock and map files.
+- Test files (`*.test.*`, `*.spec.*`, `__tests__/`, `tests/`) only with `OVERSEER_OMIT_TESTS_OVER_CAP=1` in the container environment. Off by default; turning it on is a container reconfiguration, done only on the acting XO's ruling, by the same backup, one-line edit, recreate-without-build and readback procedure as `OVERSEER_BUNDLE_RECORD_DIFF_ENABLED` below.
+- Never: source, `.github/`, YAML, SQL, `package.json`, `tsconfig.json` and dotfiles.
+
+Each left-out block is replaced by one line with the path, kind, diff bytes, status, +/- lines and head blob sha. The judge is told it did not read them, the verdict's coverage is forced to `partial`, and the review body ends with an `Excluded from review` list (path, kind, blob, bytes) built by code. A diff that cannot be split into exact per-file blocks, or a prompt still over the cap afterwards, gives `prompt_too_large` as before. The log line is `prompt_files_omitted_over_cap` (with `omitted` and the new `promptBytes`).
+
+Proof for one review: `docker logs archon-app-1 2>&1 | grep prompt_files_omitted_over_cap | grep '"prNumber":<n>'`, and the review body names each excluded file with its blob.
 
 ## After a rebuild: the edge sweep
 
