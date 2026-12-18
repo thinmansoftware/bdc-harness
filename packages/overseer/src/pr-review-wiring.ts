@@ -58,6 +58,7 @@ import {
 import { createJudgeLadderBreaker, recordJudgeRungOutage } from './judge-ladder-health';
 import { CODEX_JUDGE_CLI_VERSION } from './judge-transport';
 import type { PrReviewDeps, PrReviewInput, PrReviewResult } from './pr-review-evaluator';
+import { omittedFilesSummary } from './oversize-diff-omission';
 import type {
   ReviewExecutionContext,
   ReviewExecutionProof,
@@ -1515,6 +1516,7 @@ export function createRealSubmitDeps(
         summary +=
           '\nBundle exclusion unavailable: producer proof missing or untrusted; full diff retained.';
       summary += reviewCoverageSummary(result);
+      summary += omittedFilesSummary(result.omitted_files);
       // #847: the INDETERMINATE reason code travels to the submit receipt as
       // well as the PR body, so the event store says WHY (usage_limit_until,
       // provider_credits_exhausted, auth_expired) without a container probe.

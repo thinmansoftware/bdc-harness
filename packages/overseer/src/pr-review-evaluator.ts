@@ -7,6 +7,12 @@ import { classifyJudgeOutage, type JudgeOutage } from './judge-ladder-health';
 import { conclusionIsPassing, latestAttemptPerCheck } from './pr-review-check-ingest';
 import { createLogger } from '@archon/paths';
 import {
+  omitOversizeFiles,
+  omittedFilesNotice,
+  type DiffFileMeta,
+  type OmittedDiffFile,
+} from './oversize-diff-omission';
+import {
   buildJudgeTransport,
   buildPrReviewTransport,
   describeJudgeModel,
@@ -44,6 +50,29 @@ import {
 let cachedLog: ReturnType<typeof createLogger> | undefined;
 /** Fully composed UTF-8 prompt limit; oversize is terminal, never a transport retry. */
 export const MAX_REVIEW_PROMPT_BYTES = 1_048_576;
+/** Room kept under the cap for the left-out-files notice (about 100 bytes a file). */
+export const OMITTED_NOTICE_RESERVE_BYTES = 64 * 1024;
+
+/**
+ * bdc-xo #6357: test files may also be left out of an over-cap prompt only when
+ * OVERSEER_OMIT_TESTS_OVER_CAP=1 (pending the acting XO's ruling). Data files need no flag.
+ */
+export function omitTestsOverCapEnabled(): boolean {
+  return process.env.OVERSEER_OMIT_TESTS_OVER_CAP === '1';
+}
+
+/** A review that left files out is partial, whatever the model said; the note says why. */
+function omittedCoverageFields(
+  parsed: ParsedReviewVerdict,
+  omitted: readonly OmittedDiffFile[]
+): Pick<PrReviewResult, 'review_coverage' | 'coverage_note' | 'omitted_files'> {
+  const left = `${omitted.length} file(s) left out to fit the prompt cap, listed below`;
+  return {
+    review_coverage: 'partial',
+    coverage_note: parsed.coverage_note ? `${left}; ${parsed.coverage_note}` : left,
+    omitted_files: [...omitted],
+  };
+}
 function getLog(): ReturnType<typeof createLogger> {
   if (!cachedLog) cachedLog = createLogger('overseer.pr-review-evaluator');
   return cachedLog;
@@ -186,6 +215,8 @@ export interface PrReviewResult {
    * gave no newly_relevant reason. They stay blocking; this only makes the miss visible.
    */
   incremental_rule_violation?: string[];
+  /** bdc-xo #6357: files left out of an over-cap prompt; listed in the review body by code. */
+  omitted_files?: OmittedDiffFile[];
 }
 
 export interface PrReviewModelResult {
@@ -228,6 +259,8 @@ export interface PrReviewDeps {
    */
   fetchEvidence(input: PrReviewInput): Promise<{
     diff: string;
+    /** bdc-xo #6357: compare API file list; enables leaving out exact blocks over the cap. */
+    files?: DiffFileMeta[];
     checks: PrReviewCheck[];
     requiredContexts?: string[] | null;
     coverage?: BundleCoverage;
@@ -501,6 +534,8 @@ export function buildReviewPrompt(input: {
   fenceMarker?: () => string;
   /** bdc-xo #7347: the earlier review at another head, for an incremental re-review. */
   priorReview?: PriorReviewContext;
+  /** bdc-xo #6357: names the files left out of an over-cap prompt; placed before the diff. */
+  omittedNotice?: string;
 }): string {
   const scopes = input.bundleRecordScopes ?? [];
   return [
@@ -529,6 +564,7 @@ export function buildReviewPrompt(input: {
     `Required checks (these gate the verdict): ${JSON.stringify(input.checkPartition.gating)}`,
     `Non-required checks (informational only; report a failure as severity note, never blocker or major): ${JSON.stringify(input.checkPartition.nonRequired)}`,
     'Diff:',
+    ...(input.omittedNotice ? [input.omittedNotice] : []),
     ...(input.coverageNotice ? [input.coverageNotice] : []),
     ...(input.bundleProofUnavailable
       ? ['Bundle exclusion unavailable: producer proof missing or untrusted; full diff retained.']
@@ -947,6 +983,7 @@ export async function evaluatePullRequest(
     bundleRecordParseError?: string;
     coverage?: BundleCoverage;
     diff: string;
+    files?: DiffFileMeta[];
     checks: PrReviewCheck[];
     requiredContexts?: string[] | null;
     requiredContextsBlocked?: { reason: string; attempts: number; failureKind: string };
@@ -1056,22 +1093,52 @@ export async function evaluatePullRequest(
     );
   }
   if (priorReview?.head_sha === input.head_sha) priorReview = null;
-  const prompt = buildReviewPrompt({
-    request: input,
-    diff: evidence.diff,
-    checkPartition,
-    acceptanceCriteria,
-    coverageNotice: evidence.coverage?.notice,
-    bundleProofUnavailable: evidence.bundleProofUnavailable,
-    ...(evidence.bundleRecordEvidence !== undefined
-      ? {
-          bundleRecordEvidence: evidence.bundleRecordEvidence,
-          bundleRecordScopes: evidence.bundleRecordScopes ?? [],
-        }
-      : {}),
-    ...(priorReview ? { priorReview } : {}),
-  });
-  const promptBytes = Buffer.byteLength(prompt, 'utf8');
+  const promptFor = (diff: string, omittedNotice?: string): string =>
+    buildReviewPrompt({
+      request: input,
+      diff,
+      ...(omittedNotice ? { omittedNotice } : {}),
+      checkPartition,
+      acceptanceCriteria,
+      coverageNotice: evidence.coverage?.notice,
+      bundleProofUnavailable: evidence.bundleProofUnavailable,
+      ...(evidence.bundleRecordEvidence !== undefined
+        ? {
+            bundleRecordEvidence: evidence.bundleRecordEvidence,
+            bundleRecordScopes: evidence.bundleRecordScopes ?? [],
+          }
+        : {}),
+      ...(priorReview ? { priorReview } : {}),
+    });
+  let prompt = promptFor(evidence.diff);
+  let promptBytes = Buffer.byteLength(prompt, 'utf8');
+  // bdc-xo #6357: over the cap, leave out the largest data (and, when allowed, test) files and
+  // name them; source is never left out. Still over the cap is prompt_too_large as before.
+  let omittedFiles: OmittedDiffFile[] | undefined;
+  if (promptBytes > MAX_REVIEW_PROMPT_BYTES && evidence.files) {
+    const overhead = promptBytes - Buffer.byteLength(evidence.diff, 'utf8');
+    const omission = omitOversizeFiles({
+      diff: evidence.diff,
+      files: evidence.files,
+      budgetBytes: MAX_REVIEW_PROMPT_BYTES - overhead - OMITTED_NOTICE_RESERVE_BYTES,
+      allowTests: omitTestsOverCapEnabled(),
+    });
+    if (omission) {
+      omittedFiles = omission.omitted;
+      prompt = promptFor(omission.diff, omittedFilesNotice(omission.omitted));
+      promptBytes = Buffer.byteLength(prompt, 'utf8');
+      getLog().info(
+        {
+          prNumber: input.pr_number,
+          headSha: input.head_sha,
+          omitted: omission.omitted.length,
+          promptBytes,
+          cap: MAX_REVIEW_PROMPT_BYTES,
+        },
+        'prompt_files_omitted_over_cap'
+      );
+    }
+  }
   if (promptBytes > MAX_REVIEW_PROMPT_BYTES) {
     getLog().warn(
       {
@@ -1237,6 +1304,7 @@ export async function evaluatePullRequest(
         ...(evidence.coverage ? { coverage: evidence.coverage } : {}),
         ...(evidence.bundleProofUnavailable ? { bundleProofUnavailable: true } : {}),
         ...reviewCoverageFields(parsed, priorReview),
+        ...(omittedFiles ? omittedCoverageFields(parsed, omittedFiles) : {}),
       };
     } catch (error) {
       const rungMs = Date.now() - rungStartedAt;
