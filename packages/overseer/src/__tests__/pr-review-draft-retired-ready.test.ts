@@ -1,0 +1,180 @@
+/**
+ * bdc-xo#7524 (Grok review of bdc-harness #1684, finding 1): the review worker retires a row whose
+ * PR is a confirmed draft. That row holds the plain exact-head idempotency key, so before this fix
+ * a ready_for_review delivery for the SAME head returned the retired row and the head was never
+ * reviewed. Runs createRealIngestDeps against a REAL SqliteAdapter, no mocked dispatch DAL, so the
+ * idempotency and repeat_reason_required rules are the real ones.
+ */
+import { afterEach, beforeEach, describe, expect, test as bunTest } from 'bun:test';
+import { createHmac } from 'crypto';
+import { unlinkSync } from 'fs';
+import { join } from 'path';
+import { runWithBoundDatabase } from './isolated-database';
+
+let db: import('@archon/core/db/adapters/sqlite').SqliteAdapter;
+let currentDbPath = '';
+
+function test(name: string, fn: () => Promise<unknown>): void {
+  bunTest(name, () => {
+    if (!db) throw new Error('sqlite adapter was not created');
+    return runWithBoundDatabase(db, () => Promise.resolve(fn()));
+  });
+}
+
+const { SqliteAdapter } = await import('@archon/core/db/adapters/sqlite');
+const { createRealIngestDeps } = await import('../pr-review-wiring.ts');
+const { ingestPullRequestEvent, reviewEnqueueKey } = await import('../pr-review-ingest.ts');
+
+const CONFIG = { webhookSecret: 'draft-retired-secret', reviewerIdentity: 'thinman-overseer[bot]' };
+const HEAD = '4'.repeat(40);
+
+function cleanupDb(path: string): void {
+  for (const suffix of ['', '-wal', '-shm']) {
+    try {
+      unlinkSync(path + suffix);
+    } catch {
+      /* file may not exist */
+    }
+  }
+}
+
+function deliver(action: string, draft: boolean, deliveryId: string) {
+  const payload = JSON.stringify({
+    action,
+    number: 7524,
+    pull_request: {
+      number: 7524,
+      draft,
+      head: { sha: HEAD, ref: 'spec-branch' },
+      base: { ref: 'main', sha: '5'.repeat(40) },
+      user: { login: 'bluedevilcollectibles' },
+    },
+    repository: { name: 'bdc-xo', owner: { login: 'thinmansoftware' } },
+  });
+  const signature =
+    'sha256=' + createHmac('sha256', CONFIG.webhookSecret).update(payload).digest('hex');
+  return ingestPullRequestEvent(
+    { rawBody: payload, signature, eventType: 'pull_request', deliveryId },
+    createRealIngestDeps(CONFIG)
+  );
+}
+
+/** What the review worker writes when it retires a row (review-worker-clock.ts). */
+async function retire(messageId: string, resultBody: Record<string, unknown>): Promise<void> {
+  await db.query(
+    `UPDATE agent_dispatch_messages SET status = 'done', task_outcome = 'succeeded',
+       result_body = $1, completed_at = $2 WHERE id = $3`,
+    [JSON.stringify(resultBody), new Date().toISOString(), messageId]
+  );
+}
+
+async function rowOf(id: string) {
+  const rows = await db.query<{
+    status: string;
+    repeat_reason: string | null;
+    idempotency_key: string;
+  }>('SELECT status, repeat_reason, idempotency_key FROM agent_dispatch_messages WHERE id = $1', [
+    id,
+  ]);
+  return rows.rows[0];
+}
+
+describe('a head retired as a draft is reviewed when the PR is marked ready (real Dispatch)', () => {
+  beforeEach(() => {
+    currentDbPath = join(
+      import.meta.dir,
+      `.test-draft-retired-${Date.now()}-${Math.random().toString(36).slice(2)}.db`
+    );
+    db = new SqliteAdapter(currentDbPath);
+  });
+
+  afterEach(async () => {
+    await db.close();
+    cleanupDb(currentDbPath);
+  });
+
+  test('ready_for_review after a draft-retired row queues a NEW row on the same head', async () => {
+    const first = await deliver('opened', false, 'd-1');
+    expect(first.disposition).toBe('queued');
+    const retiredId = first.messageId as string;
+    await retire(retiredId, { disposition: 'pr_is_draft', reason: 'pr_is_draft_before_judge' });
+
+    const ready = await deliver('ready_for_review', false, 'd-2');
+    expect(ready.disposition).toBe('queued');
+    expect(ready.messageId).toBeDefined();
+    expect(ready.messageId).not.toBe(retiredId);
+    const fresh = await rowOf(ready.messageId as string);
+    expect(fresh?.status).toBe('queued');
+    expect(fresh?.repeat_reason).toBe(`review_after_draft:${retiredId}`);
+    expect(fresh?.idempotency_key.endsWith(`:after-draft:${retiredId}`)).toBe(true);
+
+    // A duplicate delivery of the same ready event is a no-op on the fresh row.
+    const again = await deliver('ready_for_review', false, 'd-3');
+    expect(again.disposition).toBe('duplicate_delivery');
+    expect(again.messageId).toBe(ready.messageId);
+  });
+
+  test('a second draft-and-ready cycle on the same head gets its own fresh row', async () => {
+    const first = await deliver('opened', false, 'c-1');
+    await retire(first.messageId as string, {
+      disposition: 'pr_is_draft',
+      reason: 'pr_is_draft_at_submit',
+    });
+    const second = await deliver('ready_for_review', false, 'c-2');
+    await retire(second.messageId as string, {
+      disposition: 'pr_is_draft',
+      reason: 'pr_is_draft_before_judge',
+    });
+    const third = await deliver('ready_for_review', false, 'c-3');
+    expect(third.disposition).toBe('queued');
+    expect(new Set([first.messageId, second.messageId, third.messageId]).size).toBe(3);
+    expect((await rowOf(third.messageId as string))?.repeat_reason).toBe(
+      `review_after_draft:${second.messageId}`
+    );
+  });
+
+  test('control: a head with a real verdict is still a duplicate (behaviour unchanged)', async () => {
+    const first = await deliver('opened', false, 'r-1');
+    await retire(first.messageId as string, { disposition: 'approved', event: 'APPROVE' });
+    const again = await deliver('ready_for_review', false, 'r-2');
+    expect(again.disposition).toBe('duplicate_delivery');
+    expect(again.messageId).toBe(first.messageId);
+  });
+
+  test('control: a failed draft read (not confirmed) is not treated as a retired draft', async () => {
+    const first = await deliver('opened', false, 'f-1');
+    await retire(first.messageId as string, {
+      disposition: 'pr_is_draft',
+      reason: 'draft_recheck_failed:ECONNRESET',
+    });
+    const again = await deliver('ready_for_review', false, 'f-2');
+    expect(again.disposition).toBe('duplicate_delivery');
+    expect(again.messageId).toBe(first.messageId);
+  });
+});
+
+describe('reviewEnqueueKey', () => {
+  const ref = { owner: 'o', repo: 'r', prNumber: 1, headSha: HEAD };
+  const work = (messageId: string, headSha: string, draftRetired?: boolean) => ({
+    messageId,
+    headSha,
+    status: 'done' as const,
+    verdict: null,
+    verdictId: null,
+    isAutoRereview: false,
+    headCiGreen: false,
+    ...(draftRetired ? { draftRetired: true } : {}),
+  });
+
+  bunTest('plain key when no row on this head was retired as a draft', () => {
+    const key = reviewEnqueueKey(ref, [work('a', HEAD), work('b', 'other', true)]);
+    expect(key.afterDraftOf).toBeNull();
+    expect(key.idempotencyKey).toBe(`pr-review:o/r#1@${HEAD}`);
+  });
+
+  bunTest('names the newest draft-retired row on this head', () => {
+    const key = reviewEnqueueKey(ref, [work('new', HEAD, true), work('old', HEAD, true)]);
+    expect(key.afterDraftOf).toBe('new');
+    expect(key.idempotencyKey).toBe(`pr-review:o/r#1@${HEAD}:after-draft:new`);
+  });
+});

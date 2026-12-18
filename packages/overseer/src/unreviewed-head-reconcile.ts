@@ -68,7 +68,7 @@ import { createRealOctokitClient, fetchAllOpenPullRequests } from './adapters/gi
 import type { RealGitHubOctokitLike } from './adapters/github-real-deps.ts';
 import { resolveDiscoveryRepos } from './merge-candidate-discovery';
 import type { DiscoveryRepoTarget } from './merge-candidate-discovery.ts';
-import { reviewCorrelationId, reviewIdempotencyKey } from './pr-review-ingest';
+import { reviewCorrelationId, reviewEnqueueKey } from './pr-review-ingest';
 import type { IngestDeps } from './pr-review-ingest.ts';
 import { createRealIngestDeps } from './pr-review-wiring';
 import type { ReviewRouteConfig } from './pr-review-wiring.ts';
@@ -320,13 +320,14 @@ export async function runUnreviewedHeadReconcilePass(
     }
     try {
       // Any overseer-reviewer row at this exact head, in any status, means a
-      // review was requested here. Leave it alone.
+      // review was requested here. Leave it alone. A row retired as a confirmed
+      // draft formed no review, so it does not count (bdc-xo#7524).
       const prior = await deps.listPriorReviewWork({
         owner: pr.owner,
         repo: pr.repo,
         prNumber: pr.prNumber,
       });
-      if (prior.some(work => work.headSha === pr.headSha)) {
+      if (prior.some(work => work.headSha === pr.headSha && work.draftRetired !== true)) {
         summary.already_requested += 1;
         continue;
       }
@@ -383,7 +384,7 @@ export async function runUnreviewedHeadReconcilePass(
 
       const enqueued = await deps.enqueueReviewWork({
         correlationId: reviewCorrelationId(pr),
-        idempotencyKey: reviewIdempotencyKey(pr),
+        idempotencyKey: reviewEnqueueKey(pr, prior).idempotencyKey,
         owner: pr.owner,
         repo: pr.repo,
         prNumber: pr.prNumber,

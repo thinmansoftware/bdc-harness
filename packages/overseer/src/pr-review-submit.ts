@@ -646,7 +646,8 @@ export async function runAndSubmitReview(
   // NO REVIEW ON A DRAFT (WO-HARNESS-MERGE-GATES-01 Amendment 1). The draft check at ingest
   // (pr-review-ingest.ts) reads the webhook payload when the review is QUEUED; a PR drafted while the
   // review waited would otherwise receive it. Re-read here, after both head gates and before EVERY
-  // submit below. A draft, or a draft state that cannot be read, submits nothing and defers.
+  // submit below. A draft submits nothing and the worker retires the row (isConfirmedDraftOutcome);
+  // a draft state that cannot be read submits nothing and is deferred.
   if (deps.isDraft) {
     let draft: boolean;
     try {

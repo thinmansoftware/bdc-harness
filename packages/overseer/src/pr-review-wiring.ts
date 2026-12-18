@@ -64,6 +64,7 @@ import type {
   ReviewerVerdict,
   SubmitDeps,
 } from './pr-review-submit.ts';
+import { isConfirmedDraftOutcome } from './pr-review-submit';
 import { PR_DISCOVERY_RUN_ID_PREFIX } from './merge-candidate-discovery';
 import {
   countPriorRemediationAttempts,
@@ -533,6 +534,27 @@ export function reviewSubjectKey(owner: string, repo: string, prNumber: number):
  * receipts carry that ties them to a pull request, which is what makes the
  * fallback below possible.
  */
+/**
+ * True when the review worker retired this row because its PR was a confirmed draft (bdc-xo#7524):
+ * status done, result_body `{disposition: 'pr_is_draft', reason: <confirmed draft reason>}`. No
+ * review was formed, so the row does not make its head "already reviewed" or "already requested".
+ */
+export function isDraftRetiredReviewRow(message: {
+  status: string;
+  result_body: string | null;
+}): boolean {
+  if (message.status !== 'done' || !message.result_body) return false;
+  try {
+    const parsed = JSON.parse(message.result_body) as { disposition?: unknown; reason?: unknown };
+    return isConfirmedDraftOutcome({
+      disposition: parsed.disposition as never,
+      reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
+    });
+  } catch {
+    return false;
+  }
+}
+
 export function reviewCorrelationPrefix(owner: string, repo: string, prNumber: number): string {
   return `pr-review:${owner}/${repo}#${prNumber}@`;
 }
@@ -1070,6 +1092,7 @@ export function createRealIngestDeps(config: ReviewRouteConfig): IngestDeps {
             // automatic re-reviews. See AUTO_REREVIEW_REASON_PREFIX.
             isAutoRereview: isAutoRereviewReason(message.repeat_reason),
             headCiGreen: body?.headCiGreen === true,
+            ...(isDraftRetiredReviewRow(message) ? { draftRetired: true } : {}),
           };
         })
         .filter((work): work is PriorReviewWork => work.headSha !== '');
@@ -1116,8 +1139,11 @@ export function createRealIngestDeps(config: ReviewRouteConfig): IngestDeps {
         recipient: REVIEW_RECIPIENT,
         subject_key: subjectKey,
       });
+      // A row retired as a confirmed draft formed no review (bdc-xo#7524); the review after it is new.
       const alreadyExisted = prior.some(
-        message => parseReviewWorkBody(message.body)?.headSha === input.headSha
+        message =>
+          parseReviewWorkBody(message.body)?.headSha === input.headSha &&
+          !isDraftRetiredReviewRow(message)
       );
       const message = await dispatch.createAuthenticatedMessage(
         { kind: 'system', sender: REVIEW_SENDER },
