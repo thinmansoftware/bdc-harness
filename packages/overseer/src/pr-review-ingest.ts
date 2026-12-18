@@ -103,6 +103,11 @@ export interface PriorReviewWork {
   isAutoRereview: boolean;
   /** CI on this row's exact head was terminal and green when it was queued. */
   headCiGreen: boolean;
+  /**
+   * The worker retired this row because the PR was a confirmed draft (bdc-xo#7524). No review was
+   * formed on its head, so it must not count as "already reviewed" or "already requested" there.
+   */
+  draftRetired?: boolean;
 }
 
 /**
@@ -547,6 +552,35 @@ export function reviewIdempotencyKey(input: {
   return reviewCorrelationId(input);
 }
 
+/**
+ * The enqueue key for a review of this exact head, given the prior rows (newest-first).
+ *
+ * bdc-xo#7524: the worker retires a row whose PR is a confirmed draft. That row holds the plain
+ * exact-head key, so re-using it on ready_for_review would return the retired row and the head would
+ * never be reviewed. When the head has a draft-retired row, the key names the NEWEST one, so:
+ * - the first delivery after the draft creates a fresh row;
+ * - a duplicate delivery returns that same fresh row (idempotent);
+ * - a second draft-and-ready cycle on the same head gets a key of its own.
+ * `afterDraftOf` is the retired row the new key is derived from, or null for the plain key.
+ */
+export function reviewEnqueueKey(
+  input: { owner: string; repo: string; prNumber: number; headSha: string },
+  prior: readonly PriorReviewWork[]
+): { idempotencyKey: string; afterDraftOf: string | null } {
+  const base = reviewIdempotencyKey(input);
+  const retired = prior.find(work => work.headSha === input.headSha && work.draftRetired === true);
+  if (!retired) return { idempotencyKey: base, afterDraftOf: null };
+  return {
+    idempotencyKey: `${base}:after-draft:${retired.messageId}`,
+    afterDraftOf: retired.messageId,
+  };
+}
+
+/** repeat_reason for the first review after a draft-retired row (Dispatch requires one). */
+export function buildAfterDraftReason(retiredMessageId: string): string {
+  return `review_after_draft:${retiredMessageId}`;
+}
+
 function isReviewableAction(action: string | undefined): action is ReviewablePrAction {
   return (REVIEWABLE_PR_ACTIONS as readonly string[]).includes(action ?? '');
 }
@@ -804,7 +838,9 @@ export async function ingestPullRequestEvent(
   if (breaker && exhaustion) {
     breaker.park({
       correlationId,
-      idempotencyKey: reviewIdempotencyKey({ owner, repo, prNumber, headSha }),
+      // The same key a live enqueue would use, so a head retired as a draft is not recovered onto
+      // its own retired row (bdc-xo#7524).
+      idempotencyKey: reviewEnqueueKey({ owner, repo, prNumber, headSha }, prior).idempotencyKey,
       owner,
       repo,
       prNumber,
@@ -1003,11 +1039,16 @@ export async function ingestPullRequestEvent(
     }
   }
 
-  // Queue durable work bound to this EXACT head.
+  // Queue durable work bound to this EXACT head. A head whose earlier row was retired as a draft
+  // gets a fresh key and a repeat reason, so marking the PR ready reviews it (bdc-xo#7524).
+  const enqueueKey = reviewEnqueueKey({ owner, repo, prNumber, headSha }, prior);
+  if (enqueueKey.afterDraftOf && !repeatReason) {
+    repeatReason = buildAfterDraftReason(enqueueKey.afterDraftOf);
+  }
   try {
     const enqueued = await deps.enqueueReviewWork({
       correlationId,
-      idempotencyKey: reviewIdempotencyKey({ owner, repo, prNumber, headSha }),
+      idempotencyKey: enqueueKey.idempotencyKey,
       owner,
       repo,
       prNumber,

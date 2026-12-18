@@ -28,9 +28,9 @@
  * `judge_ladder_exhausted_until:<iso>` ingest receipt and the hourly notice,
  * and an `operator_request:ladder_restored` run_review row is the hand path.
  *
- * PURE: no IO. The operator message and the re-enqueue are injected.
+ * PURE: no IO. The operator message, the prior-row read and the re-enqueue are injected.
  */
-import type { IngestDeps } from './pr-review-ingest';
+import { reviewEnqueueKey, type IngestDeps } from './pr-review-ingest';
 import { supportedPrReviewLadder } from './judge-transport';
 
 export type JudgeOutageKind =
@@ -334,7 +334,8 @@ export function createJudgeLadderBreaker(options: JudgeLadderBreakerOptions): Ju
  * for the next pass.
  */
 export async function recoverParkedJudgeHeads(
-  deps: Pick<IngestDeps, 'enqueueReviewWork' | 'recordReceipt'>,
+  deps: Pick<IngestDeps, 'enqueueReviewWork' | 'recordReceipt'> &
+    Partial<Pick<IngestDeps, 'listPriorReviewWork'>>,
   ladder: readonly string[],
   now: Date = new Date()
 ): Promise<{ recovered: string[]; stillParked: number }> {
@@ -346,9 +347,23 @@ export async function recoverParkedJudgeHeads(
   for (const head of [...parked.values()]) {
     let messageId: string;
     try {
+      // The key stored at park time can be stale: the head's row may have been retired as a draft
+      // after it was parked (park keeps the first key per head). Re-derive it from the rows as they
+      // are now, so recovery never lands on a retired row and drops the head (bdc-xo#7524). A failed
+      // read leaves the head parked for the next pass.
+      const idempotencyKey = deps.listPriorReviewWork
+        ? reviewEnqueueKey(
+            head,
+            await deps.listPriorReviewWork({
+              owner: head.owner,
+              repo: head.repo,
+              prNumber: head.prNumber,
+            })
+          ).idempotencyKey
+        : head.idempotencyKey;
       const enqueued = await deps.enqueueReviewWork({
         correlationId: head.correlationId,
-        idempotencyKey: head.idempotencyKey,
+        idempotencyKey,
         owner: head.owner,
         repo: head.repo,
         prNumber: head.prNumber,

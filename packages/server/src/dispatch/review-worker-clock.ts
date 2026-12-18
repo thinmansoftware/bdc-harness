@@ -83,6 +83,7 @@ import {
   type ReviewRouteConfig,
 } from '@archon/overseer/pr-review-wiring';
 import {
+  isConfirmedDraftOutcome,
   runAndSubmitReview,
   submitIncomplete,
   type ReviewWorkItem,
@@ -621,9 +622,37 @@ export async function tickReviewWorkerClock(
           });
           continue;
         }
-        // PR IS A DRAFT (WO-HARNESS-MERGE-GATES-01 Amendment 1) is non-terminal: no review was submitted
-        // on the draft and nothing about the verdict is lost. Deferred with the checks-pending backoff,
-        // never retired; ready_for_review also queues a fresh review.
+        // PR IS A DRAFT (WO-HARNESS-MERGE-GATES-01 Amendment 1). A CONFIRMED draft is TERMINAL
+        // (bdc-xo#7524): deferring it re-ran the judge every two minutes with no end and spent a
+        // reviewer run each time. The row is retired done with the draft reason, nothing is posted
+        // on the PR, and ready_for_review queues a fresh review when the PR leaves draft. Only a
+        // failed draft read (not proof of a draft) is still deferred, below.
+        if (isConfirmedDraftOutcome(outcome)) {
+          (deps.logger ?? log).warn(
+            {
+              messageId: claimed.id,
+              owner: work.owner,
+              repo: work.repo,
+              prNumber: work.prNumber,
+              headSha: work.headSha,
+              reason: outcome.reason,
+            },
+            'overseer_review_pr_is_draft_retired'
+          );
+          await deps.postResult({
+            id: claimed.id,
+            worker_id: REVIEW_WORKER_ID,
+            fencing_token: claimed.fencing_token,
+            status: 'done',
+            task_outcome: 'succeeded',
+            result_body: JSON.stringify({
+              disposition: outcome.disposition,
+              reason: outcome.reason,
+              note: 'draft, not posted: ready_for_review queues a fresh review',
+            }),
+          });
+          continue;
+        }
         if (outcome.disposition === 'pr_is_draft') {
           const deferUntil = new Date(Date.now() + CHECKS_PENDING_BACKOFF_MS).toISOString();
           (deps.logger ?? log).warn(

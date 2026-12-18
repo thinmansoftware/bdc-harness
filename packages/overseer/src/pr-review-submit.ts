@@ -219,12 +219,35 @@ export type SubmitDisposition =
   | 'rate_limited'
   | 'review_incomplete'
   /**
-   * NON-TERMINAL (WO-HARNESS-MERGE-GATES-01 Amendment 1). The PR is a draft at submit time (or its
-   * draft state could not be read), so NO review is submitted: a review queued before the PR was
-   * drafted must not land on the draft (comicstoreos-provisioner PR 112, 2026-11-13). Deferred like
-   * `checks_pending`; nothing is retired, and ready_for_review queues a fresh review.
+   * WO-HARNESS-MERGE-GATES-01 Amendment 1: the PR is a draft (or its draft state could not be
+   * read), so NO review is submitted -- a review queued before the PR was drafted must not land on
+   * the draft (comicstoreos-provisioner PR 112, 2026-11-13). A CONFIRMED draft (reason
+   * `pr_is_draft_before_judge` or `pr_is_draft_at_submit`, see isConfirmedDraftOutcome) is TERMINAL:
+   * the worker retires the row and ready_for_review queues a fresh review under the after-draft key
+   * (bdc-xo#7524). A failed draft read (`draft_recheck_failed:*`) is not proof and stays deferred.
    */
   | 'pr_is_draft';
+
+/** A draft read as true before the judge ran: no reviewer call was made. */
+export const DRAFT_BEFORE_JUDGE_REASON = 'pr_is_draft_before_judge';
+/** A draft read as true at submit (drafted while the judge ran): the verdict is not posted. */
+export const DRAFT_AT_SUBMIT_REASON = 'pr_is_draft_at_submit';
+
+/**
+ * True when a `pr_is_draft` outcome is a CONFIRMED draft (bdc-xo#7524). The worker retires such a
+ * row instead of deferring it: a draft does not stop being a draft on a two-minute clock, so a
+ * deferral re-ran the judge every two minutes with no end. When the PR is marked ready, the
+ * ready_for_review event queues a fresh review, so retiring loses nothing. A failed draft read
+ * (`draft_recheck_failed:*`) is not confirmed and stays a deferral.
+ */
+export function isConfirmedDraftOutcome(
+  outcome: Pick<SubmitOutcome, 'disposition' | 'reason'>
+): boolean {
+  return (
+    outcome.disposition === 'pr_is_draft' &&
+    (outcome.reason === DRAFT_BEFORE_JUDGE_REASON || outcome.reason === DRAFT_AT_SUBMIT_REASON)
+  );
+}
 
 export interface SubmitOutcome {
   disposition: SubmitDisposition;
@@ -469,6 +492,31 @@ export async function runAndSubmitReview(
     });
   }
 
+  // DRAFT BEFORE THE JUDGE (bdc-xo#7524, 7836510442). Ingest skips drafts, but an operator-forced
+  // run_review reaches here without ingest. Judging a draft spends a reviewer run on a verdict that
+  // can never be posted, so a confirmed draft stops here: no judge call, nothing submitted, and the
+  // worker retires the row (isConfirmedDraftOutcome). A failed read is not proof of a draft, so it
+  // falls through; the submit-time re-read below still guards the post.
+  if (deps.isDraft) {
+    let draftBeforeJudge = false;
+    try {
+      draftBeforeJudge = await deps.isDraft({
+        owner: work.owner,
+        repo: work.repo,
+        prNumber: work.prNumber,
+      });
+    } catch (error) {
+      const rateLimit = classifyRateLimitError(error);
+      if (rateLimit) return rateLimitedOutcome(deps, work, 'draft_recheck', rateLimit);
+    }
+    if (draftBeforeJudge) {
+      return finish(deps, work, work.headSha, {
+        disposition: 'pr_is_draft',
+        reason: DRAFT_BEFORE_JUDGE_REASON,
+      });
+    }
+  }
+
   let verdict: ReviewerVerdict;
   try {
     verdict = await deps.runReviewer(work);
@@ -600,7 +648,8 @@ export async function runAndSubmitReview(
   // NO REVIEW ON A DRAFT (WO-HARNESS-MERGE-GATES-01 Amendment 1). The draft check at ingest
   // (pr-review-ingest.ts) reads the webhook payload when the review is QUEUED; a PR drafted while the
   // review waited would otherwise receive it. Re-read here, after both head gates and before EVERY
-  // submit below. A draft, or a draft state that cannot be read, submits nothing and defers.
+  // submit below. A draft submits nothing and the worker retires the row (isConfirmedDraftOutcome);
+  // a draft state that cannot be read submits nothing and is deferred.
   if (deps.isDraft) {
     let draft: boolean;
     try {
@@ -616,7 +665,7 @@ export async function runAndSubmitReview(
     if (draft) {
       return finish(deps, work, work.headSha, {
         disposition: 'pr_is_draft',
-        reason: 'pr_is_draft_at_submit',
+        reason: DRAFT_AT_SUBMIT_REASON,
       });
     }
   }

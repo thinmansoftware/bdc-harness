@@ -207,4 +207,97 @@ describe('unreviewed-head reconcile against a real SqliteAdapter', () => {
       )
     ).toHaveLength(1);
   });
+  // bdc-xo#7524: a head whose only row was retired as a confirmed draft has had no review. Once the
+  // PR is out of draft, the backstop must request one (a fresh key), and only once.
+  test('a head retired as a draft is not already_requested: reconcile requests it once', async () => {
+    const ingestDeps = {
+      ...createRealIngestDeps(CONFIG),
+      fetchPullRequestMergeability: async () => ({ mergeableState: 'clean' }),
+    };
+    const payload = JSON.stringify({
+      action: 'opened',
+      number: PR_NUMBER,
+      pull_request: {
+        number: PR_NUMBER,
+        draft: false,
+        head: { sha: NEW_HEAD, ref: 'spec' },
+        base: { ref: 'dev', sha: 'd'.repeat(40) },
+        user: { login: 'bluedevilcollectibles' },
+      },
+      repository: { name: REPO, owner: { login: OWNER } },
+    });
+    const seeded = await ingestPullRequestEvent(
+      {
+        rawBody: payload,
+        signature: sign(payload, CONFIG.webhookSecret),
+        eventType: 'pull_request',
+        deliveryId: 'reconcile-draft-retired-seed',
+      },
+      ingestDeps
+    );
+    expect(seeded.disposition).toBe('queued');
+    // What the review worker writes when the PR turned out to be a draft.
+    await db.query(
+      `UPDATE agent_dispatch_messages SET status = 'done', task_outcome = 'succeeded',
+         result_body = $1, completed_at = $2 WHERE id = $3`,
+      [
+        JSON.stringify({ disposition: 'pr_is_draft', reason: 'pr_is_draft_before_judge' }),
+        new Date().toISOString(),
+        seeded.messageId,
+      ]
+    );
+
+    const deps = createRealUnreviewedHeadReconcileDeps(CONFIG, {
+      ingestDeps,
+      listOpenPullRequests: async () => [
+        {
+          owner: OWNER,
+          repo: REPO,
+          prNumber: PR_NUMBER,
+          title: 'spec, now ready',
+          draft: false,
+          headSha: NEW_HEAD,
+          headRef: 'spec',
+          baseRef: 'dev',
+          baseSha: 'd'.repeat(40),
+          author: 'bluedevilcollectibles',
+          updatedAt: new Date(Date.now() - 5 * 60_000).toISOString(),
+        },
+      ],
+    });
+    const options = {
+      repos: [{ owner: OWNER, repo: REPO }],
+      dryRun: false,
+      logger: { info: () => {}, warn: () => {} },
+    };
+    const first = await startUnreviewedHeadReconcileClock(CONFIG, {
+      deps,
+      intervalMinutes: 60,
+      options,
+    });
+    stopUnreviewedHeadReconcileClock();
+    expect(first?.enqueued).toBe(1);
+    expect(first?.already_requested).toBe(0);
+
+    const second = await startUnreviewedHeadReconcileClock(CONFIG, {
+      deps,
+      intervalMinutes: 60,
+      options,
+    });
+    stopUnreviewedHeadReconcileClock();
+    expect(second?.enqueued).toBe(0);
+    expect(second?.already_requested).toBe(1);
+
+    const queued = (
+      await db.query<{ idempotency_key: string; status: string }>(
+        `SELECT idempotency_key, status FROM agent_dispatch_messages
+         WHERE recipient = $1 AND task_type = 'run_review' AND status = 'queued'`,
+        [REVIEW_RECIPIENT]
+      )
+    ).rows;
+    expect(queued).toHaveLength(1);
+    expect(queued[0]?.idempotency_key).toBe(
+      `pr-review:${OWNER}/${REPO}#${PR_NUMBER}@${NEW_HEAD}:after-draft:${seeded.messageId}`
+    );
+  });
 });
