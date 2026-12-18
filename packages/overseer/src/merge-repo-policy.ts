@@ -51,6 +51,11 @@ export const DEFAULT_MERGE_REPO_POLICY: MergeRepoPolicy = Object.freeze({
   'thinmansoftware/bdc-xo': Object.freeze({
     main: Object.freeze({ unattended: true, docsOnly: 'merge' }),
   }),
+  // cgc-pool#32, chair comment 7586602027: main is a source merge. Releases and activation
+  // require their own authorization and are not performed by a merge to main.
+  'thinmansoftware/cgc-pool': Object.freeze({
+    main: Object.freeze({ unattended: true, docsOnly: 'skip' }),
+  }),
   // Merging main deploys the Vercel production project shopops-pull-list (bdc-xo#5469).
   'thinmansoftware/bdc-shopify-app': Object.freeze({
     main: Object.freeze({ unattended: false, docsOnly: 'skip' }),
