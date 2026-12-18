@@ -11,6 +11,8 @@ import type {
   SendQueryOptions,
 } from '../../types';
 
+import { getOpenRouterMinimaxRefusal } from '../../openrouter-guard';
+
 import { PI_CAPABILITIES } from './capabilities';
 import { parsePiConfig } from './config';
 import { parsePiModelRef } from './model-ref';
@@ -235,6 +237,13 @@ export class PiProvider implements IAgentProvider {
       throw new Error(
         `Invalid Pi model ref: '${modelRef}'. Expected format '<pi-provider-id>/<model-id>' (e.g. 'google/gemini-2.5-pro').`
       );
+    }
+
+    // Refuse the requested route before reading Pi auth or creating a session.
+    const policyModel = parsed.provider === 'minimax' ? modelRef : parsed.modelId;
+    if (parsed.provider === 'minimax' || parsed.provider === 'openrouter') {
+      const refusal = getOpenRouterMinimaxRefusal(policyModel, modelRef);
+      if (refusal) throw new Error(refusal);
     }
 
     // 2. Build AuthStorage + ModelRegistry. Both `create()` calls read from

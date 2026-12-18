@@ -54,3 +54,20 @@ export function getOpenRouterXaiRefusal(
   if (!XAI_MODEL.test(normalized) && !BARE_GROK_MODEL.test(normalized)) return null;
   return `${OPENROUTER_XAI_REFUSED_CODE}: ${OPENROUTER_XAI_REFUSED_REASON}`;
 }
+
+export const OPENROUTER_MINIMAX_REFUSED_CODE = 'openrouter_minimax_refused';
+
+export const OPENROUTER_PROVIDER_IGNORE = [
+  'minimax',
+  'novita',
+  'streamlake',
+  'atlas-cloud',
+] as const;
+
+const MINIMAX_MODEL = /(^|[/~])minimax\//;
+
+export function getOpenRouterMinimaxRefusal(model: string, requestModel = model): string | null {
+  const normalized = model.trim().toLowerCase();
+  if (!MINIMAX_MODEL.test(normalized) && normalized !== 'openrouter/auto') return null;
+  return `${OPENROUTER_MINIMAX_REFUSED_CODE}: Model "${requestModel}" is denied by harness security policy.`;
+}
