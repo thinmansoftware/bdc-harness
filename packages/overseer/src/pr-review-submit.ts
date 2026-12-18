@@ -219,10 +219,12 @@ export type SubmitDisposition =
   | 'rate_limited'
   | 'review_incomplete'
   /**
-   * NON-TERMINAL (WO-HARNESS-MERGE-GATES-01 Amendment 1). The PR is a draft at submit time (or its
-   * draft state could not be read), so NO review is submitted: a review queued before the PR was
-   * drafted must not land on the draft (comicstoreos-provisioner PR 112, 2026-11-13). Deferred like
-   * `checks_pending`; nothing is retired, and ready_for_review queues a fresh review.
+   * WO-HARNESS-MERGE-GATES-01 Amendment 1: the PR is a draft (or its draft state could not be
+   * read), so NO review is submitted -- a review queued before the PR was drafted must not land on
+   * the draft (comicstoreos-provisioner PR 112, 2026-11-13). A CONFIRMED draft (reason
+   * `pr_is_draft_before_judge` or `pr_is_draft_at_submit`, see isConfirmedDraftOutcome) is TERMINAL:
+   * the worker retires the row and ready_for_review queues a fresh review under the after-draft key
+   * (bdc-xo#7524). A failed draft read (`draft_recheck_failed:*`) is not proof and stays deferred.
    */
   | 'pr_is_draft';
 

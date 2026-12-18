@@ -133,6 +133,69 @@ describe('a head retired as a draft is reviewed when the PR is marked ready (rea
     );
   });
 
+  // Grok re-check finding 1: with the judge ladder exhausted, ready_for_review PARKS the head
+  // instead of enqueuing it. The parked key must be the after-draft key, or recovery would enqueue
+  // onto the retired row (an idempotency hit) and drop the head.
+  test('a head parked by the judge-ladder breaker after a draft is recovered onto a NEW row', async () => {
+    const first = await deliver('opened', false, 'p-1');
+    const retiredId = first.messageId as string;
+    await retire(retiredId, { disposition: 'pr_is_draft', reason: 'pr_is_draft_at_submit' });
+
+    const parked: {
+      idempotencyKey: string;
+      correlationId: string;
+      baseRef: string;
+      author: string;
+    }[] = [];
+    const deps = {
+      ...createRealIngestDeps(CONFIG),
+      judgeLadderBreaker: {
+        check: () => ({ rungs: [], until: 'unknown' }),
+        park: (head: (typeof parked)[number]) => {
+          parked.push(head);
+        },
+        notify: async () => false,
+      },
+    };
+    const payload = JSON.stringify({
+      action: 'ready_for_review',
+      number: 7524,
+      pull_request: {
+        number: 7524,
+        draft: false,
+        head: { sha: HEAD, ref: 'spec-branch' },
+        base: { ref: 'main', sha: '5'.repeat(40) },
+        user: { login: 'bluedevilcollectibles' },
+      },
+      repository: { name: 'bdc-xo', owner: { login: 'thinmansoftware' } },
+    });
+    const signature =
+      'sha256=' + createHmac('sha256', CONFIG.webhookSecret).update(payload).digest('hex');
+    const blocked = await ingestPullRequestEvent(
+      { rawBody: payload, signature, eventType: 'pull_request', deliveryId: 'p-2' },
+      deps
+    );
+    expect(blocked.disposition).toBe('blocked');
+    expect(parked).toHaveLength(1);
+    expect(parked[0]?.idempotencyKey.endsWith(`:after-draft:${retiredId}`)).toBe(true);
+
+    // What recoverParkedJudgeHeads sends once the ladder is open again.
+    const recovered = await deps.enqueueReviewWork({
+      correlationId: parked[0]!.correlationId,
+      idempotencyKey: parked[0]!.idempotencyKey,
+      owner: 'thinmansoftware',
+      repo: 'bdc-xo',
+      prNumber: 7524,
+      headSha: HEAD,
+      baseRef: parked[0]!.baseRef,
+      author: parked[0]!.author,
+      repeatReason: `judge_ladder_recovered:${HEAD}`,
+      headCiGreen: false,
+    });
+    expect(recovered.messageId).not.toBe(retiredId);
+    expect((await rowOf(recovered.messageId))?.status).toBe('queued');
+  });
+
   test('control: a head with a real verdict is still a duplicate (behaviour unchanged)', async () => {
     const first = await deliver('opened', false, 'r-1');
     await retire(first.messageId as string, { disposition: 'approved', event: 'APPROVE' });

@@ -838,7 +838,9 @@ export async function ingestPullRequestEvent(
   if (breaker && exhaustion) {
     breaker.park({
       correlationId,
-      idempotencyKey: reviewIdempotencyKey({ owner, repo, prNumber, headSha }),
+      // The same key a live enqueue would use, so a head retired as a draft is not recovered onto
+      // its own retired row (bdc-xo#7524).
+      idempotencyKey: reviewEnqueueKey({ owner, repo, prNumber, headSha }, prior).idempotencyKey,
       owner,
       repo,
       prNumber,
