@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { describe, expect, test } from 'bun:test';
 import {
   buildReviewPrompt,
   evaluatePullRequest,
@@ -14,7 +14,7 @@ import {
   type DiffFileMeta,
 } from '../oversize-diff-omission';
 
-// bdc-xo #6357: an over-cap prompt leaves out the largest data (and, when allowed, test) files,
+// bdc-xo #6357 stage 1: an over-cap prompt leaves out the largest test-data and generated data files,
 // names each with its head blob sha, and still reaches a determinate verdict.
 
 const HEAD = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -99,29 +99,43 @@ function deps(
   };
 }
 
-afterEach(() => {
-  delete process.env.OVERSEER_OMIT_TESTS_OVER_CAP;
-});
-
 describe('#6357 omittableKind', () => {
-  test('data, test and always-reviewed paths', () => {
+  test('only test-data and generated data files are data', () => {
     expect(omittableKind(FIXTURE)).toBe('data');
     expect(omittableKind('tests/fixtures/clz-absolute-batch-2026-06-12.xml')).toBe('data');
-    expect(omittableKind('packages/workflows/src/defaults/bundled-defaults.generated.ts')).toBe(
-      'data'
-    );
-    expect(omittableKind('src/data/catalog.CSV')).toBe('data');
-    expect(omittableKind(TEST_FILE)).toBe('test');
-    expect(omittableKind('src/__tests__/a.ts')).toBe('test');
-    expect(omittableKind(SOURCE)).toBeNull();
-    expect(omittableKind('src/test/fixtures/helper.ts')).toBe('test');
-    expect(omittableKind('src/fixtures/loader.ts')).toBeNull();
-    expect(omittableKind('.github/workflows/ci.yml')).toBeNull();
-    expect(omittableKind('.github/data.json')).toBeNull();
+    expect(omittableKind('src/__snapshots__/view.snap')).toBe('data');
+    expect(omittableKind('src/data/catalog.generated.json')).toBe('data');
+  });
+
+  test('an extension alone never makes a file data (acting XO 7849536057)', () => {
+    expect(omittableKind('src/data/catalog.csv')).toBeNull();
+    expect(omittableKind('src/i18n/en.json')).toBeNull();
+    expect(omittableKind('vercel.json')).toBeNull();
+    expect(omittableKind('data.json')).toBeNull();
+    expect(omittableKind('apps/web/vercel.json')).toBeNull();
     expect(omittableKind('package.json')).toBeNull();
-    expect(omittableKind('apps/web/tsconfig.json')).toBeNull();
-    expect(omittableKind('migrations/001.sql')).toBeNull();
-    expect(omittableKind('.archon/workflows/lane.yaml')).toBeNull();
+    expect(omittableKind('src/test/fixtures/package.json')).toBeNull();
+    expect(omittableKind('src/test/fixtures/package-lock.json')).toBeNull();
+    expect(omittableKind('apps/web/tsconfig.build.json')).toBeNull();
+    expect(omittableKind('src/test/fixtures/app.config.json')).toBeNull();
+    expect(omittableKind('src/test/fixtures/settings.json')).toBeNull();
+    expect(omittableKind('src/test/fixtures/.eslintrc.json')).toBeNull();
+    expect(omittableKind('.github/fixtures/data.json')).toBeNull();
+    expect(omittableKind('supabase/migrations/fixtures/seed.json')).toBeNull();
+    expect(omittableKind('deploy/fixtures/hosts.json')).toBeNull();
+    expect(omittableKind('infra/fixtures/plan.json')).toBeNull();
+    expect(omittableKind('config/fixtures/x.json')).toBeNull();
+  });
+
+  test('source, tests and generated code are never data', () => {
+    expect(omittableKind(SOURCE)).toBeNull();
+    expect(omittableKind(TEST_FILE)).toBeNull();
+    expect(omittableKind('src/test/fixtures/helper.ts')).toBeNull();
+    expect(
+      omittableKind('packages/workflows/src/defaults/bundled-defaults.generated.ts')
+    ).toBeNull();
+    expect(omittableKind('src/test/fixtures/lane.yaml')).toBeNull();
+    expect(omittableKind('src/test/fixtures/seed.sql')).toBeNull();
   });
 });
 
@@ -192,7 +206,6 @@ describe('#6357 over-cap prompt leaves out the generated fixture', () => {
       diff: perFileDiff(list),
       files: list,
       budgetBytes: 900_000,
-      allowTests: false,
     });
     expect(out?.omitted.map(entry => entry.path)).toEqual([FIXTURE]);
     expect(out?.diff).toContain('src/test/fixtures/small.json\n@@');
@@ -218,7 +231,7 @@ describe('#6357 what is never left out', () => {
     expect(result.omitted_files).toBeUndefined();
   });
 
-  test('test files stay in unless OVERSEER_OMIT_TESTS_OVER_CAP=1', async () => {
+  test('a large test file is never left out: still prompt_too_large, model not called', async () => {
     const bigTest: DiffFileMeta = {
       filename: TEST_FILE,
       patch: `@@ -0,0 +1 @@\n+${'t'.repeat(1_100_000)}`,
@@ -227,22 +240,72 @@ describe('#6357 what is never left out', () => {
     };
     const list = [bigTest];
     const seen: string[] = [];
-    const off = await evaluatePullRequest(
+    const result = await evaluatePullRequest(
       input,
       deps({ diff: perFileDiff(list), files: list }, seen)
     );
-    expect(off.error).toMatch(/^prompt_too_large:/);
+    expect(result.error).toMatch(/^prompt_too_large:/);
+    expect(result.omitted_files).toBeUndefined();
     expect(seen).toHaveLength(0);
+  });
 
-    process.env.OVERSEER_OMIT_TESTS_OVER_CAP = '1';
-    const on = await evaluatePullRequest(
+  test('a changed vercel.json stays in the prompt beside a large fixture', async () => {
+    const vercel: DiffFileMeta = {
+      filename: 'vercel.json',
+      patch: '@@ -1,3 +1,3 @@\n {\n-  "cleanUrls": false\n+  "cleanUrls": true\n }',
+      status: 'modified',
+      sha: 'ffffffffffffffffffffffffffffffffffffffff',
+      additions: 1,
+      deletions: 1,
+    };
+    const appVercel: DiffFileMeta = { ...vercel, filename: 'apps/web/vercel.json' };
+    for (const config of [vercel, appVercel]) {
+      const list = files(1_100_000, [config]);
+      const seen: string[] = [];
+      const result = await evaluatePullRequest(
+        input,
+        deps({ diff: perFileDiff(list), files: list }, seen)
+      );
+      expect(seen).toHaveLength(1);
+      expect(seen[0]).toContain(`--- ${config.filename}\n@@ -1,3 +1,3 @@`);
+      expect(seen[0]).toContain('+  "cleanUrls": true');
+      expect(seen[0]).not.toContain('FIXTURE_CONTENT');
+      expect(result.omitted_files?.map(entry => entry.path)).toEqual([FIXTURE]);
+    }
+  });
+
+  test('a large config file is never left out, even when that is the only way to fit', async () => {
+    const bigConfig: DiffFileMeta = {
+      filename: 'apps/web/vercel.json',
+      patch: `@@ -0,0 +1 @@\n+${'{"source":"/a","destination":"/b"},'.repeat(30_000)}`,
+      status: 'modified',
+      sha: 'ffffffffffffffffffffffffffffffffffffffff',
+    };
+    const list = files(1_100_000, [bigConfig]);
+    const seen: string[] = [];
+    const result = await evaluatePullRequest(
       input,
       deps({ diff: perFileDiff(list), files: list }, seen)
     );
-    expect(on.verdict).toBe('APPROVE');
-    expect(on.omitted_files).toEqual([
-      expect.objectContaining({ path: TEST_FILE, kind: 'test', blobSha: TEST_BLOB }),
-    ]);
+    // The fixture alone is left out, the config stays, the prompt is still over: no model call.
+    expect(seen).toHaveLength(0);
+    expect(result.error).toMatch(/^prompt_too_large:/);
+  });
+
+  test('a rename from a never-left-out path into fixtures stays in', () => {
+    const moved: DiffFileMeta = {
+      filename: 'src/test/fixtures/seed.json',
+      previous_filename: 'supabase/migrations/seed.json',
+      patch: `@@ -1 +1 @@\n-old\n+${'m'.repeat(200_000)}`,
+      status: 'renamed',
+      sha: SOURCE_BLOB,
+    };
+    const out = omitOversizeFiles({
+      diff: perFileDiff([moved]),
+      files: [moved],
+      budgetBytes: 1000,
+    });
+    expect(out).toBeNull();
   });
 
   test('a diff that cannot be split exactly is left whole (prompt_too_large)', async () => {
@@ -276,7 +339,6 @@ describe('#6357 what is never left out', () => {
       diff: perFileDiff([removed]),
       files: [removed],
       budgetBytes: 1000,
-      allowTests: false,
     });
     expect(out?.omitted[0]).toEqual(
       expect.objectContaining({ blobSha: 'none', status: 'removed' })

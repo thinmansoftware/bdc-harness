@@ -53,14 +53,6 @@ export const MAX_REVIEW_PROMPT_BYTES = 1_048_576;
 /** Room kept under the cap for the left-out-files notice (about 100 bytes a file). */
 export const OMITTED_NOTICE_RESERVE_BYTES = 64 * 1024;
 
-/**
- * bdc-xo #6357: test files may also be left out of an over-cap prompt only when
- * OVERSEER_OMIT_TESTS_OVER_CAP=1 (pending the acting XO's ruling). Data files need no flag.
- */
-export function omitTestsOverCapEnabled(): boolean {
-  return process.env.OVERSEER_OMIT_TESTS_OVER_CAP === '1';
-}
-
 /** A review that left files out is partial, whatever the model said; the note says why. */
 function omittedCoverageFields(
   parsed: ParsedReviewVerdict,
@@ -1112,8 +1104,9 @@ export async function evaluatePullRequest(
     });
   let prompt = promptFor(evidence.diff);
   let promptBytes = Buffer.byteLength(prompt, 'utf8');
-  // bdc-xo #6357: over the cap, leave out the largest data (and, when allowed, test) files and
-  // name them; source is never left out. Still over the cap is prompt_too_large as before.
+  // bdc-xo #6357 stage 1: over the cap, leave out the largest test-data and generated data files
+  // and name them; source, tests and config are never left out. Still over the cap is
+  // prompt_too_large as before.
   let omittedFiles: OmittedDiffFile[] | undefined;
   if (promptBytes > MAX_REVIEW_PROMPT_BYTES && evidence.files) {
     const overhead = promptBytes - Buffer.byteLength(evidence.diff, 'utf8');
@@ -1121,7 +1114,6 @@ export async function evaluatePullRequest(
       diff: evidence.diff,
       files: evidence.files,
       budgetBytes: MAX_REVIEW_PROMPT_BYTES - overhead - OMITTED_NOTICE_RESERVE_BYTES,
-      allowTests: omitTestsOverCapEnabled(),
     });
     if (omission) {
       omittedFiles = omission.omitted;
