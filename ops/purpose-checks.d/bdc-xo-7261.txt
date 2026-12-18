@@ -1,0 +1,4 @@
+# bdc-xo 7261 (Taskmaster blocker reports route to the product coordinator mailbox), added 2026-12-07.
+# Format: name|path-in-container|fixed-string|min-count (bdc-xo scripts/harness/README-rebuild.md)
+coordinator_routes_env|/app/packages/server/src/dispatch/duty-officer-clock.ts|export const COORDINATOR_ROUTES_ENV = 'DUTY_OFFICER_COORDINATOR_ROUTES_JSON';|1
+blocker_report_route|/app/packages/server/src/dispatch/duty-officer-clock.ts|const route = await resolveBlockerReportRoute(deps, claimed);|1
