@@ -353,9 +353,9 @@ describe('review worker clock', () => {
     expect(deps.postResult).not.toHaveBeenCalled();
   });
 
-  // WO-HARNESS-MERGE-GATES-01 Amendment 1: a PR that is a draft at submit time gets no review, and the
-  // item is DEFERRED, never retired (pr_is_draft is non-terminal like checks_pending).
-  test('defers (never posts) a pr_is_draft item with a future defer_until', async () => {
+  // bdc-xo#7524: a CONFIRMED draft is TERMINAL. Deferring it re-ran the judge every two minutes with
+  // no end. The row is retired done with the draft reason; nothing is posted on the PR.
+  test('retires (never defers) a confirmed pr_is_draft item, and never judges it twice', async () => {
     const warnings: Array<{ data: Record<string, unknown>; message: string }> = [];
     const deps = fakeDeps([message('drafted', 'exact-head')], () => ({
       disposition: 'pr_is_draft',
@@ -363,23 +363,102 @@ describe('review worker clock', () => {
     }));
     deps.logger = { warn: (data, logMessage) => warnings.push({ data, message: logMessage }) };
 
-    const before = Date.now();
+    await tickReviewWorkerClock(CONFIG, deps);
     await tickReviewWorkerClock(CONFIG, deps);
 
+    expect(deps.runAndSubmitReview).toHaveBeenCalledTimes(1);
+    expect(deps.deferMessage).not.toHaveBeenCalled();
+    expect(deps.postResult).toHaveBeenCalledTimes(1);
+    expect(deps.postResult).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'drafted',
+        fencing_token: 1,
+        status: 'done',
+        task_outcome: 'succeeded',
+      })
+    );
+    const posted = (deps.postResult as ReturnType<typeof mock>).mock.calls[0]?.[0] as {
+      result_body: string;
+    };
+    expect(JSON.parse(posted.result_body)).toEqual(
+      expect.objectContaining({ disposition: 'pr_is_draft', reason: 'pr_is_draft_at_submit' })
+    );
+    expect(warnings).toEqual([
+      expect.objectContaining({
+        message: 'overseer_review_pr_is_draft_retired',
+        data: expect.objectContaining({ messageId: 'drafted', reason: 'pr_is_draft_at_submit' }),
+      }),
+    ]);
+  });
+
+  // A failed draft read is not proof of a draft: it stays a deferral (WO-HARNESS-MERGE-GATES-01
+  // Amendment 1), so a transient GitHub error never retires a review of a ready PR.
+  test('still defers a pr_is_draft item whose draft read failed', async () => {
+    const deps = fakeDeps([message('unread', 'exact-head')], () => ({
+      disposition: 'pr_is_draft',
+      reason: 'draft_recheck_failed:ECONNRESET',
+    }));
+    const before = Date.now();
+    await tickReviewWorkerClock(CONFIG, deps);
     expect(deps.deferMessage).toHaveBeenCalledTimes(1);
     const deferArg = (deps.deferMessage as ReturnType<typeof mock>).mock.calls[0]?.[0] as {
       id: string;
       defer_until: string;
     };
-    expect(deferArg.id).toBe('drafted');
+    expect(deferArg.id).toBe('unread');
     expect(new Date(deferArg.defer_until).getTime()).toBeGreaterThan(before);
-    expect(warnings).toEqual([
-      expect.objectContaining({
-        message: 'overseer_review_pr_is_draft_deferred',
-        data: expect.objectContaining({ messageId: 'drafted', reason: 'pr_is_draft_at_submit' }),
-      }),
-    ]);
     expect(deps.postResult).not.toHaveBeenCalled();
+  });
+
+  // STOP CONDITION (bdc-xo#7524, 7836510442): a forced run_review on a draft makes at most ONE judge
+  // call and leaves ZERO queued retry rows. Driven through the real runAndSubmitReview.
+  describe('forced run_review on a draft (real runAndSubmitReview)', () => {
+    function draftDeps(draftReads: boolean[]) {
+      let judgeCalls = 0;
+      const submitted: unknown[] = [];
+      const submitDeps: SubmitDeps = {
+        reviewerIdentity: CONFIG.reviewerIdentity,
+        runReviewer: async () => {
+          judgeCalls += 1;
+          return { approved: true, summary: 'ok', reviewedHeadSha: 'exact-head' };
+        },
+        submitReview: async input => {
+          submitted.push(input);
+          return { submitted: true };
+        },
+        currentHeadSha: async () => 'exact-head',
+        isDraft: async () => draftReads.shift() ?? true,
+        recordReceipt: async () => {},
+      };
+      const deps = fakeDeps([message('forced', 'exact-head')]);
+      deps.runAndSubmitReview = mock(runAndSubmitReview);
+      deps.createSubmitDeps = mock(() => submitDeps);
+      return { deps, submitted, judgeCalls: () => judgeCalls };
+    }
+
+    for (const [name, reads, expectedJudgeCalls] of [
+      ['already a draft when claimed', [true], 0],
+      ['drafted while the judge ran', [false, true], 1],
+    ] as const) {
+      test(name, async () => {
+        const h = draftDeps([...reads]);
+        // Three ticks: the old loop would have judged on every one of them.
+        await tickReviewWorkerClock(CONFIG, h.deps);
+        await tickReviewWorkerClock(CONFIG, h.deps);
+        await tickReviewWorkerClock(CONFIG, h.deps);
+        expect(h.judgeCalls()).toBe(expectedJudgeCalls);
+        expect(h.judgeCalls()).toBeLessThanOrEqual(1);
+        // Zero retry rows: never deferred back to the queue.
+        expect(h.deps.deferMessage).not.toHaveBeenCalled();
+        expect(h.deps.releaseMessage).not.toHaveBeenCalled();
+        // One terminal result, and nothing posted on the draft PR.
+        expect(h.deps.postResult).toHaveBeenCalledTimes(1);
+        expect(h.deps.postResult).toHaveBeenCalledWith(
+          expect.objectContaining({ id: 'forced', status: 'done' })
+        );
+        expect(h.submitted).toHaveLength(0);
+      });
+    }
   });
 
   test('logs no_checks_reported when a checks-pending outcome has no names', async () => {

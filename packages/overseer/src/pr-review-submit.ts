@@ -226,6 +226,27 @@ export type SubmitDisposition =
    */
   | 'pr_is_draft';
 
+/** A draft read as true before the judge ran: no reviewer call was made. */
+export const DRAFT_BEFORE_JUDGE_REASON = 'pr_is_draft_before_judge';
+/** A draft read as true at submit (drafted while the judge ran): the verdict is not posted. */
+export const DRAFT_AT_SUBMIT_REASON = 'pr_is_draft_at_submit';
+
+/**
+ * True when a `pr_is_draft` outcome is a CONFIRMED draft (bdc-xo#7524). The worker retires such a
+ * row instead of deferring it: a draft does not stop being a draft on a two-minute clock, so a
+ * deferral re-ran the judge every two minutes with no end. When the PR is marked ready, the
+ * ready_for_review event queues a fresh review, so retiring loses nothing. A failed draft read
+ * (`draft_recheck_failed:*`) is not confirmed and stays a deferral.
+ */
+export function isConfirmedDraftOutcome(
+  outcome: Pick<SubmitOutcome, 'disposition' | 'reason'>
+): boolean {
+  return (
+    outcome.disposition === 'pr_is_draft' &&
+    (outcome.reason === DRAFT_BEFORE_JUDGE_REASON || outcome.reason === DRAFT_AT_SUBMIT_REASON)
+  );
+}
+
 export interface SubmitOutcome {
   disposition: SubmitDisposition;
   reason?: string;
@@ -469,6 +490,31 @@ export async function runAndSubmitReview(
     });
   }
 
+  // DRAFT BEFORE THE JUDGE (bdc-xo#7524, 7836510442). Ingest skips drafts, but an operator-forced
+  // run_review reaches here without ingest. Judging a draft spends a reviewer run on a verdict that
+  // can never be posted, so a confirmed draft stops here: no judge call, nothing submitted, and the
+  // worker retires the row (isConfirmedDraftOutcome). A failed read is not proof of a draft, so it
+  // falls through; the submit-time re-read below still guards the post.
+  if (deps.isDraft) {
+    let draftBeforeJudge = false;
+    try {
+      draftBeforeJudge = await deps.isDraft({
+        owner: work.owner,
+        repo: work.repo,
+        prNumber: work.prNumber,
+      });
+    } catch (error) {
+      const rateLimit = classifyRateLimitError(error);
+      if (rateLimit) return rateLimitedOutcome(deps, work, 'draft_recheck', rateLimit);
+    }
+    if (draftBeforeJudge) {
+      return finish(deps, work, work.headSha, {
+        disposition: 'pr_is_draft',
+        reason: DRAFT_BEFORE_JUDGE_REASON,
+      });
+    }
+  }
+
   let verdict: ReviewerVerdict;
   try {
     verdict = await deps.runReviewer(work);
@@ -616,7 +662,7 @@ export async function runAndSubmitReview(
     if (draft) {
       return finish(deps, work, work.headSha, {
         disposition: 'pr_is_draft',
-        reason: 'pr_is_draft_at_submit',
+        reason: DRAFT_AT_SUBMIT_REASON,
       });
     }
   }
