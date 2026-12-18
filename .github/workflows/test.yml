@@ -205,6 +205,16 @@ jobs:
         run: bun test packages/core/src/db/taskmaster-fire-cap.postgres.test.ts
       - name: CE scope approvals PostgreSQL integration
         run: bun test packages/core/src/db/board-scope-approvals.postgres.test.ts
+      - name: Overseer staging turns on disposable PostgreSQL 17
+        env:
+          OVERSEER_CONTROL_PLANE_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/overseer_staging_test
+        run: |
+          set -euo pipefail
+          test "$OVERSEER_CONTROL_PLANE_TEST_DATABASE_URL" = 'postgresql://postgres:postgres@127.0.0.1:5432/overseer_staging_test'
+          psql -X -v ON_ERROR_STOP=1 'postgresql://postgres:postgres@127.0.0.1:5432/postgres' -c 'CREATE DATABASE overseer_staging_test'
+          psql -X -v ON_ERROR_STOP=1 "$OVERSEER_CONTROL_PLANE_TEST_DATABASE_URL" -f migrations/037_overseer_control_plane.sql
+          psql -X -v ON_ERROR_STOP=1 "$OVERSEER_CONTROL_PLANE_TEST_DATABASE_URL" -f migrations/072_overseer_staging_turns.sql
+          bun test packages/core/src/db/overseer-control-plane.postgres.test.ts
 
   docker-build:
     if: github.event_name != 'schedule'
