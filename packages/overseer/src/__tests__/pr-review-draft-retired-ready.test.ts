@@ -24,6 +24,12 @@ function test(name: string, fn: () => Promise<unknown>): void {
 const { SqliteAdapter } = await import('@archon/core/db/adapters/sqlite');
 const { createRealIngestDeps } = await import('../pr-review-wiring.ts');
 const { ingestPullRequestEvent, reviewEnqueueKey } = await import('../pr-review-ingest.ts');
+const {
+  createJudgeLadderBreaker,
+  recordJudgeRungOutage,
+  recoverParkedJudgeHeads,
+  resetJudgeLadderHealth,
+} = await import('../judge-ladder-health.ts');
 
 const CONFIG = { webhookSecret: 'draft-retired-secret', reviewerIdentity: 'thinman-overseer[bot]' };
 const HEAD = '4'.repeat(40);
@@ -89,6 +95,7 @@ describe('a head retired as a draft is reviewed when the PR is marked ready (rea
   });
 
   afterEach(async () => {
+    resetJudgeLadderHealth();
     await db.close();
     cleanupDb(currentDbPath);
   });
@@ -194,6 +201,69 @@ describe('a head retired as a draft is reviewed when the PR is marked ready (rea
     });
     expect(recovered.messageId).not.toBe(retiredId);
     expect((await rowOf(recovered.messageId))?.status).toBe('queued');
+  });
+
+  // Grok round-3 finding: park keeps the FIRST key per head. A head parked under the plain key
+  // before its row was retired as a draft must still be recovered onto a new row. Real breaker,
+  // real recovery, real Dispatch.
+  test('real breaker: parked before the draft retire, recovered onto a NEW after-draft row', async () => {
+    const t0 = new Date();
+    let clock = t0;
+    const ladder = ['codex', 'grok'];
+    const breaker = createJudgeLadderBreaker({
+      ladder,
+      now: () => clock,
+      sendOperatorMessage: async () => {},
+    });
+    const deps = { ...createRealIngestDeps(CONFIG), judgeLadderBreaker: breaker };
+    const send = (action: string, id: string) => {
+      const payload = JSON.stringify({
+        action,
+        number: 7524,
+        pull_request: {
+          number: 7524,
+          draft: false,
+          head: { sha: HEAD, ref: 'spec-branch' },
+          base: { ref: 'main', sha: '5'.repeat(40) },
+          user: { login: 'bluedevilcollectibles' },
+        },
+        repository: { name: 'bdc-xo', owner: { login: 'thinmansoftware' } },
+      });
+      const signature =
+        'sha256=' + createHmac('sha256', CONFIG.webhookSecret).update(payload).digest('hex');
+      return ingestPullRequestEvent(
+        { rawBody: payload, signature, eventType: 'pull_request', deliveryId: id },
+        deps
+      );
+    };
+
+    // 1. Queued while the ladder is healthy.
+    const first = await send('opened', 'rb-1');
+    expect(first.disposition).toBe('queued');
+    const retiredId = first.messageId as string;
+    // 2. Every rung goes out (no stated retry: believed for the 60-minute TTL).
+    for (const rung of ladder) {
+      recordJudgeRungOutage(rung, { kind: 'auth_expired', code: 'auth_expired' }, t0);
+    }
+    // 3. A redelivery parks the head under the PLAIN key (its row is not retired yet).
+    expect((await send('reopened', 'rb-2')).disposition).toBe('blocked');
+    // 4. The worker retires the row as a draft.
+    await retire(retiredId, { disposition: 'pr_is_draft', reason: 'pr_is_draft_at_submit' });
+    // 5. ready_for_review during the outage: blocked, and park keeps the first (plain) key.
+    expect((await send('ready_for_review', 'rb-3')).disposition).toBe('blocked');
+    // 6. The ladder opens again and recovery runs with the real ingest deps.
+    clock = new Date(t0.getTime() + 2 * 60 * 60 * 1000);
+    const outcome = await recoverParkedJudgeHeads(deps, ladder, clock);
+    expect(outcome.recovered).toHaveLength(1);
+    const queued = (
+      await db.query<{ id: string; idempotency_key: string }>(
+        `SELECT id, idempotency_key FROM agent_dispatch_messages
+         WHERE task_type = 'run_review' AND status = 'queued'`
+      )
+    ).rows;
+    expect(queued).toHaveLength(1);
+    expect(queued[0]?.id).not.toBe(retiredId);
+    expect(queued[0]?.idempotency_key.endsWith(`:after-draft:${retiredId}`)).toBe(true);
   });
 
   test('control: a head with a real verdict is still a duplicate (behaviour unchanged)', async () => {
