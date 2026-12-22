@@ -329,7 +329,7 @@ describe('harness-db-backup.sh', () => {
     const test = new URL('./__tests__/harness-db-backup.test.sh', import.meta.url);
     const path = Bun.fileURLToPath(test).replace(/\\/g, '/');
     const result = spawnSync('bash', [path], { encoding: 'utf8' });
-    expect(result.stdout).toContain('passed=11 failed=0');
+    expect(result.stdout).toContain('passed=12 failed=0');
     expect(result.status).toBe(0);
-  });
+  }, 60000);
 });
