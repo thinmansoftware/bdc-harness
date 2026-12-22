@@ -38,12 +38,19 @@ log() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*" | tee -a "$LOG"; }
 # not prove a worktree is abandoned. The process check matches on the
 # <owner>/<repo>/worktrees/<lane>/<name> suffix so it also catches processes in
 # the container, whose paths differ from the host path.
+# The directory must itself be a linked worktree in `git worktree list`. A worktree
+# created directly under worktrees/ (no lane folder) otherwise has each of its
+# subfolders treated as a worktree: on 2026-11-15 that deleted the scripts/ folder of
+# a live checkout (bdc-xo#4025). The first entry is the main checkout, which is a
+# clone and not a worktree, so it never counts. If git cannot answer, keep it.
 is_abandoned() {
-  local wt="$1" suffix pid cwd st
+  local wt="$1" suffix pid cwd st list
+  suffix="${wt#"$WORKSPACES_ROOT"/}"
+  list=$(docker exec -u appuser "$CONTAINER" git -C "$CWT_ROOT/$suffix" worktree list --porcelain 2>/dev/null) || { echo "git-worktree-list-failed"; return 1; }
+  grep '^worktree ' <<<"$list" | tail -n +2 | grep -xF "worktree $CWT_ROOT/$suffix" >/dev/null || { echo "not-a-worktree"; return 1; }
   if [ -n "$(find "$wt" -mmin "-$((STAGING_MAX_AGE_DAYS * 1440))" -print -quit 2>/dev/null)" ]; then
     echo "recent-file"; return 1
   fi
-  suffix="${wt#"$WORKSPACES_ROOT"/}"
   for pid in /proc/[0-9]*; do
     cwd=$(readlink "$pid/cwd" 2>/dev/null) || continue
     case "$cwd" in */"$suffix"|*/"$suffix"/*) echo "process ${pid#/proc/}"; return 1;; esac

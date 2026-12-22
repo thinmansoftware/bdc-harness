@@ -9,7 +9,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -103,6 +103,62 @@ for (const { file, rootVar, daysVar } of SCRIPTS) {
     });
   });
 }
+
+/**
+ * The real worktree sweep of cauldron-disk-cleanup.sh (is_abandoned plus the loop that
+ * calls `sudo rm -rf`), lifted out of the script and run against real git worktrees.
+ */
+function runSweep(): { status: number; out: string } {
+  const source = readFileSync(new URL('./cauldron-disk-cleanup.sh', import.meta.url), 'utf8');
+  const start = source.indexOf('for repo_worktrees in ');
+  const end = source.indexOf('\ndone\n', start);
+  if (start < 0 || end < 0) throw new Error('worktree sweep loop not found');
+  const script = [
+    'WORKSPACES_ROOT="$1"',
+    'STAGING_MAX_AGE_DAYS=3',
+    'CONTAINER=test',
+    'CWT_ROOT="$1"',
+    'DRY_RUN=0',
+    'log() { echo "$*"; }',
+    'docker() { shift 4; "$@"; }',
+    'sudo() { "$@"; }',
+    extractGuard('cauldron-disk-cleanup.sh'),
+    'find "$1" -exec touch -h -d "10 days ago" {} +',
+    source.slice(start, end + 6),
+  ].join('\n');
+  const result = spawnSync('bash', ['-c', script, 'sweep', root.replace(/\\/g, '/')], {
+    encoding: 'utf8',
+    env: { ...process.env, MSYS_NO_PATHCONV: '1' },
+  });
+  return { status: result.status ?? -1, out: result.stdout + result.stderr };
+}
+
+describe('cauldron-disk-cleanup.sh worktree sweep', () => {
+  it('removes a stale worktree but no folder of a worktree that has no lane folder', () => {
+    const src = join(root, 'owner', 'repo', 'source');
+    mkdirSync(join(src, 'scripts'));
+    writeFileSync(join(src, 'scripts', 'a.sh'), 'echo a\n');
+    git(src, 'add', '.');
+    git(src, 'commit', '-q', '-m', 'scripts');
+    const noLane = join(root, 'owner', 'repo', 'worktrees', 'no-lane-checkout');
+    git(src, 'worktree', 'add', '-q', '-b', 'no-lane', noLane);
+
+    const r = runSweep();
+    expect(existsSync(join(noLane, 'scripts', 'a.sh'))).toBe(true);
+    expect(r.out).toContain('no-lane-checkout/scripts (not-a-worktree)');
+    expect(existsSync(wt)).toBe(false);
+  });
+
+  it('keeps a standalone clone, which is not a linked worktree', () => {
+    const src = join(root, 'owner', 'repo', 'source');
+    const clone = join(root, 'owner', 'repo', 'worktrees', 'archon', 'clone');
+    git(src, 'clone', '-q', src, clone);
+
+    const r = runSweep();
+    expect(existsSync(join(clone, 'README.md'))).toBe(true);
+    expect(r.out).toContain('archon/clone (not-a-worktree)');
+  });
+});
 
 /**
  * prune_rollback_pins (cauldron-disk-cleanup.sh): the real function is lifted out
