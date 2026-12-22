@@ -60,6 +60,9 @@ jobs:
       - name: Host cleanup deletion guards
         run: bun test --timeout 30000 ./scripts/host/cleanup-guards.test.ts
 
+      - name: Harness database backup script
+        run: bash scripts/host/__tests__/harness-db-backup.test.sh
+
       - name: Overseer operator commands
         run: bun test --timeout 30000 ./scripts/overseer/re-enqueue-review.test.ts
 
