@@ -266,3 +266,14 @@ describe('cauldron-disk-cleanup.sh prune_rollback_pins', () => {
     expect(r.rmi).not.toContain('archon:rollback-20261102-0100');
   });
 });
+
+describe('harness-db-backup.sh', () => {
+  it('passes its own shell tests', () => {
+    // CI runs this file; the workflow itself is pinned byte for byte.
+    const test = new URL('./__tests__/harness-db-backup.test.sh', import.meta.url);
+    const path = Bun.fileURLToPath(test).replace(/\\/g, '/');
+    const result = spawnSync('bash', [path], { encoding: 'utf8' });
+    expect(result.stdout).toContain('passed=11 failed=0');
+    expect(result.status).toBe(0);
+  });
+});
