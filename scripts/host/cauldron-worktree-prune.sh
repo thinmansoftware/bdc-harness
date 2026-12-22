@@ -40,12 +40,17 @@ log() {
 # The process check matches on the <owner>/<repo>/worktrees/archon/<name> suffix,
 # so it also catches processes inside the container, whose paths differ from the
 # host path.
+# The directory must itself be a linked worktree in `git worktree list`. A standalone
+# clone named thread-* or task-* can hold unpushed commits, so it is kept. The first
+# entry is the main checkout and never counts. If git cannot answer, keep it.
 is_abandoned() {
-  local wt="$1" suffix pid cwd
+  local wt="$1" suffix pid cwd list
+  suffix="${wt#"$WTROOT"/}"
+  list=$(docker exec -u appuser "$CONTAINER" git -C "$CWT_ROOT/$suffix" worktree list --porcelain 2>/dev/null) || { echo "git-worktree-list-failed"; return 1; }
+  grep '^worktree ' <<<"$list" | tail -n +2 | grep -xF "worktree $CWT_ROOT/$suffix" >/dev/null || { echo "not-a-worktree"; return 1; }
   if [ -n "$(find "$wt" -mmin "-$((RETENTION_DAYS * 1440))" -print -quit 2>/dev/null)" ]; then
     echo "recent-file"; return 1
   fi
-  suffix="${wt#"$WTROOT"/}"
   for pid in /proc/[0-9]*; do
     cwd=$(readlink "$pid/cwd" 2>/dev/null) || continue
     case "$cwd" in */"$suffix"|*/"$suffix"/*) echo "process ${pid#/proc/}"; return 1;; esac

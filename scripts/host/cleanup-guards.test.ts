@@ -101,6 +101,14 @@ for (const { file, rootVar, daysVar } of SCRIPTS) {
         reason: 'uncommitted-changes',
       });
     });
+
+    it('keeps a clean, idle clone, which can hold unpushed commits', () => {
+      const src = join(root, 'owner', 'repo', 'source');
+      wt = join(root, 'owner', 'repo', 'worktrees', 'archon', 'thread-clone');
+      git(src, 'clone', '-q', src, wt);
+      expect(git(wt, 'status', '--porcelain')).toBe('');
+      expect(runGuard(file, rootVar, daysVar)).toEqual({ status: 1, reason: 'not-a-worktree' });
+    });
   });
 }
 
