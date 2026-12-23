@@ -540,9 +540,13 @@ describe('executeWorkflow run_authority gate', () => {
         if (entry.isDirectory()) {
           if (entry.name !== 'node_modules' && entry.name !== 'dist') walk(path);
         } else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) {
-          // The name anywhere but its own file: a call, an import or an alias.
+          // The name or its module anywhere but its own file: a call, an import, a re-export.
           if (entry.name === 'dag-executor.ts') continue;
-          if (/\bexecuteDagWorkflow\b/.test(readFileSync(path, 'utf8'))) {
+          if (
+            /\bexecuteDagWorkflow\b|['"][^'"]*\/dag-executor(\.ts)?['"]/.test(
+              readFileSync(path, 'utf8')
+            )
+          ) {
             callers.push(path.slice(packages.length + 1).replaceAll('\\', '/'));
           }
         }

@@ -11,8 +11,8 @@ run_authority:
 ```
 
 - **Why:** old files in product repos push and merge to production branches with no work order behind them.
-- **Which starts:** all of them. The API, the dashboard, Telegram and other chat, the CLI, and every resume or approval reach workflow nodes only through that function. A test in `executor-preamble.test.ts` fails if another way in is added.
-- **What the person sees:** `Workflow refused: run_authority_required: workflow '<name>' does not declare run_authority with required: true, so it may not start`. A pending row the dispatcher made is marked failed. A paused, waiting or running row is left as it is.
+- **Which starts:** all of them. The API, the dashboard, Telegram and other chat, the CLI, and every resume or approval reach workflow nodes only through that function. A test in `executor-preamble.test.ts` fails if another file names the node runner or imports its module.
+- **What the person sees:** `Workflow refused: run_authority_required: workflow '<name>' does not declare run_authority with required: true, so it may not start`. A pending row the dispatcher made is marked failed. The check itself changes no other row, but approving or resuming a paused run marks it failed first and then the start is refused, and for a background run the reason goes only to its worker conversation. A run waiting on a provider stays `waiting_provider` and is not woken again. So before a rebuild, list `paused` and `waiting_provider` runs of files without the block and cancel them. There were none on 2026-12-23.
 - **To run such a workflow again:** add the block in a reviewed change. There is no switch and no list of exceptions.
 
 ## What this turned off (event store read 2026-12-22)
