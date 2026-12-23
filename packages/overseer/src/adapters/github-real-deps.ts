@@ -77,6 +77,7 @@ import {
   type GeneratedFixtureReceiptPin,
   type GeneratedFixtureReview,
 } from '../generated-fixture-diff';
+import type { DiffFileMeta } from '../oversize-diff-omission';
 
 const log = createLogger('overseer/github-real-deps');
 
@@ -408,6 +409,10 @@ export interface RealGitHubOctokitLike {
           status?: string;
           previous_filename?: string;
           changes?: number;
+          /** Head blob sha (bdc-xo #6357 omission record). */
+          sha?: string;
+          additions?: number;
+          deletions?: number;
         }[];
       };
     }>;
@@ -547,6 +552,8 @@ export interface ExactHeadPullRequestEvidence {
   bundleRecordParseError?: string;
   coverage?: BundleCoverage;
   diff: string;
+  /** bdc-xo #6357: the compare API file list, so an over-cap prompt can leave out exact blocks. */
+  files?: DiffFileMeta[];
   checks: { name: string; status: string; conclusion: string | null }[];
   /**
    * Required status-check contexts enforced on the PR's base branch.
@@ -1136,6 +1143,15 @@ export function createRealFetchExactHeadPullRequestEvidence(
         : {}),
       ...(noChecksBlocked ? { requiredContextsBlocked: noChecksBlocked } : {}),
       diff,
+      files: files.map(file => ({
+        filename: file.filename,
+        ...(typeof file.patch === 'string' ? { patch: file.patch } : {}),
+        ...(file.status ? { status: file.status } : {}),
+        ...(file.previous_filename ? { previous_filename: file.previous_filename } : {}),
+        ...(file.sha ? { sha: file.sha } : {}),
+        ...(typeof file.additions === 'number' ? { additions: file.additions } : {}),
+        ...(typeof file.deletions === 'number' ? { deletions: file.deletions } : {}),
+      })),
       ...(coverage ? { coverage } : {}),
       ...(bundleProofUnavailable ? { bundleProofUnavailable } : {}),
       ...(bundleRunPending ? { bundleRunPending } : {}),
