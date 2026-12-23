@@ -185,9 +185,9 @@ describe('the merge function refuses a base whose protection is off or unreadabl
       message: 'base_protection_off',
     },
     {
-      name: 'protected but not enabled',
+      name: 'protected by rulesets only, where classic protection reads not enabled',
       data: { name: 'dev', protected: true, protection: { enabled: false } },
-      message: 'base_protection_off',
+      message: null,
     },
     { name: 'no protected field', data: { name: 'dev' }, message: 'base_protection_unknown' },
     {
@@ -219,6 +219,31 @@ describe('the merge function refuses a base whose protection is off or unreadabl
       ] as never);
     });
   }
+
+  test('reads the protection last, right before the merge', async () => {
+    const calls: string[] = [];
+    const { octokit } = octokitReturning(PR);
+    octokit.pulls.listReviews = async () => {
+      calls.push('reviews');
+      return { data: [] };
+    };
+    octokit.issues.listEventsForTimeline = async () => {
+      calls.push('timeline');
+      return { data: [] };
+    };
+    octokit.request = async () => {
+      calls.push('protection');
+      return { data: { name: 'dev', protected: true } };
+    };
+    octokit.pulls.merge = async () => {
+      calls.push('merge');
+      return { data: { merged: true, sha: 'f'.repeat(40) } };
+    };
+    expect((await createRealMergePullRequest(octokit)(INPUT)).merged).toBe(true);
+    expect(calls).toContain('reviews');
+    expect(calls).toContain('timeline');
+    expect(calls.slice(-2)).toEqual(['protection', 'merge']);
+  });
 
   test('refuses when the read fails, the client cannot read, or the base is not known', async () => {
     const failing = octokitReturning(PR);

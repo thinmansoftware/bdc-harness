@@ -2090,21 +2090,16 @@ export async function approvalGivenWhileDraft(
 /**
  * Read GitHub's answer to GET /repos/{owner}/{repo}/branches/{branch}. Null only when it says, for this
  * branch, that protection is on. A billing lapse switches protection off on private repos while pull
- * requests still merge (2026-12-22, bdc-xo#7725), so anything else is a hold.
+ * requests still merge (2026-12-22, bdc-xo#7725), so anything else is a hold. Only `protected` counts:
+ * `protection.enabled` covers classic protection alone and reads false on a branch guarded by rulesets.
  */
 function baseProtectionHold(
   data: unknown,
   base: string
 ): 'base_protection_off' | 'base_protection_unknown' | null {
-  const branch = data as {
-    name?: unknown;
-    protected?: unknown;
-    protection?: { enabled?: unknown } | null;
-  } | null;
+  const branch = data as { name?: unknown; protected?: unknown } | null;
   if (branch?.name !== base) return 'base_protection_unknown';
-  if (branch.protected === false || branch.protection?.enabled === false) {
-    return 'base_protection_off';
-  }
+  if (branch.protected === false) return 'base_protection_off';
   return branch.protected === true ? null : 'base_protection_unknown';
 }
 
