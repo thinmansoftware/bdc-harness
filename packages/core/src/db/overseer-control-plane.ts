@@ -228,6 +228,7 @@ export type OverseerControlResourceKind =
   | 'CHILD'
   | 'REPOSITORY_LEASE'
   | 'VERIFIER_REGISTRY'
+  | 'STAGING_TURN'
   | 'FUSION_BUDGET';
 export type OverseerControlEventKind =
   | 'ADMITTED'
@@ -1671,6 +1672,394 @@ export async function releaseFusionBudgetReservation(
     if (!value) throw new Error('overseer_control_plane_fusion_release_missing');
     return { ok: true, value };
   });
+}
+
+export const STAGING_SERVICE_KEYS = [
+  'shopops-api-staging',
+  'lspro-ce-staging',
+  'lspro-staging',
+] as const;
+export type StagingServiceKey = (typeof STAGING_SERVICE_KEYS)[number];
+export type StagingProductIssue = 6277 | 6803 | 1501 | 6436;
+
+export interface StagingCoordinator {
+  readonly principal: string;
+  readonly product_issue: StagingProductIssue;
+}
+
+export interface StagingRequestInput {
+  readonly keys: readonly StagingServiceKey[];
+  readonly intent: 'proof' | 'restart';
+  readonly idempotency_key: string;
+  readonly run_id?: string;
+}
+
+interface StagingRequestRow {
+  id: string;
+  sequence: number | string;
+  principal: string;
+  product_issue: StagingProductIssue;
+  payload: string;
+  expires_at: string | Date;
+  state: 'queued' | 'granted' | 'released' | 'expired';
+  executor: string | null;
+  operation_id: string | null;
+}
+
+interface StagingBlocker {
+  key: StagingServiceKey;
+  kind: 'active' | 'queued';
+  request_id: string;
+  product_issue: StagingProductIssue;
+  expires_at: string;
+}
+
+export interface StagingRequestView {
+  id: string;
+  state: StagingRequestRow['state'];
+  sequence: number;
+  keys: readonly StagingServiceKey[];
+  intent: StagingRequestInput['intent'];
+  run_id: string | null;
+  product_issue: StagingProductIssue;
+  expires_at: string;
+  fence: number | null;
+  start_count: 0 | 1;
+  blocker: StagingBlocker | null;
+  blockers: readonly StagingBlocker[];
+}
+
+export interface StagingOperationBinding {
+  request_id: string;
+  fence: number;
+  executor: string;
+  operation_id: string;
+}
+
+const STAGING_LOCK = 'overseer-control:staging-turns';
+
+function stagingPayload(row: StagingRequestRow): Omit<StagingRequestInput, 'idempotency_key'> {
+  return JSON.parse(row.payload) as Omit<StagingRequestInput, 'idempotency_key'>;
+}
+
+async function stagingEvent(
+  query: TxQuery,
+  row: StagingRequestRow,
+  action: 'granted' | 'refused' | 'expired' | 'started' | 'renewed' | 'released' | 'completed',
+  now: string,
+  announcementId?: number
+): Promise<void> {
+  const actor = action === 'completed' || action === 'started' ? row.executor : row.principal;
+  if (!actor) throw new Error('staging_event_actor_missing');
+  await appendControlEvent(query, {
+    resource_kind: 'STAGING_TURN',
+    resource_key: row.id,
+    event_kind: 'STATE_CHANGED',
+    actor,
+    evidence: {
+      action,
+      product_issue: row.product_issue,
+      keys: stagingPayload(row).keys,
+      fence: databaseInteger(row.sequence),
+      operation_id: row.operation_id,
+      ...(announcementId ? { announcement_id: announcementId } : {}),
+    },
+    created_at: now,
+  });
+}
+
+async function loadStagingRequest(query: TxQuery, id: string): Promise<StagingRequestRow> {
+  const { rows } = await query<StagingRequestRow>(
+    'SELECT * FROM overseer_staging_requests WHERE id=$1',
+    [id]
+  );
+  const row = rows[0];
+  if (!row) throw new Error('staging_request_not_found');
+  return row;
+}
+
+function stagingRequestOwned(row: StagingRequestRow, owner: StagingCoordinator): boolean {
+  return row.principal === owner.principal && row.product_issue === owner.product_issue;
+}
+
+function assertStagingFence(
+  row: StagingRequestRow,
+  owner: StagingCoordinator,
+  fence: number,
+  clock: DatabaseClock
+): void {
+  if (
+    !stagingRequestOwned(row, owner) ||
+    row.state !== 'granted' ||
+    databaseInteger(row.sequence) !== fence ||
+    Date.parse(timestamp(row.expires_at)) <= Date.parse(clock.db_now)
+  ) {
+    throw new Error('staging_turn_stale');
+  }
+}
+
+async function endStagingRequest(
+  query: TxQuery,
+  row: StagingRequestRow,
+  action: 'expired' | 'released' | 'completed',
+  now: string
+): Promise<void> {
+  await query('DELETE FROM overseer_staging_turns WHERE request_id=$1', [row.id]);
+  row.state = action === 'expired' ? 'expired' : 'released';
+  await query('UPDATE overseer_staging_requests SET state=$1 WHERE id=$2', [row.state, row.id]);
+  await stagingEvent(query, row, action, now);
+}
+
+function asStagingBlocker(
+  key: StagingServiceKey,
+  row: StagingRequestRow,
+  kind: StagingBlocker['kind']
+): StagingBlocker {
+  return {
+    key,
+    kind,
+    request_id: row.id,
+    product_issue: row.product_issue,
+    expires_at: timestamp(row.expires_at),
+  };
+}
+
+/** The caller holds STAGING_LOCK across receipt updates, expiry and grants. */
+async function advanceStagingQueue(
+  query: TxQuery,
+  clock: DatabaseClock
+): Promise<Map<string, StagingBlocker[]>> {
+  const { rows } = await query<StagingRequestRow>(
+    "SELECT * FROM overseer_staging_requests WHERE state IN ('queued','granted') ORDER BY sequence"
+  );
+  const active = new Map<StagingServiceKey, StagingBlocker>();
+  const queued = new Map<StagingServiceKey, StagingBlocker>();
+  const blockers = new Map<string, StagingBlocker[]>();
+  const now = Date.parse(clock.db_now);
+
+  for (const row of rows) {
+    if (row.operation_id === null && Date.parse(timestamp(row.expires_at)) <= now) {
+      await endStagingRequest(query, row, 'expired', clock.db_now);
+    } else if (row.state === 'granted') {
+      for (const key of stagingPayload(row).keys) {
+        active.set(key, asStagingBlocker(key, row, 'active'));
+      }
+    }
+  }
+  for (const row of rows) {
+    if (row.state !== 'queued') continue;
+    const { keys } = stagingPayload(row);
+    const blocking = keys.flatMap(key => {
+      const blocker = active.get(key) ?? queued.get(key);
+      return blocker ? [blocker] : [];
+    });
+    if (blocking.length) {
+      blockers.set(row.id, blocking);
+      for (const key of keys) {
+        if (!queued.has(key)) queued.set(key, asStagingBlocker(key, row, 'queued'));
+      }
+      continue;
+    }
+
+    for (const key of keys) {
+      await query('INSERT INTO overseer_staging_turns (service_key,request_id) VALUES ($1,$2)', [
+        key,
+        row.id,
+      ]);
+      active.set(
+        key,
+        asStagingBlocker(key, { ...row, expires_at: clock.lease_expires_at }, 'active')
+      );
+    }
+    await query("UPDATE overseer_staging_requests SET state='granted',expires_at=$1 WHERE id=$2", [
+      clock.lease_expires_at,
+      row.id,
+    ]);
+    await stagingEvent(query, row, 'granted', clock.db_now);
+  }
+  return blockers;
+}
+
+function stagingRequestView(
+  row: StagingRequestRow,
+  blockers: readonly StagingBlocker[]
+): StagingRequestView {
+  const payload = stagingPayload(row);
+  const sequence = databaseInteger(row.sequence);
+  return {
+    id: row.id,
+    state: row.state,
+    sequence,
+    keys: payload.keys,
+    intent: payload.intent,
+    run_id: payload.run_id ?? null,
+    product_issue: row.product_issue,
+    expires_at: timestamp(row.expires_at),
+    fence: row.state === 'granted' ? sequence : null,
+    start_count: row.operation_id ? 1 : 0,
+    blocker: blockers[0] ?? null,
+    blockers,
+  };
+}
+
+function withStagingTurn<T>(
+  fn: (query: TxQuery, clock: DatabaseClock) => Promise<T>,
+  database = getDatabase()
+): Promise<T> {
+  return withSerializedTransaction(database, STAGING_LOCK, async query => {
+    return fn(query, await databaseClock(query, database.dialect));
+  });
+}
+
+export async function submitStagingRequest(
+  owner: StagingCoordinator,
+  input: StagingRequestInput,
+  database = getDatabase()
+): Promise<StagingRequestView> {
+  if (
+    !input.keys.length ||
+    new Set(input.keys).size !== input.keys.length ||
+    input.keys.some(key => !STAGING_SERVICE_KEYS.includes(key)) ||
+    !nonempty(input.idempotency_key) ||
+    input.idempotency_key.length > 128 ||
+    (input.intent !== 'proof' && input.intent !== 'restart')
+  ) {
+    throw new Error('staging_request_invalid');
+  }
+  const payload = canonicalOverseerControlPlaneJson({
+    keys: [...input.keys].sort(),
+    intent: input.intent,
+    run_id: input.run_id ?? null,
+  });
+  return withStagingTurn(async (query, clock) => {
+    const existing = (
+      await query<StagingRequestRow>(
+        'SELECT * FROM overseer_staging_requests WHERE principal=$1 AND idempotency_key=$2',
+        [owner.principal, input.idempotency_key]
+      )
+    ).rows[0];
+    if (existing && (!stagingRequestOwned(existing, owner) || existing.payload !== payload)) {
+      throw new Error('staging_request_replay_mismatch');
+    }
+    const id = existing?.id ?? randomUUID();
+    if (!existing) {
+      await query(
+        `INSERT INTO overseer_staging_requests
+          (id,sequence,principal,product_issue,idempotency_key,payload,created_at,expires_at,state)
+         VALUES ($1,(SELECT COALESCE(MAX(sequence),0)+1 FROM overseer_staging_requests),
+           $2,$3,$4,$5,$6,$7,'queued')`,
+        [
+          id,
+          owner.principal,
+          owner.product_issue,
+          input.idempotency_key,
+          payload,
+          clock.db_now,
+          clock.lease_expires_at,
+        ]
+      );
+    }
+    const blockers = await advanceStagingQueue(query, clock);
+    const row = await loadStagingRequest(query, id);
+    if (!existing && row.state === 'queued')
+      await stagingEvent(query, row, 'refused', clock.db_now);
+    return stagingRequestView(row, blockers.get(id) ?? []);
+  }, database);
+}
+
+export async function readStagingRequest(
+  owner: StagingCoordinator,
+  id: string,
+  database = getDatabase()
+): Promise<StagingRequestView> {
+  return withStagingTurn(async (query, clock) => {
+    const row = await loadStagingRequest(query, id);
+    if (!stagingRequestOwned(row, owner)) throw new Error('staging_request_not_found');
+    const blockers = await advanceStagingQueue(query, clock);
+    return stagingRequestView(await loadStagingRequest(query, id), blockers.get(id) ?? []);
+  }, database);
+}
+
+export async function startStagingTurn(
+  owner: StagingCoordinator,
+  binding: StagingOperationBinding & { announcement_id?: number },
+  database = getDatabase()
+): Promise<StagingRequestView> {
+  return withStagingTurn(async (query, clock) => {
+    const row = await loadStagingRequest(query, binding.request_id);
+    assertStagingFence(row, owner, binding.fence, clock);
+    if (row.operation_id) throw new Error('staging_operation_already_started');
+    if (stagingPayload(row).intent === 'restart' && !binding.announcement_id) {
+      throw new Error('staging_restart_announcement_required');
+    }
+    if (!nonempty(binding.executor) || !nonempty(binding.operation_id)) {
+      throw new Error('staging_operation_binding_invalid');
+    }
+    await query('UPDATE overseer_staging_requests SET executor=$1,operation_id=$2 WHERE id=$3', [
+      binding.executor,
+      binding.operation_id,
+      row.id,
+    ]);
+    row.executor = binding.executor;
+    row.operation_id = binding.operation_id;
+    await stagingEvent(query, row, 'started', clock.db_now, binding.announcement_id);
+    return stagingRequestView(row, []);
+  }, database);
+}
+
+export async function renewStagingTurn(
+  owner: StagingCoordinator,
+  id: string,
+  fence: number,
+  database = getDatabase()
+): Promise<StagingRequestView> {
+  return withStagingTurn(async (query, clock) => {
+    const row = await loadStagingRequest(query, id);
+    assertStagingFence(row, owner, fence, clock);
+    await query('UPDATE overseer_staging_requests SET expires_at=$1 WHERE id=$2', [
+      clock.lease_expires_at,
+      id,
+    ]);
+    row.expires_at = clock.lease_expires_at;
+    await stagingEvent(query, row, 'renewed', clock.db_now);
+    return stagingRequestView(row, []);
+  }, database);
+}
+
+export async function releaseStagingTurn(
+  owner: StagingCoordinator,
+  id: string,
+  fence: number,
+  database = getDatabase()
+): Promise<void> {
+  await withStagingTurn(async (query, clock) => {
+    const row = await loadStagingRequest(query, id);
+    assertStagingFence(row, owner, fence, clock);
+    if (row.operation_id) throw new Error('staging_operation_not_idle');
+    await endStagingRequest(query, row, 'released', clock.db_now);
+    await advanceStagingQueue(query, clock);
+  }, database);
+}
+
+/** Internal transition. Callers must positively verify the executor's no-late-start receipt. */
+export async function completeStagingOperation(
+  receipt: StagingOperationBinding,
+  database = getDatabase()
+): Promise<void> {
+  await withStagingTurn(async (query, clock) => {
+    const row = await loadStagingRequest(query, receipt.request_id);
+    if (
+      row.executor !== receipt.executor ||
+      row.operation_id !== receipt.operation_id ||
+      databaseInteger(row.sequence) !== receipt.fence
+    ) {
+      throw new Error('staging_operation_receipt_mismatch');
+    }
+    if (row.state === 'released') return;
+    if (row.state !== 'granted') throw new Error('staging_operation_receipt_mismatch');
+    await endStagingRequest(query, row, 'completed', clock.db_now);
+    await advanceStagingQueue(query, clock);
+  }, database);
 }
 
 export async function listOverseerControlEvents(

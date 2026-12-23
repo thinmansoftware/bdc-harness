@@ -8,7 +8,10 @@ import { dirname } from 'path';
 import type { IDatabase, QueryResult, SqlDialect } from './types';
 import { createLogger } from '@archon/paths';
 import { installM31TargetV2Sqlite } from '../m31-target-v2-sqlite';
-import { installOverseerControlPlaneSqlite } from '../overseer-control-plane-sqlite';
+import {
+  installOverseerControlEventsSqlite,
+  installOverseerControlPlaneSqlite,
+} from '../overseer-control-plane-sqlite';
 
 /** Lazy-initialized logger (deferred so test mocks can intercept createLogger) */
 let cachedLog: ReturnType<typeof createLogger> | undefined;
@@ -141,6 +144,7 @@ export class SqliteAdapter implements IDatabase {
         this.wave2Installing = true;
         const startedAt = performance.now();
         try {
+          installOverseerControlEventsSqlite(this.db);
           await installM31TargetV2Sqlite(this);
           const m31FinishedAt = performance.now();
           await installOverseerControlPlaneSqlite(this);
