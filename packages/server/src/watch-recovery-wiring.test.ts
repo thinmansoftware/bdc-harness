@@ -129,10 +129,12 @@ beforeEach(async () => {
   await closeDatabase();
   resetDatabase();
   home = mkdtempSync(join(tmpdir(), 'watch-recovery-'));
-  for (const key of [...Object.keys(env), 'ARCHON_HOME', 'DATABASE_URL'])
+  // No GitHub token: a fixture that declares run_authority must not read a real spec from GitHub.
+  const cleared = ['DATABASE_URL', 'GITHUB_TOKEN', 'GH_TOKEN'];
+  for (const key of [...Object.keys(env), 'ARCHON_HOME', ...cleared])
     priorEnv.set(key, process.env[key]);
   Object.assign(process.env, env, { ARCHON_HOME: home });
-  delete process.env.DATABASE_URL;
+  for (const key of cleared) Reflect.deleteProperty(process.env, key);
   fireCalls = resumeCalls = 0;
   fireWillThrow = false;
   resumeCompletes = true;
@@ -600,6 +602,11 @@ test('a queued POST /run holds admission against the Overseer refire transport',
     `name: ${workflowName}
 description: Queued admission fixture
 interactive: true
+run_authority:
+  required: true
+  spec_repository: thinmansoftware/bdc-xo
+  spec_revision: main
+  spec_paths: ['docs/work-orders/{WO_ID}.md']
 worktree:
   enabled: false
 nodes:

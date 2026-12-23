@@ -543,7 +543,7 @@ describe('executeWorkflow run_authority gate', () => {
           // The name or its module anywhere but its own file: a call, an import, a re-export.
           if (entry.name === 'dag-executor.ts') continue;
           if (
-            /\bexecuteDagWorkflow\b|['"][^'"]*\/dag-executor(\.ts)?['"]/.test(
+            /\bexecuteDagWorkflow\b|['"][^'"]*\/dag-executor(\.[tj]s)?['"]/.test(
               readFileSync(path, 'utf8')
             )
           ) {
