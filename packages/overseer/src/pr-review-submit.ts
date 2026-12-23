@@ -836,6 +836,8 @@ export async function runAndSubmitReview(
       });
       if (!result.submitted) failure = result.message ?? 'unknown';
     } catch (error) {
+      const rateLimit = classifyRateLimitError(error);
+      if (rateLimit) return rateLimitedOutcome(deps, work, 'submit', rateLimit);
       failure = errorCode(error);
     }
     return finish(

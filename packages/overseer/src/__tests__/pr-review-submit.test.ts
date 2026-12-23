@@ -292,6 +292,11 @@ describe('reviewer outage posts one COMMENT and never blocks (#1691)', () => {
     const outcome = await runAndSubmitReview(WORK, deps);
     expect(outcome.disposition).toBe('submission_failed');
     expect(outcome.reason).toBe('indeterminate:usage_limit:comment_failed:refused');
+    deps.submitReview = async () => {
+      throw Object.assign(new Error('You have exceeded a secondary rate limit'), { status: 403 });
+    };
+    // GitHub's own limit is retried later, as on the normal submit path.
+    expect((await runAndSubmitReview(WORK, deps)).disposition).toBe('rate_limited');
   });
 
   test('reviewer outage code with a real finding still sends REQUEST_CHANGES', async () => {
