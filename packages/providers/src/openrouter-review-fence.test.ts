@@ -401,7 +401,9 @@ describe('OpenRouter client privacy pin', () => {
     for await (const _ of provider.sendQuery('review this', '/tmp/x', undefined, {})) {
       // drain
     }
-    expect(captured[0]?.body.provider).toBeUndefined();
+    expect(captured[0]?.body.provider).toEqual({
+      ignore: ['minimax', 'novita', 'streamlake', 'atlas-cloud'],
+    });
   });
 
   test('GrokAgentProvider pins data_collection deny + zdr true when pinned', async () => {

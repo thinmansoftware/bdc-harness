@@ -52,6 +52,7 @@ mock.module('openai', () => ({
 
 import {
   clearRegistry,
+  getAgentProvider,
   getProviderCapabilities,
   isRegisteredProvider,
   registerBuiltinProviders,
@@ -59,7 +60,7 @@ import {
   resolveProviderId,
 } from '../../registry';
 import { GlmProvider } from './provider';
-import { registerGlmProvider } from './registration';
+import { registerGlmProvider, registerOprProvider, registerOprZeroProvider } from './registration';
 
 describe('GlmProvider', () => {
   beforeEach(() => {
@@ -238,6 +239,53 @@ describe('GlmProvider', () => {
     // Auth error should re-throw, NOT invoke failback
     await expect(consumeGenerator()).rejects.toThrow('401 Unauthorized');
     expect(failbackFactory).not.toHaveBeenCalled();
+  });
+
+  test.each(['glm', 'opr', 'opr-zero'])(
+    '%s refuses MiniMax before client creation or failback',
+    async id => {
+      process.env.GLM_API_KEY = 'test-key';
+      const failbackProviderFactory = mock(() => {
+        throw new Error('Unexpected failback');
+      });
+      registerGlmProvider({ failbackProviderFactory });
+      registerOprProvider({ failbackProviderFactory });
+      registerOprZeroProvider();
+
+      const provider = getAgentProvider(id);
+      const model = 'minimax/MiniMax-M2.7';
+      const query = provider.sendQuery('hello', '/tmp', undefined, { model });
+      await expect(query.next()).rejects.toThrow(
+        'openrouter_minimax_refused: Model "minimax/MiniMax-M2.7" is denied by harness security policy.'
+      );
+      expect(mockOpenAI).not.toHaveBeenCalled();
+      expect(mockCreate).not.toHaveBeenCalled();
+      expect(failbackProviderFactory).not.toHaveBeenCalled();
+    }
+  );
+
+  test.each([false, true])('always attaches routing exclusions, privacy pin %s', async pinned => {
+    process.env.GLM_API_KEY = 'test-key';
+    const provider = new GlmProvider();
+    for await (const _ of provider.sendQuery('hello', '/tmp', undefined, {
+      model: 'qwen/qwen3-coder',
+      openrouterPrivacyPin: pinned,
+    })) {
+      // Drain the mocked stream.
+    }
+
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+    const request = mockCreate.mock.calls[0]?.[0] as { model: string; provider: unknown };
+    expect(request.model).toBe('qwen/qwen3-coder');
+    expect(request.provider).toEqual(
+      pinned
+        ? {
+            ignore: ['minimax', 'novita', 'streamlake', 'atlas-cloud'],
+            data_collection: 'deny',
+            zdr: true,
+          }
+        : { ignore: ['minimax', 'novita', 'streamlake', 'atlas-cloud'] }
+    );
   });
 
   test('refuses xAI before any network call and does not fail back', async () => {

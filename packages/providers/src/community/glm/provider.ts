@@ -8,7 +8,11 @@ import type {
   TokenUsage,
 } from '../../types';
 
-import { getOpenRouterXaiRefusal } from '../../openrouter-guard';
+import {
+  getOpenRouterMinimaxRefusal,
+  getOpenRouterXaiRefusal,
+  OPENROUTER_PROVIDER_IGNORE,
+} from '../../openrouter-guard';
 import { isNoPrivateEndpointError } from '../../openrouter-review-fence';
 import { buildOpenRouterChatMessages } from '../../openrouter-request';
 import { GLM_CAPABILITIES } from './capabilities';
@@ -103,7 +107,8 @@ export class GlmProvider implements IAgentProvider {
     const model = options?.model ?? this.model;
     // xAI refusal is permanent and must not reach the client or the availability failback.
     // Check the raw id so a bare grok-* is refused before the z-ai/ prefix.
-    const refusal = getOpenRouterXaiRefusal(this.getType(), model);
+    const refusal =
+      getOpenRouterXaiRefusal(this.getType(), model) ?? getOpenRouterMinimaxRefusal(model);
     if (refusal) {
       throw new Error(refusal);
     }
@@ -140,15 +145,17 @@ export class GlmProvider implements IAgentProvider {
     // that the OpenAI SDK params type does not model, so it is attached via a
     // cast; the SDK serializes unknown body fields verbatim.
     const createBody: OpenAI.Chat.ChatCompletionCreateParamsStreaming & {
-      provider?: { data_collection: 'deny'; zdr: true };
+      provider: { ignore: typeof OPENROUTER_PROVIDER_IGNORE; data_collection?: 'deny'; zdr?: true };
     } = {
       model: resolvedModel,
       messages,
       stream: true,
       stream_options: { include_usage: true },
+      provider: { ignore: OPENROUTER_PROVIDER_IGNORE },
     };
     if (options?.openrouterPrivacyPin) {
-      createBody.provider = { data_collection: 'deny', zdr: true };
+      createBody.provider.data_collection = 'deny';
+      createBody.provider.zdr = true;
     }
 
     let stream: AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>;

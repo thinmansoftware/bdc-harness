@@ -151,7 +151,9 @@ mock.module('@mariozechner/pi-coding-agent', () => ({
 }));
 
 // Import AFTER mocks are set -- module resolution freezes the mocks.
+import { getAgentProvider } from '../../registry';
 import { PiProvider } from './provider';
+import { registerPiProvider } from './registration';
 import { PI_CAPABILITIES } from './capabilities';
 
 // --- Helpers ------------------------------------------------------------
@@ -246,6 +248,23 @@ describe('PiProvider', () => {
     expect(process.env.PI_PACKAGE_DIR).toBeDefined();
     expect(process.env.PI_PACKAGE_DIR).toContain('archon-pi-shim');
   });
+
+  test.each([
+    'minimax/MiniMax-M2.7',
+    'openrouter/minimax/minimax-m2',
+    'openrouter/openrouter/auto',
+  ])(
+    'the registered Pi provider refuses %s before initializing auth or making a session',
+    async model => {
+      registerPiProvider();
+      const generator = getAgentProvider('pi').sendQuery('hello', '/tmp', undefined, { model });
+      await expect(generator.next()).rejects.toThrow(
+        `openrouter_minimax_refused: Model "${model}" is denied by harness security policy.`
+      );
+      expect(mockAuthCreate).not.toHaveBeenCalled();
+      expect(mockCreateAgentSession).not.toHaveBeenCalled();
+    }
+  );
 
   test('throws when no model is configured', async () => {
     const { error } = await consume(new PiProvider().sendQuery('hi', '/tmp'));
