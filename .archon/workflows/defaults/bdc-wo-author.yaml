@@ -11,8 +11,10 @@
 # Deploy: BDC_XO/scripts/archon-bridge/sync-workflows.sh bdc-wo-author.yaml
 #
 # Fire examples:
-#   /workflow run bdc-wo-author MODE=--draft-only USER_MESSAGE="Author a WO to add pull-list export to ShopOps"
-#   /workflow run bdc-wo-author MODE=--queue     USER_MESSAGE="bdc-harness#128"
+#   /workflow run bdc-wo-author --draft-only WO_ID=WO-AUTHOR-STANDING Author a WO to add pull-list export to ShopOps
+#   /workflow run bdc-wo-author --queue WO_ID=WO-AUTHOR-STANDING --issue thinmansoftware/bdc-harness#128
+#   A message with no WO ID is refused. WO-AUTHOR-STANDING is the standing spec in
+#   run_authority below; the intake never reads it as the ID to author.
 #   (--fire is dead and fail-closed: the approval-gate and fire-cauldron when: lines do
 #   not parse, so both nodes are always skipped; making it work belongs to bdc-xo#2924.)
 #
@@ -101,6 +103,13 @@ description: |
   NOT for: Doctrine-only WOs (use bdc-doctrine-update). Existing WOs already in
         REVIEW status. Batch authoring (use bdc-author-wo-batch).
   parallel_ok: false
+
+# One standing spec authorizes every run, whatever ID the message holds.
+run_authority:
+  required: true
+  spec_repository: thinmansoftware/bdc-harness
+  spec_revision: dev
+  spec_paths: ['docs/work-orders/WO-AUTHOR-STANDING.md']
 
 policyFile: harness/policies/agent-behavior.md
 # Claude-free intake (WO-HARNESS-WO-AUTHOR-INTAKE-REPAIR-01): the codex lane's root

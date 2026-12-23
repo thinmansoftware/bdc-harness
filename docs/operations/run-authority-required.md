@@ -25,7 +25,9 @@ run_authority:
 | `bdc-wo-author` | 8 | 2026-11-26 |
 | `bdc-multi-stage-development` | 0 | 2026-09-29 |
 
-The rest last ran on 2026-08-17 or earlier, or have no recorded run. `archon-assist`, the default of `archon continue` and the helper the chat prompt suggests, has no recorded run and is refused too. So a live canary-suite run reports its `bdc-multi-stage-development` lane as refused.
+The rest last ran on 2026-08-17 or earlier, or have no recorded run. `archon-assist`, the default of `archon continue` and the helper the chat prompt suggests, has no recorded run and was refused too. So a live canary-suite run reports its `bdc-multi-stage-development` lane as refused.
+
+Back since bdc-harness#1692: `bdc-wo-author` and `archon-assist`, each under one standing spec in this repo. Start them with `WO_ID=WO-AUTHOR-STANDING` or `WO_ID=WO-ASSIST-STANDING` in the message; a message with no WO ID is still refused.
 
 ## CI jobs that start a workflow
 

@@ -18,6 +18,7 @@ import { clearRegistry, registerBuiltinProviders } from '@archon/providers';
 import { parseWorkflow } from './loader';
 import { evaluateCondition } from './condition-evaluator';
 import { substituteWorkflowVariables } from './executor-shared';
+import { parseDeclaredBaseBranch } from './reliability/run-authority';
 import { substituteNodeOutputRefs } from './dag-executor';
 import type { NodeOutput, WorkflowDefinition } from './schemas';
 
@@ -787,5 +788,33 @@ describe('WO-HARNESS-WO-AUTHOR-DRAFT-ONLY-SAFETY-01', () => {
     expect(line).toContain(
       'An existing spec on bdc-xo main is never revised or republished by this intake, in any mode, and --spec has no republish path; change an existing spec only by a pull request on that spec file in bdc-xo, opened with merge-hold, with an amendment row, read by the Board desk or the General as the change requires.'
     );
+  });
+});
+
+describe('run_authority of the authoring and general-help workflows (bdc-harness#1692)', () => {
+  test.each([
+    ['bdc-wo-author', 'WO-AUTHOR-STANDING', 'WO Class: DOCUMENTATION-ONLY', 'main'],
+    ['archon-assist', 'WO-ASSIST-STANDING', 'WO Class: AUDIT', undefined],
+  ])('%s names a standing spec that is in this repo', (name, id, woClass, base) => {
+    const file = `${name}.yaml`;
+    const text = readFileSync(join(root, '.archon/workflows/defaults', file), 'utf8');
+    const path = `docs/work-orders/${id}.md`;
+    expect(parseWorkflow(text, file).workflow?.run_authority).toMatchObject({
+      required: true,
+      spec_repository: 'thinmansoftware/bdc-harness',
+      spec_revision: 'dev',
+      spec_paths: [path],
+    });
+    const spec = readFileSync(join(root, path), 'utf8');
+    expect(spec.split(/\r?\n/).filter(l => l.startsWith('WO Class:'))).toEqual([woClass]);
+    expect(parseDeclaredBaseBranch(spec)).toBe(base);
+  });
+
+  test('the standing ID in the message is never the ID to author', () => {
+    const auto = classify('--draft-only WO_ID=WO-AUTHOR-STANDING Author a WO that adds a widget');
+    expect(auto.code, auto.stderr).toBe(0);
+    expect(kv(auto.stdout, 'wo_id_hint')).toBe('auto-generate');
+    const named = classify('WO_ID=WO-AUTHOR-STANDING Author WO-FIXTURE-NEW-01');
+    expect(kv(named.stdout, 'requested_wo_id')).toBe('WO-FIXTURE-NEW-01');
   });
 });
