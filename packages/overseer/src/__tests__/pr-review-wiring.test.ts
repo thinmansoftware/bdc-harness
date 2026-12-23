@@ -158,7 +158,7 @@ describe('PR review approval verdict recording', () => {
     ['REQUEST_CHANGES', { disposition: 'changes_requested' }],
     [
       'INDETERMINATE',
-      { disposition: 'changes_requested', reason: 'indeterminate:usage_limit_until' },
+      { disposition: 'review_incomplete', reason: 'indeterminate:usage_limit_until' },
     ],
   ] as const)('%s does not record a verdict', async (_verdict, outcome) => {
     let recorded = 0;

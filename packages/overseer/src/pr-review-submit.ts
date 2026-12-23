@@ -25,6 +25,7 @@ import { readFile } from 'node:fs/promises';
 import { createLogger } from '@archon/paths';
 import { hasDistinctMergeIdentity } from './adapters/github-real-deps';
 import { classifyRateLimitError } from './github-rate-limit';
+import type { JudgeOutageKind } from './judge-ladder-health';
 import { evidenceErrorLabel } from './pr-review-evaluator';
 import { resolveMergeManagerMode } from './merge-manager';
 import type { IndependentReviewFinding } from './independent-review-evidence.ts';
@@ -338,6 +339,13 @@ export interface SubmitDeps {
     githubReview?: SubmitPullRequestReviewResult['review'];
   }): Promise<void>;
 
+  /**
+   * True when a reviewer-outage COMMENT is already on this exact head, so a recheck during the
+   * same outage does not post another. A failed read counts as "no": one repeated comment is
+   * better than an outage nobody is told about.
+   */
+  outageCommentPosted?(work: ReviewWorkItem): Promise<boolean>;
+
   /** Revalidates the dispatch fence. Required for execution-context work. */
   hasCustody?(context: ReviewExecutionContext): Promise<boolean>;
 
@@ -443,6 +451,38 @@ export function buildReviewBody(work: ReviewWorkItem, verdict: ReviewerVerdict):
   // limit cannot erase them.
   const body = summary.length > 0 ? `${header}${coverage}\n\n${summary}` : header + coverage;
   return body.length > MAX_EVIDENCE_BODY ? body.slice(0, MAX_EVIDENCE_BODY) : body;
+}
+
+/** Why no review took place, per outage code (bdc-harness#1691). */
+const REVIEWER_OUTAGE_CAUSE: Readonly<Record<JudgeOutageKind, string>> = {
+  auth_expired: 'its sign-in has expired',
+  usage_limit: 'it is out of usage',
+  usage_limit_until: 'it is out of usage',
+  provider_credits_exhausted: 'its provider credit is used up',
+};
+
+/** The outage code when the reviewer was out and judged nothing; null when anything was judged. */
+function reviewerOutage(verdict: ReviewerVerdict): JudgeOutageKind | null {
+  const code = verdict.reasonCode;
+  if (verdict.approved || !code || (verdict.findings?.length ?? 0) > 0) return null;
+  return Object.hasOwn(REVIEWER_OUTAGE_CAUSE, code) ? (code as JudgeOutageKind) : null;
+}
+
+/** True when a submit receipt body records an outage COMMENT that landed on `headSha`. */
+export function isOutageCommentReceipt(receiptBody: string, headSha: string): boolean {
+  let receipt: Record<string, unknown>;
+  try {
+    receipt = JSON.parse(receiptBody) as Record<string, unknown>;
+  } catch {
+    return false;
+  }
+  return (
+    receipt.kind === 'pr_review_submit_receipt' &&
+    receipt.headSha === headSha &&
+    receipt.disposition === 'review_incomplete' &&
+    receipt.event === 'COMMENT' &&
+    Object.keys(REVIEWER_OUTAGE_CAUSE).some(code => receipt.reason === `indeterminate:${code}`)
+  );
 }
 
 /**
@@ -765,6 +805,53 @@ export async function runAndSubmitReview(
       event: 'COMMENT',
       ...summaryField(verdict),
     });
+  }
+
+  // REVIEWER OUTAGE (bdc-harness#1691): nobody read the code, so nothing may block the PR and there
+  // is nothing for Taskmaster to fix. One COMMENT per head says so. The outcome keeps the
+  // no-findings summary, so a check that completes later can have the same head reviewed.
+  const outage = reviewerOutage(verdict);
+  if (outage) {
+    const reason = `indeterminate:${outage}`;
+    const alreadyPosted = await deps.outageCommentPosted?.(work).catch(() => false);
+    if (alreadyPosted) {
+      return finish(deps, work, work.headSha, {
+        disposition: 'review_incomplete',
+        reason: `${reason}:already_commented`,
+        ...summaryField(verdict),
+      });
+    }
+    let failure: string | undefined;
+    try {
+      const result = await deps.submitReview({
+        owner: work.owner,
+        repo: work.repo,
+        number: work.prNumber,
+        event: 'COMMENT',
+        body:
+          `No review took place at head \`${work.headSha}\`: the automatic reviewer could not run, ` +
+          `because ${REVIEWER_OUTAGE_CAUSE[outage]}. This is not a finding and not an approval.\n\n` +
+          verdict.summary.trim(),
+        commitId: work.headSha,
+      });
+      if (!result.submitted) failure = result.message ?? 'unknown';
+    } catch (error) {
+      const rateLimit = classifyRateLimitError(error);
+      if (rateLimit) return rateLimitedOutcome(deps, work, 'submit', rateLimit);
+      failure = errorCode(error);
+    }
+    return finish(
+      deps,
+      work,
+      work.headSha,
+      failure === undefined
+        ? { disposition: 'review_incomplete', reason, event: 'COMMENT', ...summaryField(verdict) }
+        : {
+            disposition: 'submission_failed',
+            reason: `${reason}:comment_failed:${failure}`,
+            event: 'COMMENT',
+          }
+    );
   }
 
   const event: OverseerReviewEvent = verdict.approved ? 'APPROVE' : 'REQUEST_CHANGES';

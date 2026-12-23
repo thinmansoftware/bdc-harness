@@ -12,6 +12,7 @@ import { verdictAuthorizesRecheck } from '../pr-review-check-ingest.ts';
 import {
   buildReviewBody,
   buildReviewDepthLine,
+  isOutageCommentReceipt,
   runAndSubmitReview,
   type ReviewExecutionContext,
   type ReviewExecutionProof,
@@ -215,6 +216,101 @@ describe('request-changes path (XO decision 1)', () => {
     expect(outcome.disposition).toBe('submission_failed');
     expect(outcome.reason).toBe('request_changes_missing_evidence');
     expect(rec.submitted).toHaveLength(0);
+  });
+});
+
+describe('reviewer outage posts one COMMENT and never blocks (#1691)', () => {
+  const outageVerdict = (reasonCode: string) => ({
+    approved: false,
+    summary: `The independent review could not reach a determinate verdict. No approval was issued. Reason code: ${reasonCode}.`,
+    reviewedHeadSha: HEAD,
+    findings: [],
+    reasonCode,
+  });
+
+  test.each(['auth_expired', 'usage_limit', 'usage_limit_until', 'provider_credits_exhausted'])(
+    'reviewer outage %s is a COMMENT with no fix request',
+    async code => {
+      let fixRequests = 0;
+      const { deps, rec } = makeDeps({
+        runReviewer: async () => outageVerdict(code),
+        countPriorRemediationAttempts: async () => 0,
+        emitRemediationCandidate: async () => {
+          fixRequests += 1;
+          return { claimed: true } as never;
+        },
+      });
+      const outcome = await runAndSubmitReview(WORK, deps);
+      expect(rec.submitted.map(review => review.event)).toEqual(['COMMENT']);
+      expect(rec.submitted[0]?.body).toStartWith(`No review took place at head \`${HEAD}\``);
+      expect(rec.submitted[0]?.body).toContain(`Reason code: ${code}.`);
+      expect(outcome).toMatchObject({
+        disposition: 'review_incomplete',
+        reason: `indeterminate:${code}`,
+      });
+      expect(outcome.remediation).toBeUndefined();
+      expect(fixRequests).toBe(0);
+    }
+  );
+
+  test('reviewer outage: a recheck of the same head posts no second comment, a new head does', async () => {
+    const { deps, rec } = makeDeps({ runReviewer: async () => outageVerdict('usage_limit') });
+    // The receipts are the memory, as in the real wiring.
+    deps.outageCommentPosted = async work =>
+      rec.receipts.some(receipt =>
+        isOutageCommentReceipt(
+          JSON.stringify({ kind: 'pr_review_submit_receipt', ...receipt }),
+          work.headSha
+        )
+      );
+    await runAndSubmitReview(WORK, deps);
+    for (const messageId of ['msg-2', 'msg-3']) {
+      const again = await runAndSubmitReview({ ...WORK, messageId }, deps);
+      expect(again.reason).toBe('indeterminate:usage_limit:already_commented');
+      // Still open to a later check completion, so the head is reviewed once usage is back.
+      expect(verdictAuthorizesRecheck(standingFrom(again))).toBe(true);
+    }
+    expect(rec.submitted).toHaveLength(1);
+    expect(isOutageCommentReceipt(JSON.stringify(rec.receipts[0]), NEW_HEAD)).toBe(false);
+  });
+
+  test('reviewer outage ends the work item: no retry time is set, so nothing loops', async () => {
+    const { deps } = makeDeps({ runReviewer: async () => outageVerdict('usage_limit_until') });
+    const outcome = await runAndSubmitReview(WORK, deps);
+    expect(outcome.retryAfter).toBeUndefined();
+    expect(outcome.retryAfterMs).toBeUndefined();
+  });
+
+  test('reviewer outage comment that does not land is a submission failure', async () => {
+    const { deps } = makeDeps({
+      runReviewer: async () => outageVerdict('usage_limit'),
+      outageCommentPosted: async () => {
+        throw new Error('db_down');
+      },
+      submitReview: async () => ({ submitted: false, message: 'refused' }),
+    });
+    const outcome = await runAndSubmitReview(WORK, deps);
+    expect(outcome.disposition).toBe('submission_failed');
+    expect(outcome.reason).toBe('indeterminate:usage_limit:comment_failed:refused');
+    deps.submitReview = async () => {
+      throw Object.assign(new Error('You have exceeded a secondary rate limit'), { status: 403 });
+    };
+    // GitHub's own limit is retried later, as on the normal submit path.
+    expect((await runAndSubmitReview(WORK, deps)).disposition).toBe('rate_limited');
+  });
+
+  test('reviewer outage code with a real finding still sends REQUEST_CHANGES', async () => {
+    const { deps, rec } = makeDeps({
+      runReviewer: async () => ({
+        ...outageVerdict('usage_limit'),
+        summary: '[blocker] src/a.ts: drops the tenant filter',
+        findings: [
+          { severity: 'blocker', scope: 'src/a.ts', summary: 'drops the tenant filter' },
+        ] as never,
+      }),
+    });
+    expect((await runAndSubmitReview(WORK, deps)).disposition).toBe('changes_requested');
+    expect(rec.submitted.map(review => review.event)).toEqual(['REQUEST_CHANGES']);
   });
 });
 

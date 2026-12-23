@@ -64,7 +64,7 @@ import type {
   ReviewerVerdict,
   SubmitDeps,
 } from './pr-review-submit.ts';
-import { isConfirmedDraftOutcome } from './pr-review-submit';
+import { isConfirmedDraftOutcome, isOutageCommentReceipt } from './pr-review-submit';
 import { PR_DISCOVERY_RUN_ID_PREFIX } from './merge-candidate-discovery';
 import {
   countPriorRemediationAttempts,
@@ -1569,6 +1569,14 @@ export function createRealSubmitDeps(
       const draft = (pr.data as { draft?: unknown }).draft;
       if (typeof draft !== 'boolean') throw new Error('pr_draft_unknown');
       return draft;
+    },
+    async outageCommentPosted(work): Promise<boolean> {
+      const receipts = await dispatch.listMessagesByCorrelationId({
+        correlationId: work.correlationId,
+        recipient: PR_REVIEW_LOG_RECIPIENT,
+        limit: 500,
+      });
+      return receipts.some(receipt => isOutageCommentReceipt(receipt.body, work.headSha));
     },
     async hasCustody(context): Promise<boolean> {
       const message = await dispatch.renewMessageLease({
