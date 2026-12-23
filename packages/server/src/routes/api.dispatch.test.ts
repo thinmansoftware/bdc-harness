@@ -3304,6 +3304,304 @@ describe('dispatch API', () => {
     }
   });
 
+  describe('per-credential recipient scope', () => {
+    const principalId = 'send-to-fixture';
+    const narrowToken = 'fixture-narrow-token';
+    const wideToken = 'fixture-wide-token';
+    const forbidden = { error: 'dispatch_recipient_selector_forbidden' };
+    const invalid = { error: 'dispatch_principal_config_invalid' };
+    let app: ReturnType<typeof makeApp>;
+
+    function credential(token: string, sendTo?: unknown, principal = principalId) {
+      return {
+        credential_id: token + '-credential',
+        principal_id: principal,
+        token_sha256: sha(token),
+        status: 'active',
+        send_as: ['xo'],
+        receive_as: ['codex'],
+        roles: ['send', 'receive'],
+        ...(sendTo === undefined ? {} : { send_to: sendTo }),
+      };
+    }
+
+    function registry(...records: ReturnType<typeof credential>[]) {
+      process.env.DISPATCH_PRINCIPALS_JSON = JSON.stringify(records);
+    }
+
+    function headers(token: string, asOperator = false, principal = principalId) {
+      return {
+        'Content-Type': 'application/json',
+        'x-dispatch-principal-id': principal,
+        'x-dispatch-principal-token': token,
+        ...(asOperator ? { 'x-archon-operator-token': 'secret-token' } : {}),
+      };
+    }
+
+    function send(
+      token: string,
+      key: string,
+      recipient: string,
+      options: { asOperator?: boolean; principal?: string; sender?: string; taskType?: string } = {}
+    ) {
+      return app.request('/api/dispatch/messages', {
+        method: 'POST',
+        headers: headers(token, options.asOperator, options.principal),
+        body: JSON.stringify({
+          ...VALID_BODY,
+          sender: options.sender ?? 'xo',
+          task_type: options.taskType ?? 'agent_message',
+          idempotency_key: key,
+          recipient,
+        }),
+      });
+    }
+
+    function supersede(token: string, source: string, key: string, recipient: string) {
+      return app.request(`/api/dispatch/messages/${source}/supersede`, {
+        method: 'POST',
+        headers: headers(token, true),
+        body: JSON.stringify({
+          sender: 'xo',
+          replacement: {
+            correlation_id: 'scope-replacement',
+            idempotency_key: key,
+            task_type: 'agent_message',
+            recipient,
+            body: 'Fixture replacement',
+          },
+        }),
+      });
+    }
+
+    function handoff(token: string, key: string, target: 'cauldron' | 'overseer') {
+      return app.request('/api/dispatch/execution-handoffs', {
+        method: 'POST',
+        headers: headers(token, true),
+        body: JSON.stringify({
+          correlation_id: 'scope-handoff',
+          idempotency_key: key,
+          target,
+          work_order_id: 'WO-HARNESS-DISPATCH-SEND-TO-01',
+          environment: 'staging',
+          target_repo: 'thinmansoftware/bdc-harness',
+          target_ref: 'a'.repeat(40),
+          approved: true,
+          approved_by: 'fixture-operator',
+          approval_ref: 'M-48',
+          objective: 'Verify the test fixture.',
+          constraints: ['no production deploy'],
+        }),
+      });
+    }
+
+    async function readRows() {
+      return (await db.query('SELECT * FROM agent_dispatch_messages ORDER BY seq')).rows;
+    }
+
+    async function expectError(response: Response, status: number, body: { error: string }) {
+      expect(response.status).toBe(status);
+      expect(await response.json()).toEqual(body);
+    }
+
+    async function seeded(response: Response): Promise<DispatchMessage> {
+      expect(response.status).toBe(200);
+      return (await response.json()) as DispatchMessage;
+    }
+
+    beforeEach(() => {
+      setSenderAuthMode('enforce');
+      app = makeApp('secret-token');
+    });
+
+    test('send_to contract: permitted canonical destination and idempotent retry', async () => {
+      registry(credential(narrowToken, ['operator']));
+      const first = await seeded(await send(narrowToken, 'allow', ' Operator '));
+      const repeat = await seeded(await send(narrowToken, 'allow', 'operator'));
+      expect(repeat.id).toBe(first.id);
+      expect(await readRows()).toEqual([
+        expect.objectContaining({ id: first.id, recipient: 'operator' }),
+      ]);
+    });
+
+    test('send_to contract: refuses unlisted active recipients in all auth modes', async () => {
+      registry(credential(narrowToken, ['operator']));
+      const before = await readRows();
+      for (const mode of ['off', 'warn', 'enforce']) {
+        process.env.DISPATCH_SENDER_AUTH_MODE = mode;
+        for (const asOperator of [false, true]) {
+          const key = `deny-${mode}-${asOperator}`;
+          await expectError(await send(narrowToken, key, 'codex', { asOperator }), 403, forbidden);
+          expect(await readRows()).toEqual(before);
+        }
+      }
+    });
+
+    test('send_to contract: omitted list preserves existing send authority', async () => {
+      registry(credential(wideToken));
+      await seeded(await send(wideToken, 'unscoped-1', 'operator'));
+      await seeded(await send(wideToken, 'unscoped-2', 'codex'));
+      expect(await readRows()).toEqual([
+        expect.objectContaining({ recipient: 'operator', sender_principal_id: principalId }),
+        expect.objectContaining({ recipient: 'codex', sender_principal_id: principalId }),
+      ]);
+    });
+
+    test('send_to contract: malformed registry fails closed for all credentials', async () => {
+      const otherToken = 'fixture-other-token';
+      for (const malformed of [
+        'operator',
+        null,
+        [''],
+        [123],
+        ['Operator'],
+        [' operator'],
+        ['_operator'],
+        ['operator', 'operator'],
+      ]) {
+        registry(
+          credential(narrowToken, malformed),
+          credential(otherToken, undefined, 'other-fixture')
+        );
+        await expectError(await send(narrowToken, 'malformed', 'operator'), 500, invalid);
+        await expectError(
+          await send(otherToken, 'other-malformed', 'operator', { principal: 'other-fixture' }),
+          500,
+          invalid
+        );
+      }
+      expect(await readRows()).toEqual([]);
+    });
+
+    test('send_to contract: unknown ID gives typed 500 on ordinary, handoff and supersede', async () => {
+      const inactiveToken = 'fixture-inactive-token';
+      await db.query(
+        `INSERT INTO dispatch_principals (principal_id, display_name, delivery_mode, active)
+         VALUES ('inactive-fixture', 'Inactive fixture', 'drain_on_start', 0)`
+      );
+      registry(
+        credential(narrowToken, ['operator', 'cauldron', 'missing-fixture']),
+        credential(inactiveToken, ['inactive-fixture']),
+        credential(wideToken)
+      );
+      const source = await seeded(await send(wideToken, 'unknown-source', 'operator'));
+      const before = await readRows();
+      const ordinary = await send(narrowToken, 'unknown-ordinary', 'operator');
+      const executionHandoff = await handoff(narrowToken, 'unknown-handoff', 'cauldron');
+      const replacement = await supersede(narrowToken, source.id, 'unknown-supersede', 'operator');
+      await expectError(ordinary, 500, invalid);
+      await expectError(executionHandoff, 500, invalid);
+      await expectError(replacement, 500, invalid);
+      await expectError(await send(inactiveToken, 'inactive', 'inactive-fixture'), 400, {
+        error: 'dispatch_recipient_rejected:inactive_principal',
+      });
+      expect(await readRows()).toEqual(before);
+      await seeded(await send(wideToken, 'unaffected', 'operator'));
+      expect(await readRows()).toHaveLength(before.length + 1);
+    });
+
+    test('send_to contract: preserves board, task type, sender and mailbox checks', async () => {
+      registry(credential(narrowToken, ['operator', 'board']));
+      const principalForbidden = { error: 'dispatch_principal_forbidden' };
+      await expectError(await send(narrowToken, 'board', 'board'), 403, principalForbidden);
+      await expectError(
+        await send(narrowToken, 'run-report', 'operator', { taskType: 'run_report' }),
+        403,
+        principalForbidden
+      );
+      await expectError(await send(narrowToken, 'sender', 'operator', { sender: 'codex' }), 403, {
+        error: 'dispatch_sender_selector_forbidden',
+      });
+      const allowed = await app.request('/api/dispatch/messages?recipient=codex', {
+        headers: headers(narrowToken),
+      });
+      const denied = await app.request('/api/dispatch/messages?recipient=operator', {
+        headers: headers(narrowToken),
+      });
+      expect(allowed.status).toBe(200);
+      expect(denied.status).toBe(403);
+      expect(await readRows()).toEqual([]);
+    });
+
+    test('send_to contract: a list does not grant the send role', async () => {
+      registry({ ...credential(narrowToken, ['operator']), roles: ['receive'] });
+      await expectError(await send(narrowToken, 'receive-only', 'operator'), 403, {
+        error: 'dispatch_principal_forbidden',
+      });
+      expect(await readRows()).toEqual([]);
+    });
+
+    test('send_to contract: credential rotations and fresh or replayed supersede', async () => {
+      const emptyToken = 'fixture-empty-token';
+      registry(
+        credential(wideToken, ['codex', 'operator']),
+        credential(narrowToken, ['operator']),
+        credential(emptyToken, [])
+      );
+      const existing = await seeded(await send(wideToken, 'old-send', 'codex'));
+      const storedSource = await seeded(await send(wideToken, 'stored-source', 'operator'));
+      const stored = await seeded(await send(wideToken, 'stored-replacement', 'codex'));
+      // Recovery fixture: an existing replacement with its source still queued.
+      await db.query('UPDATE agent_dispatch_messages SET supersedes_id = $1 WHERE id = $2', [
+        storedSource.id,
+        stored.id,
+      ]);
+      const freshSource = await seeded(await send(wideToken, 'fresh-source', 'operator'));
+      const before = await readRows();
+
+      const fresh = await supersede(narrowToken, freshSource.id, 'new-unlisted', 'codex');
+      const replay = await supersede(narrowToken, storedSource.id, 'stored-replay', 'operator');
+      const deniedReplayRequest = await supersede(
+        wideToken,
+        storedSource.id,
+        'unlisted-replay',
+        'cauldron'
+      );
+      const narrow = await send(narrowToken, 'old-send', 'operator');
+      const empty = await send(emptyToken, 'empty-scope', 'operator');
+      const wideReplay = await seeded(await send(wideToken, 'old-send', 'codex'));
+      await expectError(fresh, 403, forbidden);
+      await expectError(replay, 403, forbidden);
+      await expectError(deniedReplayRequest, 403, forbidden);
+      await expectError(narrow, 403, forbidden);
+      await expectError(empty, 403, forbidden);
+      expect(wideReplay.id).toBe(existing.id);
+
+      // Model the row becoming visible only at insert-conflict readback.
+      const realQuery = db.query.bind(db);
+      let skippedFirstLookup = false;
+      const querySpy = spyOn(db, 'query').mockImplementation((sql, params) => {
+        if (
+          !skippedFirstLookup &&
+          sql.startsWith('SELECT * FROM agent_dispatch_messages') &&
+          params?.[0] === 'old-send'
+        ) {
+          skippedFirstLookup = true;
+          return Promise.resolve({ rows: [], rowCount: 0 });
+        }
+        return realQuery(sql, params);
+      });
+      try {
+        await expectError(await send(narrowToken, 'old-send', 'operator'), 403, forbidden);
+        expect(skippedFirstLookup).toBe(true);
+      } finally {
+        querySpy.mockRestore();
+      }
+      expect(await readRows()).toEqual(before);
+    });
+
+    test('send_to contract: handoff refuses a fresh target and a stored out-of-scope row', async () => {
+      registry(credential(wideToken, ['overseer']), credential(narrowToken, ['cauldron']));
+      const seededHandoff = await seeded(await handoff(wideToken, 'stored-handoff', 'overseer'));
+      expect(seededHandoff.recipient).toBe('overseer');
+      const before = await readRows();
+
+      await expectError(await handoff(narrowToken, 'fresh-handoff', 'overseer'), 403, forbidden);
+      await expectError(await handoff(narrowToken, 'stored-handoff', 'cauldron'), 403, forbidden);
+      expect(await readRows()).toEqual(before);
+    });
+  });
+
   describe('principal-only ordinary mail transport', () => {
     test('T8: a principal list answers 401, 403, 200, 400 and 500 as before', async () => {
       // WO-HARNESS-RETIRE-WORKROOM-DRAINER-ROUTE-01: the drainer poll hook is gone; the status

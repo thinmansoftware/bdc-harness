@@ -66,6 +66,39 @@ not part of this transport.
 Denials use the existing principal error codes. Responses do not echo tokens,
 header values, or digests.
 
+## Per-credential send destinations
+
+A credential can carry a `send_to` list of unique, lowercase, trimmed
+Dispatch principal IDs. Omitting it preserves existing destinations. An empty
+list permits zero destinations. On rotation, the authenticated credential's own
+list applies, with the existing agreement rules for roles, `send_as` and
+`receive_as` intact.
+
+The server checks the requested destination before enqueue or idempotent return.
+An existing row is returned only when its stored recipient is in scope too.
+This applies to ordinary sends and to credential-bound execution handoffs and
+supersede replacements through their existing operator routes. A scope miss
+returns HTTP 403 with `dispatch_recipient_selector_forbidden`. A malformed
+list is a registry error. A canonical but unknown principal in a well-formed
+list rejects sends from that credential. Both return HTTP 500 with
+`dispatch_principal_config_invalid`. A known inactive recipient still follows
+the existing active-recipient check for new sends.
+
+### First use and rollback
+
+Prove Stop 6 on an isolated instance built from the implementation head.
+Before rebuild, record a presence-only count of production `send_to` fields.
+After the separate XO rebuild, verify Stop 4 by locating the refusal throw in
+the running `archon-app-1` and confirming its source SHA matches the approved
+implementation. Wait for John's separate action-time approval. Validate the
+proposed registry with the rebuilt parser before writing it. In one write,
+add the `send` role and `send_to: ["operator"]` to the `desktop-relay`
+credential. Keep its existing receive scope.
+
+Rollback removes both `send` and `send_to` from that credential in one
+write. Removing only `send_to` would restore unrestricted send to the
+credential. Record names and counts only.
+
 ## Queued after_seq cursor
 
 A queued `after_seq` read is one bounded ascending page for that recipient
