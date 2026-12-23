@@ -10,6 +10,14 @@ on:
   push:
     branches: [main, dev]
 
+permissions:
+  contents: read
+
+# Every workflow needs a spec behind it to start (docs/operations/run-authority-required.md).
+# These four name docs/work-orders/WO-E2E-SMOKE-01.md, read with the job's own read-only token.
+env:
+  SMOKE_WO_ID: WO-E2E-SMOKE-01
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -76,8 +84,13 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Fetch the smoke spec's base branch
+        run: git fetch --depth 1 origin +refs/heads/dev:refs/remotes/origin/dev
+
       - name: Run deterministic workflow
-        run: bun run cli workflow run e2e-deterministic --no-worktree "smoke test"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bun run cli workflow run e2e-deterministic --no-worktree "WO_ID=$SMOKE_WO_ID smoke test"
 
   # --- Tier 2a: Claude provider ------------------------------------------
   e2e-claude:
@@ -101,15 +114,19 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Fetch the smoke spec's base branch
+        run: git fetch --depth 1 origin +refs/heads/dev:refs/remotes/origin/dev
+
       - name: Run Claude smoke test
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           # YAML `env:` values don't expand `~`, so set CLAUDE_BIN_PATH in the
           # shell where $HOME resolves. The native installer drops the binary
           # at $HOME/.local/bin/claude.
           export CLAUDE_BIN_PATH="$HOME/.local/bin/claude"
-          bun run cli workflow run e2e-claude-smoke --no-worktree "smoke test"
+          bun run cli workflow run e2e-claude-smoke --no-worktree "WO_ID=$SMOKE_WO_ID smoke test"
 
   # --- Tier 2b: Codex provider -------------------------------------------
   e2e-codex:
@@ -136,11 +153,15 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Fetch the smoke spec's base branch
+        run: git fetch --depth 1 origin +refs/heads/dev:refs/remotes/origin/dev
+
       - name: Run Codex smoke test
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           CODEX_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-        run: bun run cli workflow run e2e-codex-smoke --no-worktree "smoke test"
+        run: bun run cli workflow run e2e-codex-smoke --no-worktree "WO_ID=$SMOKE_WO_ID smoke test"
 
   # --- Tier 3: Mixed providers -------------------------------------------
   e2e-mixed:
@@ -172,8 +193,12 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Fetch the smoke spec's base branch
+        run: git fetch --depth 1 origin +refs/heads/dev:refs/remotes/origin/dev
+
       - name: Run mixed providers test
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           CODEX_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -182,4 +207,4 @@ jobs:
           # shell where $HOME resolves. The native installer drops the binary
           # at $HOME/.local/bin/claude.
           export CLAUDE_BIN_PATH="$HOME/.local/bin/claude"
-          bun run cli workflow run e2e-mixed-providers --no-worktree "smoke test"
+          bun run cli workflow run e2e-mixed-providers --no-worktree "WO_ID=$SMOKE_WO_ID smoke test"

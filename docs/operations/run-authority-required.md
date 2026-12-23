@@ -17,7 +17,7 @@ run_authority:
 
 ## What this turned off (event store read 2026-12-22)
 
-13 of the 137 workflow files on `dev` declare the block. Of the 124 that do not, these ran in the last 90 days:
+13 of the 137 workflow files on `dev` declared the block, before the four smoke tests below. Of the 124 that did not, these ran in the last 90 days:
 
 | File | Runs in the last 30 days | Last run |
 |---|---|---|
@@ -25,4 +25,9 @@ run_authority:
 | `bdc-wo-author` | 8 | 2026-11-26 |
 | `bdc-multi-stage-development` | 0 | 2026-09-29 |
 
-The rest last ran on 2026-08-17 or earlier, or have no recorded run. `archon-assist`, the default of `archon continue` and the helper the chat prompt suggests, has no recorded run and is refused too.
+The rest last ran on 2026-08-17 or earlier, or have no recorded run. `archon-assist`, the default of `archon continue` and the helper the chat prompt suggests, has no recorded run and is refused too. So a live canary-suite run reports its `bdc-multi-stage-development` lane as refused.
+
+## CI jobs that start a workflow
+
+- **`e2e-smoke.yml`** (pushes to `dev` and `main` only, so a pull request's checks never show it): its four `e2e-*` files declare the block and name `docs/work-orders/WO-E2E-SMOKE-01.md` in this repo, which the job reads with its own read-only token. The other files in `test-workflows` have no block and are refused.
+- **`release.yml`:** two of its steps start `archon-assist` in an empty repo and expect a message about the Claude binary. They would now fail. It runs only on a version tag and has no recorded run in this repo, so it is left alone; change those two steps before the first release.

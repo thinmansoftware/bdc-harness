@@ -4,6 +4,12 @@
 name: e2e-deterministic
 description: "Pure DAG engine test. Exercises bash, script (bun/uv), conditions, and trigger rules with zero API calls."
 
+run_authority:
+  required: true
+  spec_repository: thinmansoftware/bdc-harness
+  spec_revision: dev
+  spec_paths: ['docs/work-orders/{WO_ID}.md']
+
 nodes:
   # Layer 0 -- parallel deterministic nodes
   - id: bash-echo
