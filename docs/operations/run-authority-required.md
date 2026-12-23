@@ -30,4 +30,5 @@ The rest last ran on 2026-08-17 or earlier, or have no recorded run. `archon-ass
 ## CI jobs that start a workflow
 
 - **`e2e-smoke.yml`** (pushes to `dev` and `main` only, so a pull request's checks never show it): its four `e2e-*` files declare the block and name `docs/work-orders/WO-E2E-SMOKE-01.md` in this repo, which the job reads with its own read-only token. The other files in `test-workflows` have no block and are refused.
-- **`release.yml`:** two of its steps start `archon-assist` in an empty repo and expect a message about the Claude binary. They would now fail. It runs only on a version tag and has no recorded run in this repo, so it is left alone; change those two steps before the first release.
+- **`release.yml`:** two of its steps start `archon-assist` in an empty repo and expect a message about the Claude binary. They would now fail. It runs on a version tag or by hand (`workflow_dispatch`), and either way would fail the same. It has no recorded run in this repo, so it is left alone; change those two steps before the first release.
+- **`scripts/evidence-replay/backlog-replay.sh`** (started by hand, not by CI): in live mode it starts `bdc-evidence-replay`, which has no block, so it is refused. Its `--dry-run` starts nothing.
