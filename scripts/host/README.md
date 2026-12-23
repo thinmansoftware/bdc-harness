@@ -8,6 +8,7 @@ source of truth: edit them here, then install them on the host.
 | `cauldron-worktree-prune.sh` | `/usr/local/sbin/cauldron-worktree-prune.sh` | `/etc/cron.d/cauldron-worktree-prune`, daily 05:00 UTC, root |
 | `cauldron-disk-cleanup.sh` | `/opt/bdc/backups/cauldron-disk-cleanup.sh` | root crontab, daily 05:17 UTC, plus `--pressure-check` hourly (retention step only, quiet unless `/mnt/bdc-builds` is at or above 85% used) |
 | `archon-db-backup-retention.sh` | `/usr/local/sbin/archon-db-backup-retention.sh` | no cron file of its own: run by `cauldron-disk-cleanup.sh` (daily 05:17 UTC) and by its hourly `--pressure-check` line; report-only unless a retention variable is set |
+| `harness-db-backup.sh` | `/usr/local/sbin/harness-db-backup.sh` | `/etc/cron.d/harness-db-backup`, daily 01:15 UTC, root. Its unencrypted working copy stays in `/var/lib/harness-db-backup`, never in the uploaded folder. Alerts the builder webhook on failure; the 02:00 UTC `backup.sh` alerts if the file is missing. To restore: `age -d -i <key> <file> \| zstd -d -o archon.db`, with the key on the host or on John's desktop |
 
 `archon-db-backup-retention.sh` reports on the `archon.db.pre-rebuild-<STAMP>`
 snapshots that every `archon-app-1` rebuild leaves (about 2.2 GB each). It is not
