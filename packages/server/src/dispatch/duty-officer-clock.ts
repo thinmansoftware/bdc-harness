@@ -98,6 +98,12 @@ export interface DutyOfficerClockDeps {
   getWorker?: (workerId: string) => Promise<DispatchWorker | null>;
   postAlarmComment?: (issue: DutyOfficerStaleIssue, body: string) => Promise<void>;
   listAlarmIssueComments?: (issue: DutyOfficerStaleIssue) => Promise<WorkerAlarmIssueComment[]>;
+  /**
+   * bdc-xo#7261: read the labels of a blocker report's WO issue so the report
+   * can go to the product coordinator's mailbox instead of the XO. Optional:
+   * without it every blocker report goes to the XO, as before.
+   */
+  getIssueLabels?: (issue: DutyOfficerStaleIssue) => Promise<string[]>;
   now?: () => Date;
 }
 
@@ -175,6 +181,101 @@ export function isTaskmasterBlockerReport(message: DispatchMessage): boolean {
   return (
     isTaskmasterMailbox(message) && (message.idempotency_key ?? '').startsWith('tm:blocker_report:')
   );
+}
+
+/**
+ * bdc-xo#7261: route table from a WO issue label to a coordinator Dispatch
+ * mailbox, read from DUTY_OFFICER_COORDINATOR_ROUTES_JSON, for example
+ * {"repo:shopops":"coord-shopops"}. Keys are matched case-insensitively.
+ * Values must be coord-* mailboxes, so the table can never point a report at a
+ * worker or model mailbox. Fail closed: invalid JSON, a non-object, any bad
+ * entry or a duplicate key (after normalization) rejects the WHOLE table, which
+ * then behaves as empty (every report goes to the XO). Unset or blank is empty.
+ */
+export const COORDINATOR_ROUTES_ENV = 'DUTY_OFFICER_COORDINATOR_ROUTES_JSON';
+const COORDINATOR_MAILBOX = /^coord-[a-z0-9]+(?:-[a-z0-9]+)*$/;
+let lastInvalidCoordinatorRoutes: string | null = null;
+
+export function parseCoordinatorRoutes(raw: string | undefined): Map<string, string> {
+  const routes = new Map<string, string>();
+  const text = raw?.trim() ?? '';
+  if (!text) return routes;
+  const invalid = (reason: string): Map<string, string> => {
+    if (lastInvalidCoordinatorRoutes !== text) {
+      lastInvalidCoordinatorRoutes = text;
+      log.warn({ reason }, 'duty_officer_coordinator_routes_invalid');
+    }
+    return new Map();
+  };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return invalid('json');
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return invalid('not_object');
+  }
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    const label = key.trim().toLowerCase();
+    if (!label) return invalid('blank_label');
+    if (typeof value !== 'string' || !COORDINATOR_MAILBOX.test(value)) {
+      return invalid('bad_mailbox');
+    }
+    if (routes.has(label)) return invalid('duplicate_label');
+    routes.set(label, value);
+  }
+  return routes;
+}
+
+export interface BlockerReportRoute {
+  recipient: string;
+  /** The label that matched, or null when the report goes to the XO. */
+  matched_label: string | null;
+  /** Why the report went to the XO; null when a coordinator route matched. */
+  fallback_reason: string | null;
+}
+
+/**
+ * Pick the mailbox for a Taskmaster blocker report. The XO is the fallback for
+ * every case that is not exactly one coordinator match, so a report is never
+ * dropped: no table, no GitHub subject, no label reader, a failed read, no
+ * match, or labels matching two different coordinators.
+ */
+export async function resolveBlockerReportRoute(
+  deps: DutyOfficerClockDeps,
+  claimed: DispatchMessage
+): Promise<BlockerReportRoute> {
+  const toXo = (reason: string): BlockerReportRoute => ({
+    recipient: 'xo',
+    matched_label: null,
+    fallback_reason: reason,
+  });
+  const routes = parseCoordinatorRoutes(process.env[COORDINATOR_ROUTES_ENV]);
+  if (routes.size === 0) return toXo('no_routes');
+  const issue = parseGithubSubject(claimed.subject_key);
+  if (!issue) return toXo('no_github_subject');
+  if (!deps.getIssueLabels) return toXo('no_label_reader');
+  let labels: string[];
+  try {
+    labels = await deps.getIssueLabels(issue);
+  } catch (error) {
+    log.warn(
+      { err: error, messageId: claimed.id, issue },
+      'duty_officer_blocker_report_labels_unreadable'
+    );
+    return toXo('labels_unreadable');
+  }
+  const matches = new Map<string, string>();
+  for (const label of labels) {
+    const key = label.trim().toLowerCase();
+    const mailbox = routes.get(key);
+    if (mailbox && !matches.has(mailbox)) matches.set(mailbox, key);
+  }
+  if (matches.size === 0) return toXo('no_matching_label');
+  if (matches.size > 1) return toXo('ambiguous_labels');
+  const [[recipient, matchedLabel]] = [...matches.entries()];
+  return { recipient, matched_label: matchedLabel, fallback_reason: null };
 }
 
 function namedNextStep(body: string): string | null {
@@ -303,6 +404,16 @@ export async function postGithubIssueComment(
   return true;
 }
 
+export async function getGithubIssueLabels(issue: DutyOfficerStaleIssue): Promise<string[]> {
+  if (!githubIssueInAllowList(issue)) throw new Error('duty_officer_github_repo_refused');
+  const data = await githubJson<{ labels?: (string | { name?: string })[] }>(
+    `/repos/${encodeURIComponent(issue.owner)}/${encodeURIComponent(issue.repo)}/issues/${issue.number}`
+  );
+  return (data.labels ?? [])
+    .map(label => (typeof label === 'string' ? label : (label.name ?? '')))
+    .filter(name => name.trim() !== '');
+}
+
 export function createRealDutyOfficerClockDeps(): DutyOfficerClockDeps {
   return {
     registerWorker,
@@ -318,6 +429,7 @@ export function createRealDutyOfficerClockDeps(): DutyOfficerClockDeps {
     getWorker,
     postAlarmComment: postWorkerAlarmComment,
     listAlarmIssueComments: listWorkerAlarmIssueComments,
+    getIssueLabels: getGithubIssueLabels,
     judge: judgeDutyOfficerItem,
     securityDetector: signal =>
       runSecurityDetector(
@@ -471,7 +583,8 @@ async function escalateToXo(
   deps: DutyOfficerClockDeps,
   claimed: DispatchMessage,
   verdict: DutyOfficerJudgeVerdict,
-  excerptLimit = 500
+  excerptLimit = 500,
+  recipient = 'xo'
 ): Promise<void> {
   const excerpt = (verdict.body || claimed.body).slice(0, excerptLimit);
   const subjectKey = escalationSubjectKey(claimed.subject_key);
@@ -479,7 +592,7 @@ async function escalateToXo(
     correlation_id: claimed.correlation_id || `do-clock:${claimed.id}`,
     idempotency_key: `do-clock-escalation:${claimed.id}`,
     task_type: 'agent_message',
-    recipient: 'xo',
+    recipient,
     priority: claimed.priority === 'blocker' ? 'blocker' : 'normal',
     body: JSON.stringify({
       kind: 'duty_officer_escalation',
@@ -516,11 +629,13 @@ async function holdItem(deps: DutyOfficerClockDeps, claimed: DispatchMessage): P
 }
 
 async function handleClaimed(deps: DutyOfficerClockDeps, claimed: DispatchMessage): Promise<void> {
-  // A Taskmaster blocker_report is relayed to the XO once, WITHOUT the judge
-  // (zero LLM): the report is already content-complete and its whole purpose is
-  // to reach the XO via this clock. A failed relay holds the item and retries
-  // with the same escalation key, so the XO gets exactly one copy.
+  // A Taskmaster blocker_report is relayed once, WITHOUT the judge (zero LLM):
+  // the report is already content-complete. bdc-xo#7261: it goes to the product
+  // coordinator's mailbox when the WO issue carries exactly one routed label,
+  // otherwise to the XO. A failed relay holds the item and retries with the
+  // same escalation key, so the report is delivered exactly once.
   if (isTaskmasterBlockerReport(claimed)) {
+    const route = await resolveBlockerReportRoute(deps, claimed);
     const verdict: DutyOfficerJudgeVerdict = {
       status: 'unconfigured',
       action: 'escalate_xo',
@@ -531,15 +646,21 @@ async function handleClaimed(deps: DutyOfficerClockDeps, claimed: DispatchMessag
       failures: [],
     };
     try {
-      await escalateToXo(deps, claimed, verdict, 2000);
+      await escalateToXo(deps, claimed, verdict, 2000, route.recipient);
     } catch (error) {
-      log.error({ err: error, messageId: claimed.id }, 'duty_officer_blocker_report_relay_failed');
+      log.error(
+        { err: error, messageId: claimed.id, recipient: route.recipient },
+        'duty_officer_blocker_report_relay_failed'
+      );
       await holdItem(deps, claimed);
       return;
     }
     await finishItem(deps, claimed, 'done', 'succeeded', {
       disposition: 'taskmaster_blocker_report_relayed',
       transport: verdict.transport ?? null,
+      routed_to: route.recipient,
+      matched_label: route.matched_label,
+      fallback_reason: route.fallback_reason,
     });
     return;
   }
