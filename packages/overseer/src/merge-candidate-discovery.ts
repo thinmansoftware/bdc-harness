@@ -314,7 +314,7 @@ export interface DiscoveryConfigurationReport {
 export function describeDiscoveryConfiguration(
   env: NodeJS.ProcessEnv = process.env
 ): DiscoveryConfigurationReport {
-  const repos = resolveDiscoveryRepos(env[DISCOVERY_REPOS_ENV]);
+  let repos = resolveDiscoveryRepos(env[DISCOVERY_REPOS_ENV]);
   const explicitPolicy = env[MERGE_MANAGER_REPO_POLICY_ENV];
   let perRepoBases: Record<string, readonly string[]> = {};
   try {
@@ -326,6 +326,7 @@ export function describeDiscoveryConfiguration(
           : undefined,
       legacyRepos: repos.map(target => `${target.owner}/${target.repo}`),
     });
+    repos = includeAdmittedCgcPool(repos, policy);
     perRepoBases = Object.fromEntries(
       repos.map(target => {
         const ownerRepo = `${target.owner}/${target.repo}`;
@@ -430,6 +431,24 @@ export function resolveDiscoveryRepos(
     targets.push({ owner, repo });
   }
   return targets;
+}
+
+function includeAdmittedCgcPool(
+  targets: readonly DiscoveryRepoTarget[],
+  policy: MergeRepoPolicy
+): readonly DiscoveryRepoTarget[] {
+  const cgcPool = { owner: 'thinmansoftware', repo: 'cgc-pool' };
+  const key = repoKey(cgcPool.owner, cgcPool.repo);
+  const bases = unattendedBasesForRepo(key, policy);
+  if (
+    targets.length === 0 ||
+    bases.length !== 1 ||
+    bases[0] !== 'main' ||
+    targets.some(target => repoKey(target.owner, target.repo) === key)
+  ) {
+    return targets;
+  }
+  return [...targets, cgcPool];
 }
 
 export function resolveDiscoveryMaxPrsPerTick(
@@ -937,7 +956,7 @@ export async function discoverMergeCandidates(
     MergeCandidateDiscoveryDeps['listOpenPullRequests']
   > = input => deps.listOpenPullRequests?.(input) ?? Promise.resolve([]);
 
-  const repos = options.repos ?? resolveDiscoveryRepos();
+  let repos = options.repos ?? resolveDiscoveryRepos();
   if (repos.length === 0) return unavailable(logger, 'no_repos_configured');
   const explicitWatchedBases = options.watchedBases;
   const explicitPolicy = process.env[MERGE_MANAGER_REPO_POLICY_ENV];
@@ -949,6 +968,9 @@ export async function discoverMergeCandidates(
         : undefined,
     legacyRepos: repos.map(target => `${target.owner}/${target.repo}`),
   });
+  if (options.repos === undefined && explicitWatchedBases === undefined) {
+    repos = includeAdmittedCgcPool(repos, policy);
+  }
   if (explicitPolicy === undefined && process.env[LEGACY_ALLOWED_BASES_ENV] !== undefined) {
     warnLegacyMergePolicy(LEGACY_ALLOWED_BASES_ENV);
   }
