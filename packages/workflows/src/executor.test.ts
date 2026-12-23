@@ -69,7 +69,12 @@ clearRegistry();
 registerBuiltinProviders();
 
 // --- Import after mocks ---
-import { executeWorkflow, resolveExecutorLane, LaneAvailabilityRefusedError } from './executor';
+import {
+  executeWorkflow as startWorkflow,
+  resolveExecutorLane,
+  LaneAvailabilityRefusedError,
+} from './executor';
+import { withTestRunAuthority } from './test-utils';
 import { markEngineDarkIfZeroUsage, resetEngineAvailabilityForTests } from './engine-availability';
 import { clearRunLeaseLossesForTests, recordRunLeaseLoss } from './run-lease';
 import {
@@ -81,6 +86,8 @@ import {
 import type { WorkflowDeps, IWorkflowPlatform, WorkflowConfig } from './deps';
 import type { IWorkflowStore } from './store';
 import type { WorkflowDefinition, WorkflowRun } from './schemas';
+
+const executeWorkflow = withTestRunAuthority(startWorkflow);
 
 // --- Helpers ---
 

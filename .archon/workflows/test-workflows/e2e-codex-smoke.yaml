@@ -5,6 +5,12 @@ description: "E2E smoke test for Codex provider. Runs a simple prompt + structur
 provider: codex
 model: gpt-5.2
 
+run_authority:
+  required: true
+  spec_repository: thinmansoftware/bdc-harness
+  spec_revision: dev
+  spec_paths: ['docs/work-orders/{WO_ID}.md']
+
 nodes:
   - id: simple
     prompt: "What is 2+2? Answer with just the number, nothing else."

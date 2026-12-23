@@ -7,6 +7,12 @@ description: "Smoke test for Claude provider. Verifies prompt response."
 provider: claude
 model: haiku
 
+run_authority:
+  required: true
+  spec_repository: thinmansoftware/bdc-harness
+  spec_revision: dev
+  spec_paths: ['docs/work-orders/{WO_ID}.md']
+
 nodes:
   # 1. Simple prompt -- verifies Claude API connectivity via sendQuery
   - id: simple

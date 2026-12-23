@@ -24,7 +24,8 @@ import type {
   SendQueryOptions,
 } from '@archon/providers/types';
 import { rootLogger } from '@archon/paths';
-import { executeWorkflow } from '../executor';
+import { executeWorkflow as startWorkflow } from '../executor';
+import { withTestRunAuthority } from '../test-utils';
 import { parseWorkflow } from '../loader';
 import type { IWorkflowPlatform, WorkflowConfig, WorkflowDeps } from '../deps';
 import type { IWorkflowStore } from '../store';
@@ -43,6 +44,8 @@ import {
   selectSeatNodeFailover,
 } from './seat-node-failover';
 import type { ModelOverride } from '../model-override';
+
+const executeWorkflow = withTestRunAuthority(startWorkflow);
 
 const LANE = 'stub-reroute-lane';
 const LF = String.fromCharCode(10);
@@ -130,6 +133,9 @@ function makeStore(): IWorkflowStore & {
     getCodebaseEnvVars: mock(async () => ({})),
     createRunAuthority: mock(async () => 'created' as const),
     getRunAuthority: mock(async () => null),
+    claimRunLease: mock(async (lease: unknown) => lease),
+    heartbeatRunLease: mock(async () => true),
+    releaseRunLease: mock(async () => true),
   } as unknown as IWorkflowStore & {
     createWorkflowEvent: ReturnType<typeof mock>;
     failWorkflowRun: ReturnType<typeof mock>;

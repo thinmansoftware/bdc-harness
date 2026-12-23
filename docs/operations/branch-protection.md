@@ -120,7 +120,7 @@ before JSON to an operator with admin.
 
 A lapse is any time protection was off, for example the billing lock of 2026-12-22. GitHub can still accept merges and pushes during one. Before merges start again, and before anything is promoted:
 
-1. Read back the organization plan and the protection of every production and staging branch, `bdc-harness` `dev` and `bdc-xo` `main` included, against the readback recorded before the lapse. The one of 2026-12-22 is on bdc-xo#4108, comment 7972338858. A rule that came back different is a finding, not a lift.
+1. Read back the organization plan and the protection of every production and staging branch, `bdc-harness` `dev` and `bdc-xo` `main` included, against the readback recorded before the lapse. The one of 2026-12-22 is on bdc-xo#4108, comment 7972338858; it leaves out `csv-cleanup` `main` and `comicstoreos-site` `main`, both production and both protected on 2026-12-23. A branch no list names is a finding too. A rule that came back different is a finding, not a lift.
 2. See one test run start and finish.
 3. List everything that landed on a production or staging branch during the lapse. Run this for every such branch, with the lapse's start and end in UTC, seconds included (`2026-12-22T19:10:00Z`). Start an hour before the lapse was noticed, because protection can be off before anyone sees it:
 
