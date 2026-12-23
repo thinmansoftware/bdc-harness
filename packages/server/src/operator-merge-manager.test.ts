@@ -283,7 +283,7 @@ test.each(['unchanged', 'red CI', 'non-label hold'] as const)(
       const octokit = {
         request: async () => {
           sequencedReads.push('adapter ref');
-          return { data: { name: target.base, commit: { sha: baseSha } } };
+          return { data: { name: target.base, protected: true, commit: { sha: baseSha } } };
         },
         pulls: {
           get: async () => ({

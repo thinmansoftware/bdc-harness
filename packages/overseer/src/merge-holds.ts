@@ -26,7 +26,11 @@ export type MergeHoldReason =
   /** Amendment 1: the Overseer's latest approval at the head was given while the PR was a draft. */
   | 'approval_given_while_draft'
   /** Amendment 1: the draft/ready events or the reviews could not be read completely (fail closed). */
-  | 'pr_approval_state_unknown';
+  | 'pr_approval_state_unknown'
+  /** bdc-xo#7725: the base branch has no protection, so nothing on GitHub requires a check or a review. */
+  | 'base_protection_off'
+  /** bdc-xo#7725: the base branch's protection could not be read (fail closed). */
+  | 'base_protection_unknown';
 
 export interface MergeHoldInput {
   /** GitHub label names. Undefined means "not loaded", which is not the same as "no labels". */
@@ -44,7 +48,7 @@ export interface MergeHoldOptions {
   readonly failClosed?: boolean;
 }
 
-/** Every reason mergeHoldReason can return. A refusal for one of these is a HOLD, never a final outcome. */
+/** Every hold reason. A refusal for one of these is a HOLD, never a final outcome. */
 export const MERGE_HOLD_REASONS: ReadonlySet<string> = new Set<MergeHoldReason>([
   'merge_hold_label',
   'run_blocked_label',
@@ -55,6 +59,8 @@ export const MERGE_HOLD_REASONS: ReadonlySet<string> = new Set<MergeHoldReason>(
   'pr_draft_unknown',
   'approval_given_while_draft',
   'pr_approval_state_unknown',
+  'base_protection_off',
+  'base_protection_unknown',
 ]);
 
 const FALLBACK_TITLE = /^\s*FALLBACK:/i;

@@ -2088,6 +2088,41 @@ export async function approvalGivenWhileDraft(
 }
 
 /**
+ * Read GitHub's answer to GET /repos/{owner}/{repo}/branches/{branch}. Null only when it says, for this
+ * branch, that protection is on. A billing lapse switches protection off on private repos while pull
+ * requests still merge (2026-12-22, bdc-xo#7725), so anything else is a hold. Only `protected` counts:
+ * `protection.enabled` covers classic protection alone and reads false on a branch guarded by rulesets.
+ */
+function baseProtectionHold(
+  data: unknown,
+  base: string
+): 'base_protection_off' | 'base_protection_unknown' | null {
+  const branch = data as { name?: unknown; protected?: unknown } | null;
+  if (branch?.name !== base) return 'base_protection_unknown';
+  if (branch.protected === false) return 'base_protection_off';
+  return branch.protected === true ? null : 'base_protection_unknown';
+}
+
+async function readBaseProtectionHold(
+  octokit: RealGitHubOctokitLike,
+  owner: string,
+  repo: string,
+  base: string | undefined
+): Promise<'base_protection_off' | 'base_protection_unknown' | null> {
+  if (!octokit.request || !base) return 'base_protection_unknown';
+  try {
+    const { data } = await octokit.request('GET /repos/{owner}/{repo}/branches/{branch}', {
+      owner,
+      repo,
+      branch: base,
+    });
+    return baseProtectionHold(data, base);
+  } catch {
+    return 'base_protection_unknown';
+  }
+}
+
+/**
  * Real mergePullRequest for the GitHubClientDeps / merge-manager composition.
  *
  * NOTE: this deliberately calls octokit.pulls.merge directly rather than
@@ -2196,6 +2231,8 @@ export function createRealMergePullRequest(
       ) {
         return { merged: false, message: 'operator_target_drift' };
       }
+      const protectionHold = baseProtectionHold(branchResult.data, input.expectedBase.ref);
+      if (protectionHold) return { merged: false, message: protectionHold };
       const finalHold = mergeHoldReason(
         {
           labels: fresh.labels === undefined ? undefined : pullRequestLabelNames(fresh.labels),
@@ -2210,6 +2247,16 @@ export function createRealMergePullRequest(
       if (!(Date.now() < (input.operatorAuthorizationExpiresAt ?? 0))) {
         return { merged: false, message: 'operator_authorization_changed' };
       }
+    } else {
+      // Read last, right before the merge, so protection that went off since the evidence was
+      // assembled still stops it. The operator path above reads the same field in its own final read.
+      const protectionHold = await readBaseProtectionHold(
+        octokit,
+        input.owner,
+        input.repo,
+        pr.data.base?.ref
+      );
+      if (protectionHold) return { merged: false, message: protectionHold };
     }
     try {
       const mergeInput = {
