@@ -11,7 +11,12 @@
 # opened because a spec asked for it. WO-HARNESS-PLAN-REVIEW-STALE-STAGING-RULE-01
 # (bdc-xo #4469), acting XO 2026-11-04.
 #
-# THIS IS THE ONLY LIST. Add or remove a refused pair here and nowhere else.
+# THIS IS THE ONLY LIST THE LANES READ. The Overseer keeps its own table of the same
+# bases (COVERED_PRODUCTION_BASES in packages/overseer/src/m09-promotion-gate.ts);
+# packages/workflows/src/prod-base-guard.test.ts fails when the two drift apart.
+#
+# Listed here but not in the Overseer table: thinmansoftware/scout-service master.
+# It is a production branch (acting XO, bdc-xo #7451, 2026-12-23).
 #
 # Not listed on purpose: thinmansoftware/lspro-react release/ce. Opening a PR to it
 # is the designed CE promotion path; M-09 gates it at merge (ALLOW_PROD_BASE in
@@ -19,7 +24,11 @@
 
 BDC_PRODUCTION_BASES='thinmansoftware/shopops master
 thinmansoftware/lspro-react main
-thinmansoftware/shopops-storefront main'
+thinmansoftware/shopops-storefront master
+thinmansoftware/bdc-shopify-app main
+thinmansoftware/scout-service master
+thinmansoftware/bdc-harness main
+thinmansoftware/shopops-v2 main'
 
 # bdc_refuse_production_base <owner/repo> <base>
 # Returns 1 and prints production_base_refused to stderr when the pair is listed,
