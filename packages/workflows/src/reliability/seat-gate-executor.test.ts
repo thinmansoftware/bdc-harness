@@ -5,7 +5,8 @@ import { join } from 'path';
 import { clearRegistry, registerBuiltinProviders } from '@archon/providers';
 import type { IAgentProvider, MessageChunk } from '@archon/providers/types';
 import { rootLogger } from '@archon/paths';
-import { executeWorkflow, resetExecutorLogForTests } from '../executor';
+import { executeWorkflow as startWorkflow, resetExecutorLogForTests } from '../executor';
+import { withTestRunAuthority } from '../test-utils';
 import type { IWorkflowPlatform, WorkflowConfig, WorkflowDeps } from '../deps';
 import type { IWorkflowStore } from '../store';
 import type { WorkflowDefinition, WorkflowRun } from '../schemas';
@@ -18,6 +19,8 @@ import {
   unknownSeatReading,
   type SeatReading,
 } from './seat-usage';
+
+const executeWorkflow = withTestRunAuthority(startWorkflow);
 
 const prompts: string[] = [];
 const warnings: Array<{ obj: Record<string, unknown>; msg: string }> = [];

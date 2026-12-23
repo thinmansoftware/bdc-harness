@@ -771,6 +771,34 @@ async function failWorkflowRunWithTeardown(
  *   Expected format: Markdown with issue title, author, labels, and body
  */
 /**
+ * Refuse a workflow file that does not declare `run_authority` with `required: true`.
+ * Such a file runs without a frozen work order, and old ones push and merge to
+ * production branches (bdc-xo#7451). Closes the pending row a dispatcher already
+ * made, so a refusal does not leave a run waiting; any other row is left as it is.
+ */
+async function refuseWithoutRunAuthority(
+  deps: WorkflowDeps,
+  platform: IWorkflowPlatform,
+  conversationId: string,
+  workflowName: string,
+  preCreatedRun: WorkflowRun | undefined
+): Promise<WorkflowExecutionResult> {
+  const error = `run_authority_required: workflow '${workflowName}' does not declare run_authority with required: true, so it may not start`;
+  const pendingRunId = preCreatedRun?.status === 'pending' ? preCreatedRun.id : undefined;
+  getLog().warn({ workflowName, pendingRunId }, 'workflow.run_authority_required');
+  if (pendingRunId) {
+    await deps.store.failWorkflowRun(pendingRunId, error).catch((dbErr: Error) => {
+      getLog().error(
+        { err: dbErr, workflowRunId: pendingRunId },
+        'workflow.run_authority_refusal_db_record_failed'
+      );
+    });
+  }
+  await sendCriticalMessage(platform, conversationId, `[ ] **Workflow refused**: ${error}`);
+  return { success: false, ...(pendingRunId ? { workflowRunId: pendingRunId } : {}), error };
+}
+
+/**
  * The failure message for a run that ended because its lease was lost, or null when no loss was recorded
  * (the caller then keeps its generic text). Names the three times and the measured gap.
  */
@@ -815,6 +843,11 @@ export async function executeWorkflow(
     await assertGitHubWriteAdmission(workflow);
   } catch (error) {
     return { success: false, error: (error as Error).message };
+  }
+  // Every start route (API, dashboard, chat, CLI, resume) ends in this function, so
+  // this is the one place that covers them all (bdc-xo#7451).
+  if (workflow.run_authority?.required !== true) {
+    return refuseWithoutRunAuthority(deps, platform, conversationId, workflow.name, preCreatedRun);
   }
   // Never strip a persisted restriction through a generic provider-wait/recovery entry.
   let isProviderWait = false;

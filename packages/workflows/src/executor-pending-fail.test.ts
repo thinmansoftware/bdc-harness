@@ -59,7 +59,10 @@ import { registerBuiltinProviders, clearRegistry } from '@archon/providers';
 clearRegistry();
 registerBuiltinProviders();
 
-import { executeWorkflow } from './executor';
+import { executeWorkflow as startWorkflow } from './executor';
+import { withTestRunAuthority } from './test-utils';
+
+const executeWorkflow = withTestRunAuthority(startWorkflow);
 
 interface FailCall {
   id: string;

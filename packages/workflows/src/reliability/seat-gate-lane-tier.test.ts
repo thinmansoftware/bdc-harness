@@ -18,7 +18,8 @@ import {
 import { registerGrokAgentProvider } from '@archon/providers/community/grok';
 import type { IAgentProvider, MessageChunk } from '@archon/providers/types';
 import { rootLogger } from '@archon/paths';
-import { executeWorkflow } from '../executor';
+import { executeWorkflow as startWorkflow } from '../executor';
+import { withTestRunAuthority } from '../test-utils';
 import { parseWorkflow } from '../loader';
 import { validateWorkflowResources } from '../validator';
 import { selectQuotaExhaustionRoute } from '../node-failover';
@@ -36,6 +37,8 @@ import {
   unknownSeatReading,
   type SeatReading,
 } from './seat-usage';
+
+const executeWorkflow = withTestRunAuthority(startWorkflow);
 
 const LANE = 'stub-claude-lane';
 const warnings: Array<{ obj: Record<string, unknown>; msg: string }> = [];

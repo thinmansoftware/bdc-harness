@@ -4,6 +4,8 @@
  */
 import { workflowDefinitionSchema } from './schemas/workflow';
 import type { WorkflowDefinition, WorkflowWithSource, WorkflowSource } from './schemas/workflow';
+import type { executeWorkflow } from './executor';
+import type { RunAuthorityRecord } from './reliability/types';
 
 const DEFAULT_NODE = { id: 'default', command: 'test-command' };
 
@@ -30,4 +32,34 @@ export function makeTestWorkflowWithSource(
   source: WorkflowSource = 'bundled'
 ): WorkflowWithSource {
   return { workflow: makeTestWorkflow(overrides), source };
+}
+
+/**
+ * Wrap `executeWorkflow` for tests that are not about run authority. A workflow
+ * without the block may not start (bdc-xo#7451), so this gives such a workflow the
+ * block and a stored record that matches the call. A workflow that declares its own
+ * block, `required: false` included, is passed through untouched.
+ */
+export function withTestRunAuthority(execute: typeof executeWorkflow): typeof executeWorkflow {
+  return (...args) => {
+    const [deps, , , cwd, workflow, , , codebaseId] = args;
+    if (workflow.run_authority) return execute(...args);
+    const record = { workflowName: workflow.name, codebaseId, worktreePath: cwd };
+    args[0] = {
+      ...deps,
+      store: Object.assign(Object.create(deps.store) as typeof deps.store, {
+        getRunAuthority: async () => record as RunAuthorityRecord,
+      }),
+    };
+    args[4] = {
+      ...workflow,
+      run_authority: {
+        required: true,
+        spec_repository: 'test/specs',
+        spec_revision: 'main',
+        spec_paths: ['specs/{WO_ID}.md'],
+      },
+    };
+    return execute(...args);
+  };
 }

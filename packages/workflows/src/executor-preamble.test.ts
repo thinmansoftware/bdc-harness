@@ -4,6 +4,8 @@
  * with minimal DAG workflow fixtures.
  */
 import { describe, it, expect, mock, beforeEach } from 'bun:test';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import type { WorkflowDeps, IWorkflowPlatform, WorkflowConfig } from './deps';
 import type { IWorkflowStore } from './store';
 import type { WorkflowDefinition, WorkflowRun } from './schemas';
@@ -80,7 +82,10 @@ registerBuiltinProviders();
 // Import after mocks
 // ---------------------------------------------------------------------------
 
-import { executeWorkflow } from './executor';
+import { executeWorkflow as startWorkflow } from './executor';
+import { withTestRunAuthority } from './test-utils';
+
+const executeWorkflow = withTestRunAuthority(startWorkflow);
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -430,5 +435,126 @@ describe('executeWorkflow preamble', () => {
       // No new run was created
       expect((store.createWorkflowRun as ReturnType<typeof mock>).mock.calls.length).toBe(0);
     });
+  });
+});
+
+// bdc-xo#7451: a workflow file without `run_authority: required: true` may not start.
+// These call the real function, not the wrapped one the tests above use.
+describe('executeWorkflow run_authority gate', () => {
+  const start = (
+    store: IWorkflowStore,
+    platform: IWorkflowPlatform,
+    workflow: WorkflowDefinition,
+    preCreatedRun?: WorkflowRun
+  ): ReturnType<typeof startWorkflow> =>
+    startWorkflow(
+      makeDeps(store),
+      platform,
+      'conv-123',
+      '/tmp',
+      workflow,
+      'User message',
+      'db-conv-id',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      preCreatedRun
+    );
+  const calls = (fn: unknown): unknown[][] => (fn as ReturnType<typeof mock>).mock.calls;
+  const block = {
+    spec_repository: 'test/specs',
+    spec_revision: 'main',
+    spec_paths: ['specs/{WO_ID}.md'],
+  };
+
+  beforeEach(() => {
+    mockExecuteDagWorkflow.mockClear();
+  });
+
+  it.each([
+    ['no block', undefined],
+    ['required: false', { required: false, ...block }],
+  ])('refuses %s before any run exists and says why', async (_label, run_authority) => {
+    const store = makeStore();
+    const platform = makePlatform();
+    const result = await start(store, platform, makeWorkflow({ run_authority }));
+
+    expect(result.success).toBe(false);
+    expect(result.workflowRunId).toBeUndefined();
+    expect(result.error).toContain("run_authority_required: workflow 'test-workflow'");
+    expect(calls(store.createWorkflowRun)).toHaveLength(0);
+    expect(calls(store.failWorkflowRun)).toHaveLength(0);
+    expect(mockExecuteDagWorkflow.mock.calls).toHaveLength(0);
+    expect(findMessage(platform, 'Workflow refused')).toBeDefined();
+  });
+
+  it('closes the pending row a dispatcher already made', async () => {
+    const store = makeStore();
+    const run = makeRun({ id: 'pre-made', status: 'pending' });
+    const result = await start(store, makePlatform(), makeWorkflow(), run);
+
+    expect(result.workflowRunId).toBe('pre-made');
+    expect(calls(store.failWorkflowRun)).toEqual([['pre-made', result.error]]);
+    expect(mockExecuteDagWorkflow.mock.calls).toHaveLength(0);
+  });
+
+  it.each(['waiting_provider', 'paused', 'running', 'failed'] as const)(
+    'refuses a %s row and leaves it as it is',
+    async status => {
+      const store = makeStore();
+      const result = await start(store, makePlatform(), makeWorkflow(), makeRun({ status }));
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('run_authority_required');
+      expect(calls(store.failWorkflowRun)).toHaveLength(0);
+      expect(mockExecuteDagWorkflow.mock.calls).toHaveLength(0);
+    }
+  );
+
+  it('still refuses when the pending row cannot be closed', async () => {
+    const store = makeStore({
+      failWorkflowRun: mock(async () => {
+        throw new Error('db down');
+      }),
+    });
+    const result = await start(
+      store,
+      makePlatform(),
+      makeWorkflow(),
+      makeRun({ status: 'pending' })
+    );
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('run_authority_required');
+    expect(mockExecuteDagWorkflow.mock.calls).toHaveLength(0);
+  });
+
+  // The API, the dashboard, Telegram and other chat, the CLI and every resume reach
+  // nodes only through executeWorkflow. A new direct call would go round the gate.
+  it('is the only way to run workflow nodes in the whole repo', () => {
+    const packages = join(import.meta.dir, '..', '..');
+    const callers: string[] = [];
+    const walk = (dir: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name !== 'node_modules' && entry.name !== 'dist') walk(path);
+        } else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) {
+          // The name anywhere but its own file: a call, an import or an alias.
+          if (entry.name === 'dag-executor.ts') continue;
+          if (/\bexecuteDagWorkflow\b/.test(readFileSync(path, 'utf8'))) {
+            callers.push(path.slice(packages.length + 1).replaceAll('\\', '/'));
+          }
+        }
+      }
+    };
+    for (const name of readdirSync(packages)) {
+      try {
+        walk(join(packages, name, 'src'));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
+    expect(callers).toEqual(['workflows/src/executor.ts']);
   });
 });

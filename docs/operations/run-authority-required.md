@@ -1,0 +1,28 @@
+# A workflow must declare `run_authority` to start
+
+A workflow file without this block, or with `required: false`, is refused at the top of `executeWorkflow` (bdc-xo#7451):
+
+```yaml
+run_authority:
+  required: true
+  spec_repository: thinmansoftware/bdc-xo
+  spec_revision: main
+  spec_paths: ['docs/work-orders/{WO_ID}.md']
+```
+
+- **Why:** old files in product repos push and merge to production branches with no work order behind them.
+- **Which starts:** all of them. The API, the dashboard, Telegram and other chat, the CLI, and every resume or approval reach workflow nodes only through that function. A test in `executor-preamble.test.ts` fails if another way in is added.
+- **What the person sees:** `Workflow refused: run_authority_required: workflow '<name>' does not declare run_authority with required: true, so it may not start`. A pending row the dispatcher made is marked failed. A paused, waiting or running row is left as it is.
+- **To run such a workflow again:** add the block in a reviewed change. There is no switch and no list of exceptions.
+
+## What this turned off (event store read 2026-12-22)
+
+13 of the 137 workflow files on `dev` declare the block. Of the 124 that do not, these ran in the last 90 days:
+
+| File | Runs in the last 30 days | Last run |
+|---|---|---|
+| `bdc-canary-layer2-trivial` | 1 | 2026-11-29 |
+| `bdc-wo-author` | 8 | 2026-11-26 |
+| `bdc-multi-stage-development` | 0 | 2026-09-29 |
+
+The rest last ran on 2026-08-17 or earlier, or have no recorded run. `archon-assist`, the default of `archon continue` and the helper the chat prompt suggests, has no recorded run and is refused too.
