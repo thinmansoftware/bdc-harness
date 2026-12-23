@@ -741,7 +741,6 @@ describe('expire-stale-fire-custody', () => {
         ownerToken: 'loop',
         cascadeId: 'key-row-gap',
         epoch: 0,
-        limit: 5,
         now: '2026-12-06T23:00:00.000Z',
       },
       db
@@ -760,7 +759,6 @@ describe('expire-stale-fire-custody', () => {
       ownerToken: 'loop',
       cascadeId: actionKey,
       epoch: 0,
-      limit: 5,
       now: AUTH_NOW,
     };
   }
