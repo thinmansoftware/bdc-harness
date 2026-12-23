@@ -167,7 +167,8 @@ function harness(options: HarnessOptions) {
     listPullRequestComments: async () => [],
     commentOnPullRequest: async () => ({ commented: true }),
   };
-  const tick = (): Promise<void> => runCoordinator({ store, github, readPolicy: () => policy });
+  const tick = (extra: Partial<MergeExecutionBridgeOptions> = {}): Promise<void> =>
+    runCoordinator({ store, github, readPolicy: () => policy, ...extra });
   return {
     tick,
     claimReleases,
@@ -229,6 +230,38 @@ describe('Test 6: coordinator_never_approves_or_merges_a_held_pr', () => {
       expect(h.outcomes.map(o => o.reason)).toEqual(['merge_executed']);
     }
   });
+});
+
+// bdc-xo#7725: the merge function refuses a base whose protection is off or unreadable, after the approval.
+describe('a base protection refusal waits out the lapse and then merges', () => {
+  for (const reason of ['base_protection_off', 'base_protection_unknown']) {
+    test(`${reason}: three hours of ticks, one approval, no outcome, then one merge`, async () => {
+      const h = harness({
+        rows: [verdict('12')],
+        evidenceSequence: [evidence()],
+        mergeAnswers: [
+          ...Array.from({ length: 90 }, () => ({ merged: false, message: reason })),
+          { merged: true, mergeSha: 'merge-sha' },
+        ],
+      });
+      const heldPollAfter = new Map<string, number>();
+      const start = Date.parse('2026-12-22T19:00:00Z');
+      const tickAt = (seconds: number): Promise<void> =>
+        h.tick({ heldPollAfter, now: () => new Date(start + seconds * 1000) });
+      // The scheduler ticks every 30 seconds; a held verdict is looked at every two minutes.
+      for (let tick = 0; tick < 360; tick += 1) await tickAt(tick * 30);
+      expect(h.merges).toBe(90);
+      expect(h.approvals).toBe(1);
+      expect(h.outcomes).toEqual([]);
+      expect(h.deferrals).toEqual([]);
+      expect(h.claimReleases).toEqual(
+        Array.from({ length: 90 }, () => ({ verdictId: '12', reason }))
+      );
+      await tickAt(360 * 30);
+      expect(h.outcomes.map(o => o.reason)).toEqual(['merge_executed']);
+      expect(h.approvals).toBe(1);
+    });
+  }
 });
 
 describe('Test 10: draft_refusal_is_never_final_and_a_ready_pr_merges_on_the_next_tick', () => {

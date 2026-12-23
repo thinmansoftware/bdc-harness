@@ -1512,10 +1512,10 @@ async function mergeClaimedVerdict(
     return notified ? 'ceiling_full' : undefined;
   }
 
+  const approvalKey = `${pr.pr.owner}/${pr.pr.repo}#${String(pr.pr.number)}@${verdict.head_sha}`;
   if (options.github.approvePullRequest) {
     // At most one approval per exact head per APPROVAL_MEMO_TTL_MS: a pass that returns before the merge
     // (review in flight, changes requested, merge failure) must not post another approval on the next pass.
-    const approvalKey = `${pr.pr.owner}/${pr.pr.repo}#${String(pr.pr.number)}@${verdict.head_sha}`;
     if (!approvalRecentlyPosted(options.github, approvalKey, now.getTime())) {
       try {
         await options.github.approvePullRequest({
@@ -1600,6 +1600,15 @@ async function mergeClaimedVerdict(
       return undefined;
     }
     await options.store.releaseMergeSlot(verdict.id);
+    if (merged.message === 'base_protection_off' || merged.message === 'base_protection_unknown') {
+      // This hold is found only after the approval, and a lapse can last hours: wait like any other hold
+      // and keep the approval already given at this head, instead of posting one every ten minutes.
+      const heldAt = (options.now?.() ?? new Date()).getTime();
+      options.heldPollAfter?.set(verdict.id, heldAt + 120_000);
+      if (approvalRecentlyPosted(options.github, approvalKey, heldAt)) {
+        noteApprovalPosted(options.github, approvalKey, heldAt);
+      }
+    }
     await skip(merged.message ?? 'merge_failed', pr.htmlUrl);
     return rateLimitDeferred ? 'stop' : undefined;
   }

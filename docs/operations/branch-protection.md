@@ -115,3 +115,19 @@ Before/after JSON and the exact command sequence for this WO are recorded on:
 Admin token required for the PUT. If the caller lacks admin on
 `thinmansoftware/bdc-harness`, do not fake success -- hand off the commands and
 before JSON to an operator with admin.
+
+## After a lapse: the lift checklist (bdc-xo#7725)
+
+A lapse is any time protection was off, for example the billing lock of 2026-12-22. GitHub can still accept merges and pushes during one. Before merges start again, and before anything is promoted:
+
+1. Read back the organization plan and the protection of every production and staging branch, `bdc-harness` `dev` and `bdc-xo` `main` included, against the readback recorded before the lapse. The one of 2026-12-22 is on bdc-xo#4108, comment 7972338858. A rule that came back different is a finding, not a lift.
+2. See one test run start and finish.
+3. List everything that landed on a production or staging branch during the lapse. Run this for every such branch, with the lapse's start and end in UTC, seconds included (`2026-12-22T19:10:00Z`). Start an hour before the lapse was noticed, because protection can be off before anyone sees it:
+
+```bash
+gh api --paginate "repos/<owner>/<repo>/activity?ref=refs/heads/<branch>&time_period=week&per_page=100" \
+  --jq '.[] | select(.timestamp >= "<start>" and .timestamp <= "<end>") | [.timestamp, .activity_type, .before, .after, .actor.login] | @tsv'
+```
+
+   Use `time_period=month` for a lapse that began more than a week ago, and `quarter` for more than a month. This feed gives the time the branch moved, so it also shows force pushes and old commits pushed late, which a list by commit date can miss. Then list the commits of each row with `git log <before>..<after>`. After a force push, fetch the old commit first (`git fetch origin <before>`) and also list `git log <after>..<before>`. A row with an all-zero SHA is a branch created or deleted: list it as its own finding.
+4. Account for each commit: who reviewed that exact head and which checks passed on it. Nothing is promoted from a branch until every commit on its list is accounted for. Write down "none" when the list is empty.
