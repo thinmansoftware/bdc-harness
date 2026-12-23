@@ -5,6 +5,14 @@ description: |
   Capability: Full Claude Code agent with all tools available.
   Note: Will inform user when assist mode is used for tracking.
 
+# One standing spec authorizes every run. Put WO_ID=WO-ASSIST-STANDING in the message:
+# a message with no WO ID is refused.
+run_authority:
+  required: true
+  spec_repository: thinmansoftware/bdc-harness
+  spec_revision: dev
+  spec_paths: ['docs/work-orders/WO-ASSIST-STANDING.md']
+
 # Run in the live checkout, not in a fresh sub-worktree. Without this, every
 # auto-routed `archon-assist` invocation creates an isolated sub-worktree
 # whose edits are unreachable from the calling chat (no commit step, no
