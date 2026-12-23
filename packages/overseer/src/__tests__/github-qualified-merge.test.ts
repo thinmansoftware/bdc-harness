@@ -13,6 +13,7 @@ import {
   type RealGitHubOctokitLike,
 } from '../adapters/github-real-deps.ts';
 import type { QualifiedMergeAdapterRequestV2 } from '../actions/merge-ready.ts';
+import { onProtectedBase } from './protected-base.ts';
 
 const request: QualifiedMergeAdapterRequestV2 = {
   schema_version: 'overseer-qualified-merge-adapter-request-v2',
@@ -312,7 +313,7 @@ describe('real GitHub deps', () => {
   test('merges with the expected head SHA, not a substituted refetch', async () => {
     const merge = mock(async () => ({ data: { merged: true, sha: 'a'.repeat(40) } }));
     const result = await createRealMergePullRequest(
-      createOctokitMock({ pulls: { ...createOctokitMock().pulls, merge } })
+      onProtectedBase(createOctokitMock({ pulls: { ...createOctokitMock().pulls, merge } }))
     )({
       owner: 'thinmansoftware',
       repo: 'bdc-harness',
@@ -345,7 +346,7 @@ describe('real GitHub deps', () => {
         },
       });
       await expect(
-        createRealMergePullRequest(octokit)({
+        createRealMergePullRequest(onProtectedBase(octokit))({
           owner: 'thinmansoftware',
           repo: 'bdc-harness',
           number: 42,
@@ -363,7 +364,7 @@ describe('real GitHub deps', () => {
       },
     });
     await expect(
-      createRealMergePullRequest(octokit)({
+      createRealMergePullRequest(onProtectedBase(octokit))({
         owner: 'thinmansoftware',
         repo: 'bdc-harness',
         number: 42,
@@ -398,7 +399,7 @@ describe('real GitHub deps', () => {
       },
     });
     await expect(
-      createRealMergePullRequest(octokit)({
+      createRealMergePullRequest(onProtectedBase(octokit))({
         owner: 'thinmansoftware',
         repo: 'bdc-harness',
         number: 42,
@@ -419,7 +420,7 @@ describe('real GitHub deps', () => {
       },
     });
     await expect(
-      createRealMergePullRequest(octokit)({
+      createRealMergePullRequest(onProtectedBase(octokit))({
         owner: 'thinmansoftware',
         repo: 'bdc-harness',
         number: 42,

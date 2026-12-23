@@ -30,6 +30,7 @@ import type {
   PullRequestEvidence,
   WatchedRunRecord,
 } from './types.ts';
+import { onProtectedBase } from './__tests__/protected-base.ts';
 
 const OWNER = 'thinmansoftware';
 const REPO = 'shopops-storefront';
@@ -175,7 +176,7 @@ function runManager(labels: string[], github: ReturnType<typeof fakeGitHub>) {
     },
     findPullRequest: async () => record.prEvidence,
     // The REAL merge function over the shared fake GitHub, exactly as the live wiring does.
-    mergePullRequest: createRealMergePullRequest(github.octokit),
+    mergePullRequest: createRealMergePullRequest(onProtectedBase(github.octokit, 'staging')),
     readWorktreeHeadSha: async () => HEAD,
   });
   return { handler, record, actions };
@@ -253,7 +254,7 @@ function coordinatorHarness(labels: string[], github: ReturnType<typeof fakeGitH
       if (index >= 0) pending.splice(index, 1);
     },
   };
-  const realMerge = createRealMergePullRequest(github.octokit);
+  const realMerge = createRealMergePullRequest(onProtectedBase(github.octokit, 'staging'));
   const githubDeps: GitHubClientDeps = {
     findPullRequest: async () => prEvidence(labels),
     approvePullRequest: async () => {

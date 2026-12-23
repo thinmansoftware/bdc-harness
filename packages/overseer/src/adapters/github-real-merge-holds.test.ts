@@ -6,6 +6,7 @@
  */
 import { describe, expect, mock, test } from 'bun:test';
 import { createRealMergePullRequest, type RealGitHubOctokitLike } from './github-real-deps.ts';
+import { onProtectedBase } from '../__tests__/protected-base.ts';
 
 const HEAD = 'a'.repeat(40);
 const INPUT = {
@@ -31,9 +32,11 @@ test('operator merge reads the true base ref and the pinned Bot user without an 
       repo: { full_name: 'thinmansoftware/bdc-harness' },
     },
   });
+  let liveProtected: unknown = true;
   octokit.request = async (_route, parameters) => ({
     data: {
       name: parameters.branch,
+      protected: liveProtected,
       commit: { sha: parameters.repo === 'bdc-xo' ? base : liveBase },
     },
   });
@@ -62,6 +65,11 @@ test('operator merge reads the true base ref and the pinned Bot user without an 
   liveBase = 'f'.repeat(40);
   expect(await write(guarded)).toEqual({ merged: false, message: 'operator_target_drift' });
   liveBase = base;
+  liveProtected = false;
+  expect(await write(guarded)).toEqual({ merged: false, message: 'base_protection_off' });
+  liveProtected = undefined;
+  expect(await write(guarded)).toEqual({ merged: false, message: 'base_protection_unknown' });
+  liveProtected = true;
   expect(
     (
       await write({
@@ -132,7 +140,7 @@ describe('Test 3: merge_choke_point_refuses_fresh_hold_draft_and_fallback', () =
 
   test('a clean PR merges exactly once (squash, expected head sha)', async () => {
     const { octokit, merge } = octokitReturning({ labels: [], draft: false });
-    const result = await createRealMergePullRequest(octokit)(INPUT);
+    const result = await createRealMergePullRequest(onProtectedBase(octokit))(INPUT);
     expect(result.merged).toBe(true);
     expect(merge).toHaveBeenCalledTimes(1);
     expect(merge.mock.calls[0]?.[0]).toMatchObject({
@@ -159,5 +167,73 @@ describe('Test 3: merge_choke_point_refuses_fresh_hold_draft_and_fallback', () =
     const result = await createRealMergePullRequest(octokit)(INPUT);
     expect(result.message).toBe(`head_moved:${'b'.repeat(40)}`);
     expect(merge).not.toHaveBeenCalled();
+  });
+});
+
+// bdc-xo#7725: a billing lapse on 2026-12-22 switched protection off while pull requests could still merge.
+describe('the merge function refuses a base whose protection is off or unreadable', () => {
+  const PR = { labels: [], draft: false, base: { ref: 'dev' } };
+  const answers: { name: string; data: unknown; message: string | null }[] = [
+    { name: 'protected', data: { name: 'dev', protected: true }, message: null },
+    {
+      name: 'the real answer for an unprotected branch',
+      data: {
+        name: 'dev',
+        protected: false,
+        protection: { enabled: false, required_status_checks: { enforcement_level: 'off' } },
+      },
+      message: 'base_protection_off',
+    },
+    {
+      name: 'protected but not enabled',
+      data: { name: 'dev', protected: true, protection: { enabled: false } },
+      message: 'base_protection_off',
+    },
+    { name: 'no protected field', data: { name: 'dev' }, message: 'base_protection_unknown' },
+    {
+      name: 'a protected field that is not true or false',
+      data: { name: 'dev', protected: 'true' },
+      message: 'base_protection_unknown',
+    },
+    {
+      name: 'an answer for another branch',
+      data: { name: 'main', protected: true },
+      message: 'base_protection_unknown',
+    },
+    { name: 'an empty answer', data: null, message: 'base_protection_unknown' },
+  ];
+  for (const item of answers) {
+    test(`${item.message ? 'refuses' : 'merges'}: ${item.name}`, async () => {
+      const { octokit, merge } = octokitReturning(PR);
+      const request = mock(async () => ({ data: item.data }));
+      octokit.request = request;
+      const result = await createRealMergePullRequest(octokit)(INPUT);
+      expect(result.merged).toBe(item.message === null);
+      if (item.message) expect(result.message).toBe(item.message);
+      expect(merge).toHaveBeenCalledTimes(item.message ? 0 : 1);
+      expect(request.mock.calls).toEqual([
+        [
+          'GET /repos/{owner}/{repo}/branches/{branch}',
+          { owner: 'thinmansoftware', repo: 'bdc-harness', branch: 'dev' },
+        ],
+      ] as never);
+    });
+  }
+
+  test('refuses when the read fails, the client cannot read, or the base is not known', async () => {
+    const failing = octokitReturning(PR);
+    failing.octokit.request = async () => {
+      throw Object.assign(new Error('Upgrade to GitHub Pro'), { status: 403 });
+    };
+    const noRequest = octokitReturning(PR);
+    const noBase = octokitReturning({ labels: [], draft: false });
+    noBase.octokit.request = async () => ({ data: { name: 'dev', protected: true } });
+    for (const { octokit, merge } of [failing, noRequest, noBase]) {
+      expect(await createRealMergePullRequest(octokit)(INPUT)).toEqual({
+        merged: false,
+        message: 'base_protection_unknown',
+      });
+      expect(merge).not.toHaveBeenCalled();
+    }
   });
 });

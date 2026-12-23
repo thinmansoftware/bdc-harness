@@ -13,6 +13,7 @@ import {
 } from './adapters/github-real-deps.ts';
 import { MERGE_HOLD_REASONS } from './merge-holds.ts';
 import { classifyMergeSkip } from './merge-skip-classification.ts';
+import { onProtectedBase } from './__tests__/protected-base.ts';
 
 const HEAD = 'c'.repeat(40);
 const OVERSEER = 'thinman-overseer[bot]';
@@ -79,7 +80,7 @@ function fakeOctokit(opts: {
 
 async function mergeWith(opts: Parameters<typeof fakeOctokit>[0]) {
   const fake = fakeOctokit(opts);
-  const result = await createRealMergePullRequest(fake.octokit)({
+  const result = await createRealMergePullRequest(onProtectedBase(fake.octokit))({
     owner: 'thinmansoftware',
     repo: 'comicstoreos-provisioner',
     number: 112,

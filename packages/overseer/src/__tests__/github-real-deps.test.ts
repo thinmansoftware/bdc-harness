@@ -438,7 +438,7 @@ describe('createRealMergePullRequest expected head SHA', () => {
       },
     });
     octokit.pulls.merge = merge;
-    const result = await createRealMergePullRequest(octokit)({
+    const result = await createRealMergePullRequest(onProtectedBase(octokit))({
       owner: 'thinmansoftware',
       repo: 'bdc-harness',
       number: 42,
@@ -458,7 +458,7 @@ describe('createRealMergePullRequest expected head SHA', () => {
     const merge = mock(async () => ({ data: { merged: true, sha: live } }));
     const octokit = octokitWithReview(async () => ({ data: { id: 1, state: 'APPROVED' } }));
     octokit.pulls.merge = merge;
-    const result = await createRealMergePullRequest(octokit)({
+    const result = await createRealMergePullRequest(onProtectedBase(octokit))({
       owner: 'thinmansoftware',
       repo: 'bdc-harness',
       number: 42,
@@ -485,7 +485,7 @@ describe('createRealMergePullRequest expected head SHA', () => {
       },
     });
     octokit.pulls.merge = merge;
-    const result = await createRealMergePullRequest(octokit)({
+    const result = await createRealMergePullRequest(onProtectedBase(octokit))({
       owner: 'thinmansoftware',
       repo: 'bdc-harness',
       number: 42,
@@ -727,6 +727,7 @@ describe422('findPullRequest permanent 422 handling', () => {
 // 12th canary defect (2026-08-26): mergeable:null is transient, retry before returning.
 import { describe as dNull, test as tNull, expect as eNull } from 'bun:test';
 import { createRealFindPullRequest as mkFindNull } from '../adapters/github-real-deps.js';
+import { onProtectedBase } from './protected-base.ts';
 
 dNull('mergeable:null retry', () => {
   tNull(

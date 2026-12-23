@@ -20,6 +20,7 @@ import type {
   PullRequestEvidence,
   WatchedRunRecord,
 } from '../types.ts';
+import { onProtectedBase } from './protected-base.ts';
 
 /**
  * Structured heartbeat records: the injected logger captures BOTH the object
@@ -295,7 +296,7 @@ describe('merge coordinator wiring (WO-HARNESS-MERGE-MANAGER-WIRING-LAND-01)', (
       judge,
       insertOverseerAction,
       findPullRequest: async () => mergeCandidateRecord.prEvidence,
-      mergePullRequest: createRealMergePullRequest(octokit),
+      mergePullRequest: createRealMergePullRequest(onProtectedBase(octokit)),
       readWorktreeHeadSha,
     });
 
