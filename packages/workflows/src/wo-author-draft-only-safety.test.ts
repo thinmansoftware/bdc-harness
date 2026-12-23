@@ -816,5 +816,9 @@ describe('run_authority of the authoring and general-help workflows (bdc-harness
     expect(kv(auto.stdout, 'wo_id_hint')).toBe('auto-generate');
     const named = classify('WO_ID=WO-AUTHOR-STANDING Author WO-FIXTURE-NEW-01');
     expect(kv(named.stdout, 'requested_wo_id')).toBe('WO-FIXTURE-NEW-01');
+    // With the standing ID, a bare issue reference is still the whole intake.
+    fakeIssue('bluedevilcollectibles/bdc-harness', 12, 'A title');
+    const issue = classify('--queue WO_ID=WO-AUTHOR-STANDING bdc-harness#12');
+    expect(kv(issue.stdout, 'intake_source')).toBe('github_issue');
   });
 });
