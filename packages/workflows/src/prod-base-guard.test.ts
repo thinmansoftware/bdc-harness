@@ -21,6 +21,7 @@ import {
 } from 'fs';
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
+import { COVERED_PRODUCTION_BASES } from '@archon/overseer/m09-promotion-gate';
 import { BUNDLED_LANE_SCRIPTS } from './defaults/bundled-defaults';
 
 const REPO_ROOT = resolve(import.meta.dir, '../../..');
@@ -155,9 +156,9 @@ describe('production-base guard (bdc-xo #4469)', () => {
     }
   });
 
-  it('storefront_main_refused (Test 6) in every lane', () => {
+  it('storefront_master_refused (Test 6) in every lane', () => {
     for (const lane of LANES) {
-      const run = runGuard(lane, 'thinmansoftware/shopops-storefront', 'main');
+      const run = runGuard(lane, 'thinmansoftware/shopops-storefront', 'master');
       expect(run.exitCode).toBe(1);
       expect(run.stderr).toContain('production_base_refused');
       expect(run.stdout).not.toContain('PASSED_GUARD');
@@ -184,7 +185,7 @@ describe('production-base guard (bdc-xo #4469)', () => {
     expect(runGuard(lane, 'thinmansoftware/lspro-react', 'release/ce').stdout).toContain(
       'PASSED_GUARD'
     );
-    expect(runGuard(lane, 'thinmansoftware/bdc-harness', 'main').stdout).toContain('PASSED_GUARD');
+    expect(runGuard(lane, 'thinmansoftware/bdc-xo', 'main').stdout).toContain('PASSED_GUARD');
     // A different case or a longer name is a different ref, not the production base.
     expect(runGuard(lane, 'thinmansoftware/shopops', 'master-hotfix').exitCode).toBe(0);
     expect(runGuard(lane, 'thinmansoftware/shopops-api', 'master').exitCode).toBe(0);
@@ -195,7 +196,7 @@ describe('production-base guard (bdc-xo #4469)', () => {
       for (const [repo, base] of [
         ['ThinManSoftware/ShopOps', 'master'],
         ['THINMANSOFTWARE/LSPRO-REACT', 'main'],
-        ['thinmansoftware/Shopops-Storefront.git', 'main'],
+        ['thinmansoftware/Shopops-Storefront.git', 'master'],
       ] as const) {
         const run = runGuard(lane, repo, base);
         expect(run.exitCode).toBe(1);
@@ -257,6 +258,40 @@ describe('production-base guard (bdc-xo #4469)', () => {
       });
       expect(run.exitCode).toBe(1);
       expect(run.stderr).toContain('prod_base_guard_missing');
+      expect(run.stdout).not.toContain('PASSED_GUARD');
+    }
+  });
+
+  it('the refused list matches the Overseer production table (Test 14)', () => {
+    // Differences on purpose; both are explained in the header of prod-base-guard.sh.
+    const overseerOnly = ['thinmansoftware/lspro-react release/ce'];
+    const guardOnly = ['thinmansoftware/scout-service master'];
+
+    const listed = /^BDC_PRODUCTION_BASES='([^']+)'$/m
+      .exec(readFileSync(GUARD_SCRIPT, 'utf8'))?.[1]
+      ?.split(/\r?\n/);
+    const covered = Object.entries(COVERED_PRODUCTION_BASES).flatMap(([repo, bases]) =>
+      bases.map(base => `${repo} ${base}`)
+    );
+    for (const pair of overseerOnly) expect(covered).toContain(pair);
+    expect([...(listed ?? [])].sort()).toEqual(
+      [...covered.filter(pair => !overseerOnly.includes(pair)), ...guardOnly].sort()
+    );
+  });
+
+  it('every listed pair is refused by the live lane (Test 15)', () => {
+    for (const [repo, base] of [
+      ['thinmansoftware/shopops', 'master'],
+      ['thinmansoftware/lspro-react', 'main'],
+      ['thinmansoftware/shopops-storefront', 'master'],
+      ['thinmansoftware/bdc-shopify-app', 'main'],
+      ['thinmansoftware/scout-service', 'master'],
+      ['thinmansoftware/bdc-harness', 'main'],
+      ['thinmansoftware/shopops-v2', 'main'],
+    ] as const) {
+      const run = runGuard('bdc-feature-development.yaml', repo, base);
+      expect(run.exitCode).toBe(1);
+      expect(run.stderr).toContain(`production_base_refused: ${repo} ${base} `);
       expect(run.stdout).not.toContain('PASSED_GUARD');
     }
   });
